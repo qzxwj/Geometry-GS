@@ -1,10 +1,10 @@
 #
-# Smol-GS Abstract Gaussian Parameter Representation & Minimal Attribute Decoders (Step 2.3 + 2.4)
+# Smol-GS Abstract Gaussian Parameter Representation & Formal Attribute Decoder (Step 3.4)
 #
 # Implements the independent Abstract Gaussian data representation
-# (_xyz, _feature, _scaling_controller), the four attribute decoder MLPs
-# (Smol-GS v3 Sec. 3.3 & Appendix A.4 Table A6, without Octree/Morton PE),
-# and parameter / optimizer / serialization management.
+# (_xyz, _feature, _scaling_controller), wraps the formal five-MLP
+# SmolAttributeDecoder (Smol-GS v3 Sec. 3.2-3.3 & Appendix A.4 Table A6),
+# and manages parameters, optimizer registration (8 groups), and serialization.
 #
 
 import os
@@ -16,50 +16,27 @@ from plyfile import PlyData, PlyElement
 from simple_knn._C import distCUDA2
 from torch import nn
 
+from scene.smol_attribute_decoder import SmolAttributeDecoder
 from utils.general_utils import get_expon_lr_func
 from utils.graphics_utils import BasicPointCloud
 from utils.system_utils import mkdir_p
 
 
-def _build_decoder_mlp(
-    in_dim: int,
-    hidden_dim: int,
-    out_dim: int,
-    num_layers: int = 3,
-    output_activation: Optional[nn.Module] = None,
-) -> nn.Sequential:
-    """Build a decoder MLP matching Smol-GS v3 Table A6 without in-place ops."""
-    if num_layers < 1:
-        raise ValueError(f"num_layers must be >= 1, got {num_layers}.")
-    layers: List[nn.Module] = []
-    if num_layers == 1:
-        layers.append(nn.Linear(in_dim, out_dim))
-    else:
-        layers.append(nn.Linear(in_dim, hidden_dim))
-        layers.append(nn.ReLU(inplace=False))
-        for _ in range(num_layers - 2):
-            layers.append(nn.Linear(hidden_dim, hidden_dim))
-            layers.append(nn.ReLU(inplace=False))
-        layers.append(nn.Linear(hidden_dim, out_dim))
-    if output_activation is not None:
-        layers.append(output_activation)
-    return nn.Sequential(*layers)
-
-
 class SmolGaussianModel(nn.Module):
-    """Independent Abstract Gaussian representation and minimal decoder for Smol-GS.
+    """Independent Abstract Gaussian representation and formal decoder for Smol-GS.
 
     Each Abstract Gaussian i in {0, ..., N - 1} owns:
       - _xyz: [N, 3], continuous 3D center coordinate (Smol-GS v3 Sec. 3.3).
       - _feature: [N, feat_dim], abstract splat-wise feature (default feat_dim=8).
       - _scaling_controller: [N, 3], log-space size bound controller s > 0
         (Sec. 3.3 Eq. (3); NOT final 3DGS scale).
-    Plus four shared view-dependent attribute decoder MLPs (Table A6):
-      - mlp_opacity, mlp_color, mlp_rotation, mlp_scaling.
+    Plus a single SmolAttributeDecoder owning the five independent MLPs (Table A6):
+      - mlp_opacity, mlp_color, mlp_rotation, mlp_scaling, mlp_oct.
     """
 
     FORMAT_NAME = "smol_gs_abstract_gaussian"
-    FORMAT_VERSION = 2
+    FORMAT_VERSION = 3
+    DECODER_VERSION = "smol_gs_v3_step3"
     REPRESENTATION_NAME = "abstract_gaussian"
     LEGACY_PLY_PREFIXES = (
         "f_offset_",
@@ -73,21 +50,20 @@ class SmolGaussianModel(nn.Module):
         "feature": "_feature",
         "scaling_controller": "_scaling_controller",
     }
-    MLP_ATTR_NAMES = (
-        "mlp_opacity",
-        "mlp_color",
-        "mlp_rotation",
-        "mlp_scaling",
-    )
+    MLP_ATTR_NAMES = SmolAttributeDecoder.MLP_NAMES
 
     def __init__(
         self,
         feat_dim: int = 8,
         feat_init_std: float = 0.01,
         scale_xyz_lr_by_extent: bool = False,
-        pos_enc_dim: int = 0,
+        octree_depth: int = 16,
+        octree_embedding_dim: int = 8,
+        pos_enc_dim: Optional[int] = None,
         mlp_hidden_dim: int = 128,
+        octree_hidden_dim: int = 64,
         mlp_num_layers: int = 3,
+        pos_encoding_mode: str = "zero_placeholder",
         device: str = "cuda",
     ):
         super().__init__()
@@ -95,22 +71,41 @@ class SmolGaussianModel(nn.Module):
             raise ValueError(f"feat_dim must be positive, got {feat_dim}.")
         if feat_init_std <= 0:
             raise ValueError(f"feat_init_std must be positive, got {feat_init_std}.")
-        if pos_enc_dim < 0:
-            raise ValueError(f"pos_enc_dim must be non-negative, got {pos_enc_dim}.")
+        if octree_depth <= 0:
+            raise ValueError(f"octree_depth must be positive, got {octree_depth}.")
+        if pos_enc_dim is not None:
+            if pos_enc_dim <= 0:
+                raise ValueError(
+                    f"pos_enc_dim must be positive for the formal Step 3 decoder, got {pos_enc_dim}."
+                )
+            octree_embedding_dim = int(pos_enc_dim)
+        if octree_embedding_dim <= 0:
+            raise ValueError(
+                f"octree_embedding_dim must be positive, got {octree_embedding_dim}."
+            )
         if mlp_hidden_dim <= 0:
             raise ValueError(f"mlp_hidden_dim must be positive, got {mlp_hidden_dim}.")
+        if octree_hidden_dim <= 0:
+            raise ValueError(f"octree_hidden_dim must be positive, got {octree_hidden_dim}.")
         if mlp_num_layers < 1:
             raise ValueError(f"mlp_num_layers must be >= 1, got {mlp_num_layers}.")
+        if pos_encoding_mode not in SmolAttributeDecoder.POS_ENCODING_MODES:
+            raise ValueError(
+                f"Unsupported pos_encoding_mode {pos_encoding_mode!r}; "
+                f"expected one of {SmolAttributeDecoder.POS_ENCODING_MODES}."
+            )
 
         self.feat_dim = int(feat_dim)
         self.feat_init_std = float(feat_init_std)
-        # Engineering assumption (Step 2.2 Uncertainty #1): Table A5 specifies raw
-        # x lr 0.0002 -> 1e-5 without stating whether spatial_lr_scale is applied.
+        # Engineering assumption (Step 2.2 / Step 3.2): Table A5 specifies raw x lr
+        # 0.0002 -> 1e-5 without stating whether spatial_lr_scale is applied.
         self.scale_xyz_lr_by_extent = bool(scale_xyz_lr_by_extent)
-        # Step 2.4: Octree positional encoding is explicitly disabled (pos_enc_dim=0).
-        self.pos_enc_dim = int(pos_enc_dim)
+        self.octree_depth = int(octree_depth)
+        self.octree_embedding_dim = int(octree_embedding_dim)
         self.mlp_hidden_dim = int(mlp_hidden_dim)
+        self.octree_hidden_dim = int(octree_hidden_dim)
         self.mlp_num_layers = int(mlp_num_layers)
+        self.pos_encoding_mode = str(pos_encoding_mode)
         self.device = torch.device(device)
 
         # Core learnable parameters (empty until create_from_pcd / load / restore)
@@ -118,7 +113,7 @@ class SmolGaussianModel(nn.Module):
         self._feature = torch.empty(0, self.feat_dim, dtype=torch.float32, device=self.device)
         self._scaling_controller = torch.empty(0, 3, dtype=torch.float32, device=self.device)
 
-        # Engineering assumption (Step 2.2 Uncertainty #3): store scaling_controller in
+        # Engineering assumption (Step 2.2 / Step 3.2): store scaling_controller in
         # log-space and apply exp() so the size bound s > 0 holds strictly in Eq. (3).
         self.scaling_activation = torch.exp
         self.scaling_inverse_activation = torch.log
@@ -128,38 +123,56 @@ class SmolGaussianModel(nn.Module):
 
         self.optimizer: Optional[torch.optim.Adam] = None
         self._lr_schedulers: Dict[str, Any] = {}
+        self._lr_configs: Dict[str, Dict[str, Any]] = {}
+        self.current_iteration: int = 0
         self.spatial_lr_scale: float = 1.0
 
     def _init_decoder_mlps(self) -> None:
-        mlp_in_dim = self.feat_dim + self.pos_enc_dim + 4
-        self.mlp_opacity = _build_decoder_mlp(
-            mlp_in_dim,
-            self.mlp_hidden_dim,
-            1,
-            num_layers=self.mlp_num_layers,
-            output_activation=nn.Tanh(),
+        self.attribute_decoder = SmolAttributeDecoder(
+            feature_dim=self.feat_dim,
+            octree_depth=self.octree_depth,
+            octree_embedding_dim=self.octree_embedding_dim,
+            attribute_hidden_dim=self.mlp_hidden_dim,
+            octree_hidden_dim=self.octree_hidden_dim,
+            mlp_num_layers=self.mlp_num_layers,
         ).to(self.device)
-        self.mlp_color = _build_decoder_mlp(
-            mlp_in_dim,
-            self.mlp_hidden_dim,
-            3,
-            num_layers=self.mlp_num_layers,
-            output_activation=nn.Sigmoid(),
-        ).to(self.device)
-        self.mlp_rotation = _build_decoder_mlp(
-            mlp_in_dim,
-            self.mlp_hidden_dim,
-            4,
-            num_layers=self.mlp_num_layers,
-            output_activation=None,
-        ).to(self.device)
-        self.mlp_scaling = _build_decoder_mlp(
-            mlp_in_dim,
-            self.mlp_hidden_dim,
-            3,
-            num_layers=self.mlp_num_layers,
-            output_activation=None,
-        ).to(self.device)
+
+    @property
+    def pos_enc_dim(self) -> int:
+        return self.octree_embedding_dim
+
+    @property
+    def octree_code_dim(self) -> int:
+        return self.attribute_decoder.octree_code_dim
+
+    @property
+    def augmented_feature_dim(self) -> int:
+        return self.attribute_decoder.augmented_feature_dim
+
+    @property
+    def get_attribute_decoder(self) -> SmolAttributeDecoder:
+        return self.attribute_decoder
+
+    # Read-only @property proxies prevent duplicate submodule registration in self._modules.
+    @property
+    def mlp_opacity(self) -> nn.Module:
+        return self.attribute_decoder.mlp_opacity
+
+    @property
+    def mlp_color(self) -> nn.Module:
+        return self.attribute_decoder.mlp_color
+
+    @property
+    def mlp_rotation(self) -> nn.Module:
+        return self.attribute_decoder.mlp_rotation
+
+    @property
+    def mlp_scaling(self) -> nn.Module:
+        return self.attribute_decoder.mlp_scaling
+
+    @property
+    def mlp_oct(self) -> nn.Module:
+        return self.attribute_decoder.mlp_oct
 
     @property
     def num_gaussians(self) -> int:
@@ -183,19 +196,23 @@ class SmolGaussianModel(nn.Module):
 
     @property
     def get_opacity_mlp(self) -> nn.Module:
-        return self.mlp_opacity
+        return self.attribute_decoder.mlp_opacity
 
     @property
     def get_color_mlp(self) -> nn.Module:
-        return self.mlp_color
+        return self.attribute_decoder.mlp_color
 
     @property
     def get_rotation_mlp(self) -> nn.Module:
-        return self.mlp_rotation
+        return self.attribute_decoder.mlp_rotation
 
     @property
     def get_scaling_mlp(self) -> nn.Module:
-        return self.mlp_scaling
+        return self.attribute_decoder.mlp_scaling
+
+    @property
+    def get_octree_mlp(self) -> nn.Module:
+        return self.attribute_decoder.mlp_oct
 
     @property
     def get_anchor(self) -> torch.Tensor:
@@ -253,7 +270,7 @@ class SmolGaussianModel(nn.Module):
         dist2 = self._compute_initial_dist2(fused_points)
         scale_ctrl = self.scaling_inverse_activation(torch.sqrt(dist2)).unsqueeze(-1).repeat(1, 3)
 
-        # Engineering assumption (Step 2.2 Uncertainty #2): Sec. 3.5 specifies random
+        # Engineering assumption (Step 2.2 / Step 3.2): Sec. 3.5 specifies random
         # feature initialization without distribution details; use zero-mean Gaussian.
         features = (
             torch.randn(
@@ -310,10 +327,15 @@ class SmolGaussianModel(nn.Module):
                 "lr_final": float(getattr(training_args, "smol_mlp_scaling_lr_final", 0.004)),
                 "max_steps": mlp_max_steps,
             },
+            "mlp_oct": {
+                "lr_init": float(getattr(training_args, "smol_mlp_oct_lr_init", 0.008)),
+                "lr_final": float(getattr(training_args, "smol_mlp_oct_lr_final", 0.008)),
+                "max_steps": mlp_max_steps,
+            },
         }
 
     def training_setup(self, training_args: Any = None) -> None:
-        """Register Abstract Gaussian parameters and decoder MLPs with Table A5 LR schedulers."""
+        """Register Abstract Gaussian parameters and 5 decoder MLPs with Table A5 LR schedulers."""
         if self.num_gaussians == 0:
             raise RuntimeError("Cannot setup optimizer before initializing parameters.")
         self._validate_parameter_consistency()
@@ -350,9 +372,16 @@ class SmolGaussianModel(nn.Module):
                 "lr": lr_configs["mlp_scaling"]["lr_init"],
                 "name": "mlp_scaling",
             },
+            {
+                "params": list(self.mlp_oct.parameters()),
+                "lr": lr_configs["mlp_oct"]["lr_init"],
+                "name": "mlp_oct",
+            },
         ]
 
         self.optimizer = torch.optim.Adam(param_groups, lr=0.0, eps=1e-15)
+        self._lr_configs = {name: dict(cfg) for name, cfg in lr_configs.items()}
+        self.current_iteration = 0
         self._lr_schedulers = {
             name: get_expon_lr_func(
                 lr_init=cfg["lr_init"],
@@ -404,13 +433,55 @@ class SmolGaussianModel(nn.Module):
         if self.optimizer is None:
             raise RuntimeError("Optimizer is not initialized.")
 
+        self.current_iteration = int(iteration)
         updated: Dict[str, float] = {}
         for param_group in self.optimizer.param_groups:
             name = param_group["name"]
-            lr = float(self._lr_schedulers[name](iteration))
+            lr = float(self._lr_schedulers[name](self.current_iteration))
             param_group["lr"] = lr
             updated[name] = lr
         return updated
+
+    def audit_optimizer_state(self) -> Dict[str, Any]:
+        """Audit optimizer parameter groups, scheduler alignment, and active status."""
+        self.verify_optimizer_registration()
+        groups_info: List[Dict[str, Any]] = []
+        total_elements = 0
+        for group in self.optimizer.param_groups:
+            name = group["name"]
+            params = group["params"]
+            num_elems = sum(int(p.numel()) for p in params)
+            total_elements += num_elems
+            cfg = self._lr_configs.get(name, {})
+            has_state = any(p in self.optimizer.state for p in params)
+            if name == "mlp_oct" and self.pos_encoding_mode == "zero_placeholder":
+                active = False
+                status = "registered_bypassed_zero_placeholder"
+            else:
+                active = True
+                status = "active"
+            groups_info.append(
+                {
+                    "name": name,
+                    "num_tensors": len(params),
+                    "num_elements": num_elems,
+                    "active_in_current_mode": active,
+                    "status": status,
+                    "lr_init": float(cfg.get("lr_init", group["lr"])),
+                    "lr_final": float(cfg.get("lr_final", group["lr"])),
+                    "max_steps": int(cfg.get("max_steps", 30_000)),
+                    "current_lr": float(group["lr"]),
+                    "has_adam_state": has_state,
+                    "device": str(params[0].device),
+                }
+            )
+        return {
+            "num_groups": len(groups_info),
+            "total_elements": total_elements,
+            "current_iteration": self.current_iteration,
+            "pos_encoding_mode": self.pos_encoding_mode,
+            "groups": groups_info,
+        }
 
     def _update_optimizer_tensor(
         self,
@@ -497,20 +568,52 @@ class SmolGaussianModel(nn.Module):
         self._validate_parameter_consistency()
         return updated
 
-    def capture(self) -> Dict[str, Any]:
-        """Serialize versioned Abstract Gaussian state, decoder MLPs, and optimizer state."""
+    def _build_metadata_config(self) -> Dict[str, Any]:
+        return {
+            "feat_dim": self.feat_dim,
+            "feat_init_std": self.feat_init_std,
+            "scale_xyz_lr_by_extent": self.scale_xyz_lr_by_extent,
+            "octree_depth": self.octree_depth,
+            "octree_code_dim": self.octree_code_dim,
+            "octree_embedding_dim": self.octree_embedding_dim,
+            "pos_enc_dim": self.octree_embedding_dim,
+            "augmented_feature_dim": self.augmented_feature_dim,
+            "mlp_hidden_dim": self.mlp_hidden_dim,
+            "octree_hidden_dim": self.octree_hidden_dim,
+            "mlp_num_layers": self.mlp_num_layers,
+            "pos_encoding_mode": self.pos_encoding_mode,
+        }
+
+    def capture(self, iteration: Optional[int] = None) -> Dict[str, Any]:
+        """Serialize versioned Abstract Gaussian state, 5 decoder MLPs, scheduler, and optimizer state."""
         self._validate_parameter_consistency()
+        iter_to_save = self.current_iteration if iteration is None else int(iteration)
+        opt_state_cpu = None
+        if self.optimizer is not None:
+            raw_opt = self.optimizer.state_dict()
+            opt_state_cpu = {
+                "state": {
+                    k: {
+                        sk: (sv.detach().cpu().clone() if torch.is_tensor(sv) else sv)
+                        for sk, sv in sdict.items()
+                    }
+                    for k, sdict in raw_opt["state"].items()
+                },
+                "param_groups": [dict(g) for g in raw_opt["param_groups"]],
+            }
         return {
             "format_name": self.FORMAT_NAME,
             "format_version": self.FORMAT_VERSION,
+            "decoder_version": self.DECODER_VERSION,
             "representation": self.REPRESENTATION_NAME,
-            "config": {
-                "feat_dim": self.feat_dim,
-                "feat_init_std": self.feat_init_std,
-                "scale_xyz_lr_by_extent": self.scale_xyz_lr_by_extent,
-                "pos_enc_dim": self.pos_enc_dim,
-                "mlp_hidden_dim": self.mlp_hidden_dim,
-                "mlp_num_layers": self.mlp_num_layers,
+            "iteration": iter_to_save,
+            "config": self._build_metadata_config(),
+            "lr_configs": {k: dict(v) for k, v in self._lr_configs.items()},
+            "optimizer_hyperparams": {
+                "type": "Adam",
+                "eps": 1e-15,
+                "betas": (0.9, 0.999),
+                "weight_decay": 0.0,
             },
             "params": {
                 "xyz": self._xyz.detach().cpu().clone(),
@@ -521,12 +624,12 @@ class SmolGaussianModel(nn.Module):
                 name: {k: v.detach().cpu().clone() for k, v in getattr(self, name).state_dict().items()}
                 for name in self.MLP_ATTR_NAMES
             },
-            "optimizer": self.optimizer.state_dict() if self.optimizer is not None else None,
+            "optimizer": opt_state_cpu,
             "spatial_lr_scale": self.spatial_lr_scale,
         }
 
-    def restore(self, model_state: Any, training_args: Any = None) -> None:
-        """Validate and restore Abstract Gaussian state and decoder MLPs from capture()."""
+    def restore(self, model_state: Any, training_args: Any = None) -> int:
+        """Validate and restore Abstract Gaussian state, 5 decoder MLPs, scheduler, and optimizer."""
         if not isinstance(model_state, dict):
             raise ValueError(
                 "Invalid checkpoint format: expected Smol-GS dict checkpoint, "
@@ -537,10 +640,21 @@ class SmolGaussianModel(nn.Module):
                 f"Unsupported checkpoint format_name: {model_state.get('format_name')!r}. "
                 f"Expected {self.FORMAT_NAME!r}."
             )
-        if model_state.get("format_version") != self.FORMAT_VERSION:
+        version = model_state.get("format_version")
+        if version == 2:
             raise ValueError(
-                f"Unsupported checkpoint format_version: {model_state.get('format_version')!r}. "
+                "Incompatible checkpoint format_version=2 (Step 2 temporary 12-dim 4-MLP decoder): "
+                "cannot silently load into Step 3 formal 20-dim 5-MLP decoder (format_version=3)."
+            )
+        if version != self.FORMAT_VERSION:
+            raise ValueError(
+                f"Unsupported checkpoint format_version: {version!r}. "
                 f"Expected {self.FORMAT_VERSION}."
+            )
+        dec_ver = model_state.get("decoder_version")
+        if dec_ver is not None and dec_ver != self.DECODER_VERSION:
+            raise ValueError(
+                f"Incompatible decoder_version: {dec_ver!r}. Expected {self.DECODER_VERSION!r}."
             )
 
         params = model_state.get("params")
@@ -552,29 +666,38 @@ class SmolGaussianModel(nn.Module):
             raise ValueError(f"Checkpoint missing required 'mlp_state_dicts' keys: {self.MLP_ATTR_NAMES}.")
 
         new_feat_dim = int(cfg.get("feat_dim", params["feature"].shape[1]))
-        new_pos_enc_dim = int(cfg.get("pos_enc_dim", self.pos_enc_dim))
+        new_octree_depth = int(cfg.get("octree_depth", self.octree_depth))
+        new_octree_embedding_dim = int(
+            cfg.get("octree_embedding_dim", cfg.get("pos_enc_dim", self.octree_embedding_dim))
+        )
         new_hidden_dim = int(cfg.get("mlp_hidden_dim", self.mlp_hidden_dim))
+        new_octree_hidden_dim = int(cfg.get("octree_hidden_dim", self.octree_hidden_dim))
         new_num_layers = int(cfg.get("mlp_num_layers", self.mlp_num_layers))
         rebuild_mlps = (
             new_feat_dim != self.feat_dim
-            or new_pos_enc_dim != self.pos_enc_dim
+            or new_octree_depth != self.octree_depth
+            or new_octree_embedding_dim != self.octree_embedding_dim
             or new_hidden_dim != self.mlp_hidden_dim
+            or new_octree_hidden_dim != self.octree_hidden_dim
             or new_num_layers != self.mlp_num_layers
         )
 
         self.feat_dim = new_feat_dim
         self.feat_init_std = float(cfg.get("feat_init_std", self.feat_init_std))
         self.scale_xyz_lr_by_extent = bool(cfg.get("scale_xyz_lr_by_extent", self.scale_xyz_lr_by_extent))
-        self.pos_enc_dim = new_pos_enc_dim
+        self.octree_depth = new_octree_depth
+        self.octree_embedding_dim = new_octree_embedding_dim
         self.mlp_hidden_dim = new_hidden_dim
+        self.octree_hidden_dim = new_octree_hidden_dim
         self.mlp_num_layers = new_num_layers
+        self.pos_encoding_mode = str(cfg.get("pos_encoding_mode", self.pos_encoding_mode))
         self.spatial_lr_scale = float(model_state.get("spatial_lr_scale", 1.0))
 
         if rebuild_mlps:
             self._init_decoder_mlps()
 
         for name in self.MLP_ATTR_NAMES:
-            getattr(self, name).load_state_dict(mlp_states[name])
+            getattr(self, name).load_state_dict(mlp_states[name], strict=True)
 
         self._xyz = nn.Parameter(params["xyz"].to(device=self.device, dtype=torch.float32).requires_grad_(True))
         self._feature = nn.Parameter(
@@ -585,22 +708,45 @@ class SmolGaussianModel(nn.Module):
         )
         self._validate_parameter_consistency()
 
+        restored_iter = int(model_state.get("iteration", 0))
+        saved_lr_configs = model_state.get("lr_configs")
         opt_dict = model_state.get("optimizer")
-        if training_args is not None or opt_dict is not None:
+        if training_args is not None or opt_dict is not None or saved_lr_configs:
             self.training_setup(training_args)
+            if training_args is None and isinstance(saved_lr_configs, dict) and set(saved_lr_configs.keys()) == set(self._lr_configs.keys()):
+                self._lr_configs = {k: dict(v) for k, v in saved_lr_configs.items()}
+                self._lr_schedulers = {
+                    name: get_expon_lr_func(
+                        lr_init=cfg_item["lr_init"],
+                        lr_final=cfg_item["lr_final"],
+                        lr_delay_steps=0,
+                        lr_delay_mult=1.0,
+                        max_steps=cfg_item["max_steps"],
+                    )
+                    for name, cfg_item in self._lr_configs.items()
+                }
             if opt_dict is not None:
                 self.optimizer.load_state_dict(opt_dict)
+                for p, state in self.optimizer.state.items():
+                    for k, v in list(state.items()):
+                        if torch.is_tensor(v):
+                            state[k] = v.to(device=p.device)
                 self.verify_optimizer_registration()
+            self.update_learning_rate(restored_iter)
+        else:
+            self.current_iteration = restored_iter
 
-    def save_checkpoint(self, path: str) -> None:
+        return restored_iter
+
+    def save_checkpoint(self, path: str, iteration: Optional[int] = None) -> None:
         parent = os.path.dirname(path)
         if parent:
             mkdir_p(parent)
-        torch.save(self.capture(), path)
+        torch.save(self.capture(iteration=iteration), path)
 
-    def load_checkpoint(self, path: str, training_args: Any = None) -> None:
+    def load_checkpoint(self, path: str, training_args: Any = None) -> int:
         state = torch.load(path, map_location="cpu")
-        self.restore(state, training_args=training_args)
+        return self.restore(state, training_args=training_args)
 
     def save_mlp_checkpoints(self, path: str) -> None:
         parent = os.path.dirname(path)
@@ -609,12 +755,8 @@ class SmolGaussianModel(nn.Module):
         payload = {
             "format_name": self.FORMAT_NAME,
             "format_version": self.FORMAT_VERSION,
-            "config": {
-                "feat_dim": self.feat_dim,
-                "pos_enc_dim": self.pos_enc_dim,
-                "mlp_hidden_dim": self.mlp_hidden_dim,
-                "mlp_num_layers": self.mlp_num_layers,
-            },
+            "decoder_version": self.DECODER_VERSION,
+            "config": self._build_metadata_config(),
         }
         for name in self.MLP_ATTR_NAMES:
             payload[name] = {k: v.detach().cpu().clone() for k, v in getattr(self, name).state_dict().items()}
@@ -624,20 +766,35 @@ class SmolGaussianModel(nn.Module):
         payload = torch.load(path, map_location="cpu")
         if not isinstance(payload, dict) or payload.get("format_name") != self.FORMAT_NAME:
             raise ValueError(f"Rejected non-Smol-GS MLP checkpoint at {path}.")
-        if payload.get("format_version") != self.FORMAT_VERSION:
+        version = payload.get("format_version")
+        if version == 2:
             raise ValueError(
-                f"Incompatible MLP checkpoint format_version: {payload.get('format_version')!r}."
+                f"Incompatible MLP checkpoint format_version=2 (Step 2 temporary 12-dim 4-MLP) at {path}: "
+                "cannot silently load into Step 3 formal 20-dim 5-MLP decoder (format_version=3)."
+            )
+        if version != self.FORMAT_VERSION:
+            raise ValueError(
+                f"Incompatible MLP checkpoint format_version: {version!r}. Expected {self.FORMAT_VERSION}."
+            )
+        dec_ver = payload.get("decoder_version")
+        if dec_ver is not None and dec_ver != self.DECODER_VERSION:
+            raise ValueError(
+                f"Incompatible MLP decoder_version: {dec_ver!r}. Expected {self.DECODER_VERSION!r}."
             )
         cfg = payload.get("config", {})
         if (
             int(cfg.get("feat_dim", -1)) != self.feat_dim
-            or int(cfg.get("pos_enc_dim", -1)) != self.pos_enc_dim
+            or int(cfg.get("octree_depth", -1)) != self.octree_depth
+            or int(cfg.get("octree_embedding_dim", -1)) != self.octree_embedding_dim
             or int(cfg.get("mlp_hidden_dim", -1)) != self.mlp_hidden_dim
+            or int(cfg.get("octree_hidden_dim", -1)) != self.octree_hidden_dim
             or int(cfg.get("mlp_num_layers", -1)) != self.mlp_num_layers
         ):
             raise ValueError(f"MLP architecture config mismatch when loading {path}: {cfg}.")
         for name in self.MLP_ATTR_NAMES:
-            getattr(self, name).load_state_dict(payload[name])
+            if name not in payload:
+                raise ValueError(f"MLP checkpoint at {path} missing required state_dict '{name}'.")
+            getattr(self, name).load_state_dict(payload[name], strict=True)
 
     def construct_list_of_abstract_attributes(self) -> List[str]:
         attrs = ["x", "y", "z"]
@@ -670,6 +827,10 @@ class SmolGaussianModel(nn.Module):
             "note=internal_abstract_gaussian_not_standard_3dgs_ply",
         ]
         PlyData([el], comments=comments).write(path)
+
+    def save_ply(self, path: str) -> None:
+        # [COMPATIBILITY-ONLY] Alias for unified Scene.save() interface.
+        self.save_abstract_ply(path)
 
     def load_abstract_ply(self, path: str) -> None:
         """Load internal Abstract Gaussian PLY, rejecting legacy HAC++ and 3DGS PLY files."""

@@ -70,9 +70,13 @@ class ModelParams(ParamGroup):
         self.smol_feat_init_std = 0.01
         self.smol_mlp_hidden_dim = 128
         self.smol_mlp_num_layers = 3
-        self.smol_pos_enc_dim = 0
+        self.smol_octree_depth = 16
+        self.smol_octree_embedding_dim = 8
+        self.smol_octree_hidden_dim = 64
+        self.smol_pos_enc_dim = 8
+        self.smol_pos_encoding_mode = "zero_placeholder"
         self.smol_use_prefilter = False
-        self.smol_opacity_threshold = 0.0
+        self.smol_validate_inputs = False
         super().__init__(parser, "Loading Parameters", sentinel)
 
     def extract(self, args):
@@ -185,6 +189,8 @@ class OptimizationParams(ParamGroup):
         self.smol_mlp_rotation_lr_final = 0.004
         self.smol_mlp_scaling_lr_init = 0.004
         self.smol_mlp_scaling_lr_final = 0.004
+        self.smol_mlp_oct_lr_init = 0.008
+        self.smol_mlp_oct_lr_final = 0.008
         self.smol_mlp_lr_max_steps = 30_000
 
         super().__init__(parser, "Optimization Parameters")

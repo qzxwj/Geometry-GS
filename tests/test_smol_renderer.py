@@ -104,11 +104,13 @@ class TestSmolRendererAndGraph(unittest.TestCase):
         rot_norms = torch.linalg.norm(decoded["rotations"], dim=-1)
         self.assertTrue(torch.allclose(rot_norms, torch.ones_like(rot_norms), atol=1e-5))
 
-        out = render_smol(cam, model, self.pipe, self.bg_color, use_prefilter=False)
+        out = render_smol(cam, model, self.pipe, self.bg_color, use_prefilter=False, validate_inputs=True)
         self.assertEqual(tuple(out["render"].shape), (3, 128, 128))
         self.assertTrue(torch.isfinite(out["render"]).all().item())
         self.assertEqual(out["num_abstract"], n_total)
-        self.assertLessEqual(out["num_rendered"], n_total)
+        self.assertEqual(out["num_rendered"], n_total)
+        self.assertEqual(out["pos_encoding_mode"], "zero_placeholder")
+        self.assertFalse(out["used_mlp_oct"])
 
     def test_camera_direction_sign_and_near_zero_distance(self) -> None:
         cam = make_camera()
@@ -199,13 +201,72 @@ class TestSmolRendererAndGraph(unittest.TestCase):
         self.assertGreater(model._feature.grad[vis_idx].norm().item(), 0.0)
         self.assertGreater(model._scaling_controller.grad[vis_idx].norm().item(), 0.0)
 
-        # Every parameter in all 4 decoder MLPs must have finite, non-zero grads
-        for mlp_name in SmolGaussianModel.MLP_ATTR_NAMES:
+        # Every parameter in the 4 attribute MLPs must have finite, non-zero grads;
+        # mlp_oct is explicitly bypassed in zero_placeholder mode so its grads stay None.
+        for mlp_name in ("mlp_opacity", "mlp_color", "mlp_rotation", "mlp_scaling"):
             mlp = getattr(model, mlp_name)
             for p_idx, p in enumerate(mlp.parameters()):
                 self.assertIsNotNone(p.grad, f"{mlp_name}.param[{p_idx}].grad is None")
                 self.assertTrue(torch.isfinite(p.grad).all().item())
                 self.assertGreater(p.grad.norm().item(), 0.0, f"{mlp_name}.param[{p_idx}].grad is zero")
+
+        for p_idx, p in enumerate(model.mlp_oct.parameters()):
+            self.assertIsNone(p.grad, f"mlp_oct.param[{p_idx}] should stay None in zero_placeholder mode")
+
+    def test_negative_raw_opacity_not_culled_and_view_dependent_attrs(self) -> None:
+        pcd = make_front_and_back_pcd(n_front=48, n_back=0, seed=31)
+        model = SmolGaussianModel(feat_dim=8, device=self.device)
+        model.create_from_pcd(pcd, spatial_lr_scale=1.0)
+        with torch.no_grad():
+            model._scaling_controller.add_(0.5)
+            # Force negative raw_opacity output so only abs(tanh(...)) keeps splats positive
+            model.mlp_opacity[-2].bias.fill_(-0.6)
+        model.training_setup(self.opt_args)
+
+        cam_a = make_camera(t_vec=np.array([0.0, 0.0, 4.0], dtype=np.float32))
+        cam_b = make_camera(t_vec=np.array([2.5, 1.5, 3.0], dtype=np.float32))
+
+        out_a = render_smol(cam_a, model, self.pipe, self.bg_color, return_debug=True, validate_inputs=True)
+        out_b = render_smol(cam_b, model, self.pipe, self.bg_color, return_debug=True, validate_inputs=True)
+
+        self.assertTrue(torch.all(out_a["debug"]["raw_opacity"] < 0.0).item())
+        self.assertTrue(torch.all(out_a["opacity"] > 0.0).item())
+        self.assertEqual(out_a["num_rendered"], 48)
+
+        # Verify view-dependent attribute changes directly at the MLP output level
+        self.assertGreater((out_a["colors"] - out_b["colors"]).abs().max().item(), 1e-5)
+        self.assertGreater((out_a["opacity"] - out_b["opacity"]).abs().max().item(), 1e-5)
+        self.assertGreater((out_a["scales"] - out_b["scales"]).abs().max().item(), 1e-5)
+        self.assertGreater((out_a["rotations"] - out_b["rotations"]).abs().max().item(), 1e-5)
+
+        out_a["render"].sum().backward()
+        self.assertGreater(model._feature.grad.norm().item(), 0.0)
+        self.assertGreater(model.mlp_opacity[-2].bias.grad.abs().item(), 0.0)
+
+    def test_octree_code_mode_end_to_end_gradients(self) -> None:
+        pcd = make_front_and_back_pcd(n_front=40, n_back=0, seed=41)
+        model = SmolGaussianModel(feat_dim=8, pos_encoding_mode="octree_code", device=self.device)
+        model.create_from_pcd(pcd, spatial_lr_scale=1.0)
+        with torch.no_grad():
+            model._scaling_controller.add_(0.4)
+        cam = make_camera()
+        oct_code = torch.randint(0, 2, (40, 48), device=self.device).float()
+
+        pkg = render_smol(
+            cam,
+            model,
+            self.pipe,
+            self.bg_color,
+            octree_code=oct_code,
+            validate_inputs=True,
+            validate_binary_code=True,
+        )
+        self.assertTrue(pkg["used_mlp_oct"])
+        pkg["render"].sum().backward()
+        for mlp_name in SmolGaussianModel.MLP_ATTR_NAMES:
+            for p_idx, p in enumerate(getattr(model, mlp_name).parameters()):
+                self.assertIsNotNone(p.grad, f"{mlp_name}.param[{p_idx}].grad is None")
+                self.assertGreater(p.grad.norm().item(), 0.0)
 
     def test_multi_step_optimization_and_save_renders(self) -> None:
         pcd = make_front_and_back_pcd(n_front=128, n_back=0, seed=17)
@@ -276,8 +337,9 @@ class TestSmolRendererAndGraph(unittest.TestCase):
         model.create_from_pcd(pcd, spatial_lr_scale=1.0)
         cam = make_camera()
 
-        # Threshold > 1.0 guarantees opacity_mask is empty (M == 0)
-        pkg = render_smol(cam, model, self.pipe, self.bg_color, opacity_threshold=1.5)
+        # Empty visible_mask tests M == 0 safe rendering without synthetic opacity thresholding
+        empty_mask = torch.zeros(model.num_gaussians, dtype=torch.bool, device=self.device)
+        pkg = render_smol(cam, model, self.pipe, self.bg_color, visible_mask=empty_mask, validate_inputs=True)
         self.assertEqual(pkg["num_rendered"], 0)
         self.assertEqual(tuple(pkg["render"].shape), (3, 128, 128))
         self.assertEqual(float(pkg["render"].abs().sum().item()), 0.0)

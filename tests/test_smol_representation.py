@@ -118,8 +118,10 @@ class TestSmolGaussianRepresentation(unittest.TestCase):
         for p in core_params:
             self.assertEqual(p.ndim, 2)
             self.assertEqual(p.shape[0], n_pts)
-        # 3 per-Gaussian tensors + 4 MLPs * 3 layers * (weight + bias) = 27 parameters
-        self.assertEqual(len(list(model.parameters())), 3 + 4 * 3 * 2)
+        # 3 per-Gaussian tensors + 5 MLPs * 3 layers * (weight + bias) = 33 parameters
+        self.assertEqual(len(list(model.parameters())), 3 + 5 * 3 * 2)
+        self.assertEqual(model.octree_code_dim, 48)
+        self.assertEqual(model.augmented_feature_dim, 20)
 
     def test_optimizer_registration_and_lr_schedule(self) -> None:
         model = SmolGaussianModel(feat_dim=8, device=self.device)
@@ -138,6 +140,7 @@ class TestSmolGaussianRepresentation(unittest.TestCase):
                 "mlp_color",
                 "mlp_rotation",
                 "mlp_scaling",
+                "mlp_oct",
             },
         )
 
@@ -150,6 +153,7 @@ class TestSmolGaussianRepresentation(unittest.TestCase):
         self.assertAlmostEqual(lrs_0["mlp_color"], 0.008, places=9)
         self.assertAlmostEqual(lrs_0["mlp_rotation"], 0.004, places=9)
         self.assertAlmostEqual(lrs_0["mlp_scaling"], 0.004, places=9)
+        self.assertAlmostEqual(lrs_0["mlp_oct"], 0.008, places=9)
 
         lrs_mid = model.update_learning_rate(15_000)
         expected_xyz_mid = float(np.exp(0.5 * np.log(0.0002) + 0.5 * np.log(1e-5)))
@@ -157,6 +161,7 @@ class TestSmolGaussianRepresentation(unittest.TestCase):
         self.assertAlmostEqual(lrs_mid["xyz"], expected_xyz_mid, places=8)
         self.assertAlmostEqual(lrs_mid["feature"], 0.0075, places=8)
         self.assertAlmostEqual(lrs_mid["scaling_controller"], expected_scale_mid, places=8)
+        self.assertAlmostEqual(lrs_mid["mlp_oct"], 0.008, places=9)
 
         lrs_end = model.update_learning_rate(30_000)
         self.assertAlmostEqual(lrs_end["xyz"], 1e-5, places=9)
@@ -166,6 +171,14 @@ class TestSmolGaussianRepresentation(unittest.TestCase):
         self.assertAlmostEqual(lrs_end["mlp_color"], 5e-5, places=9)
         self.assertAlmostEqual(lrs_end["mlp_rotation"], 0.004, places=9)
         self.assertAlmostEqual(lrs_end["mlp_scaling"], 0.004, places=9)
+        self.assertAlmostEqual(lrs_end["mlp_oct"], 0.008, places=9)
+
+        audit = model.audit_optimizer_state()
+        self.assertEqual(audit["num_groups"], 8)
+        self.assertEqual(audit["current_iteration"], 30_000)
+        oct_entry = [g for g in audit["groups"] if g["name"] == "mlp_oct"][0]
+        self.assertFalse(oct_entry["active_in_current_mode"])
+        self.assertEqual(oct_entry["status"], "registered_bypassed_zero_placeholder")
 
     def test_gradient_flow_and_optimizer_step(self) -> None:
         model = SmolGaussianModel(feat_dim=8, device=self.device)
@@ -224,8 +237,14 @@ class TestSmolGaussianRepresentation(unittest.TestCase):
         model.update_learning_rate(10)
 
         for _ in range(2):
+            oct_code = torch.randint(0, 2, (30, 48), device=self.device).float()
             f_aug = torch.cat(
-                [model.get_feature, torch.zeros((30, 4), device=self.device)], dim=-1
+                [
+                    model.get_feature,
+                    torch.zeros((30, 4), device=self.device),
+                    model.get_octree_mlp(oct_code),
+                ],
+                dim=-1,
             )
             loss = (
                 model.get_xyz.pow(2).sum()
@@ -242,10 +261,12 @@ class TestSmolGaussianRepresentation(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             ckpt_path = os.path.join(tmpdir, "smol_ckpt.pth")
-            model.save_checkpoint(ckpt_path)
+            model.save_checkpoint(ckpt_path, iteration=123)
 
             restored = SmolGaussianModel(feat_dim=8, device=self.device)
-            restored.load_checkpoint(ckpt_path, training_args=self.opt_args)
+            restored_iter = restored.load_checkpoint(ckpt_path)
+            self.assertEqual(restored_iter, 123)
+            self.assertEqual(restored.current_iteration, 123)
 
             self.assertEqual(restored.feat_dim, 12)
             self.assertEqual(restored.num_gaussians, 30)
@@ -263,11 +284,36 @@ class TestSmolGaussianRepresentation(unittest.TestCase):
             # Verify Adam optimizer states match for all groups
             for g_orig, g_rest in zip(model.optimizer.param_groups, restored.optimizer.param_groups):
                 for p_orig, p_rest in zip(g_orig["params"], g_rest["params"]):
-                    st_orig = model.optimizer.state[p_orig]
-                    st_rest = restored.optimizer.state[p_rest]
-                    self.assertTrue(torch.allclose(st_orig["exp_avg"], st_rest["exp_avg"], atol=1e-7))
-                    self.assertTrue(torch.allclose(st_orig["exp_avg_sq"], st_rest["exp_avg_sq"], atol=1e-7))
-                    self.assertEqual(float(st_orig["step"]), float(st_rest["step"]))
+                    if p_orig in model.optimizer.state:
+                        st_orig = model.optimizer.state[p_orig]
+                        st_rest = restored.optimizer.state[p_rest]
+                        self.assertTrue(torch.allclose(st_orig["exp_avg"], st_rest["exp_avg"], atol=1e-7))
+                        self.assertTrue(torch.allclose(st_orig["exp_avg_sq"], st_rest["exp_avg_sq"], atol=1e-7))
+                        self.assertEqual(float(st_orig["step"]), float(st_rest["step"]))
+
+            # Verify scheduler continuation matches after restore without training_args
+            lrs_orig_next = model.update_learning_rate(124)
+            lrs_rest_next = restored.update_learning_rate(124)
+            for k in lrs_orig_next:
+                self.assertAlmostEqual(lrs_orig_next[k], lrs_rest_next[k], places=10)
+
+            # Reject Step 2 format_version=2 checkpoint explicitly (never strict=False)
+            step2_ckpt = copy_dict = {
+                "format_name": SmolGaussianModel.FORMAT_NAME,
+                "format_version": 2,
+                "params": {},
+                "mlp_state_dicts": {},
+            }
+            with self.assertRaisesRegex(ValueError, "format_version=2"):
+                restored.restore(step2_ckpt)
+
+            step2_mlp_path = os.path.join(tmpdir, "step2_mlp.pth")
+            torch.save(
+                {"format_name": SmolGaussianModel.FORMAT_NAME, "format_version": 2, "config": {}},
+                step2_mlp_path,
+            )
+            with self.assertRaisesRegex(ValueError, "format_version=2"):
+                restored.load_mlp_checkpoints(step2_mlp_path)
 
             # Also verify save_mlp_checkpoints / load_mlp_checkpoints roundtrip
             mlp_path = os.path.join(tmpdir, "smol_mlp.pth")
