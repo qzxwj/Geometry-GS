@@ -24,7 +24,11 @@ from scene.smol_attribute_decoder import (
     compute_viewing_information,
     normalize_quaternions_safe,
 )
-from scene.smol_gaussian_model import SmolGaussianModel
+from scene.smol_gaussian_model import (
+    SmolGaussianModel,
+    normalize_pos_encoding_mode,
+    public_pos_encoding_name,
+)
 
 # Compatibility alias for existing callers/tests importing compute_view_features
 compute_view_features = compute_viewing_information
@@ -167,6 +171,7 @@ def decode_abstract_gaussians(
     pc: SmolGaussianModel,
     visible_mask: Optional[torch.Tensor] = None,
     pos_encoding_mode: Optional[str] = None,
+    positional_encoding: Optional[str] = None,
     octree_code: Optional[torch.Tensor] = None,
     octree_embedding: Optional[torch.Tensor] = None,
     validate_inputs: bool = False,
@@ -178,7 +183,10 @@ def decode_abstract_gaussians(
     feat_all = pc.get_feature
     s_ctrl_all = pc.get_scaling_controller
     num_total = xyz_all.shape[0]
-    mode = pc.pos_encoding_mode if pos_encoding_mode is None else pos_encoding_mode
+    raw_mode = pc.pos_encoding_mode if positional_encoding is None and pos_encoding_mode is None else (
+        positional_encoding if positional_encoding is not None else pos_encoding_mode
+    )
+    mode = normalize_pos_encoding_mode(raw_mode)
 
     all_indices = torch.arange(num_total, dtype=torch.long, device=xyz_all.device)
     if visible_mask is None:
@@ -189,6 +197,11 @@ def decode_abstract_gaussians(
             raise ValueError(
                 f"visible_mask shape mismatch: expected ({num_total},), got {tuple(visible_mask_bool.shape)}."
             )
+
+    if mode == "octree_code" and octree_code is None:
+        # Compute fresh global [N, 3R] Morton codes over ALL N Gaussians before visible_mask slicing
+        # so every camera sees the exact same global AABB & positional encoding per Gaussian.
+        octree_code = pc.compute_octree_positional_code(validate_inputs=validate_inputs)
 
     visible_indices = all_indices[visible_mask_bool]
     xyz_vis = xyz_all[visible_mask_bool]
@@ -256,6 +269,7 @@ def decode_abstract_gaussians(
         "num_visible_prefilter": num_vis,
         "num_rendered": num_vis,
         "pos_encoding_mode": mode,
+        "positional_encoding": public_pos_encoding_name(mode),
         "used_mlp_oct": used_mlp_oct,
     }
     if return_debug:
@@ -272,6 +286,7 @@ def render_smol(
     visible_mask: Optional[torch.Tensor] = None,
     use_prefilter: bool = False,
     pos_encoding_mode: Optional[str] = None,
+    positional_encoding: Optional[str] = None,
     octree_code: Optional[torch.Tensor] = None,
     octree_embedding: Optional[torch.Tensor] = None,
     retain_grad: bool = False,
@@ -294,6 +309,7 @@ def render_smol(
         pc=pc,
         visible_mask=visible_mask,
         pos_encoding_mode=pos_encoding_mode,
+        positional_encoding=positional_encoding,
         octree_code=octree_code,
         octree_embedding=octree_embedding,
         validate_inputs=validate_inputs,
@@ -337,6 +353,7 @@ def render_smol(
             "num_visible_prefilter": decoded["num_visible_prefilter"],
             "num_rendered": 0,
             "pos_encoding_mode": decoded["pos_encoding_mode"],
+            "positional_encoding": decoded["positional_encoding"],
             "used_mlp_oct": decoded["used_mlp_oct"],
             "time_sub": 0.0,
         }
@@ -390,9 +407,116 @@ def render_smol(
         "num_visible_prefilter": decoded["num_visible_prefilter"],
         "num_rendered": decoded["num_rendered"],
         "pos_encoding_mode": decoded["pos_encoding_mode"],
+        "positional_encoding": decoded["positional_encoding"],
         "used_mlp_oct": decoded["used_mlp_oct"],
         "time_sub": 0.0,
     }
     if return_debug:
         result["debug"] = decoded["debug"]
     return result
+
+
+@torch.no_grad()
+def render_smol_explicit(
+    viewpoint_camera: Any,
+    xyz: torch.Tensor,
+    abstract_feature: torch.Tensor,
+    scaling_controller: torch.Tensor,
+    attribute_decoder: Any,
+    pipe: Any,
+    bg_color: torch.Tensor,
+    positional_encoding: str = "octree",
+    octree_code: Optional[torch.Tensor] = None,
+    scaling_modifier: float = 1.0,
+    validate_inputs: bool = False,
+) -> Dict[str, Any]:
+    """Read-only evaluation helper rendering explicit per-Gaussian tensors without mutating a model."""
+    mode = normalize_pos_encoding_mode(positional_encoding)
+    num_pts = int(xyz.shape[0])
+    img_h = int(viewpoint_camera.image_height)
+    img_w = int(viewpoint_camera.image_width)
+
+    if num_pts == 0:
+        rendered_image = bg_color.to(device=xyz.device, dtype=xyz.dtype)[:, None, None].expand(
+            3, img_h, img_w
+        ).contiguous()
+        return {
+            "render": rendered_image,
+            "radii": torch.empty((0,), dtype=torch.int32, device=xyz.device),
+            "num_rendered": 0,
+            "positional_encoding": public_pos_encoding_name(mode),
+        }
+
+    decoded = attribute_decoder.decode_attributes(
+        xyz=xyz,
+        abstract_feature=abstract_feature,
+        scaling_controller=scaling_controller,
+        camera_center=viewpoint_camera.camera_center,
+        pos_encoding_mode=mode,
+        octree_code=octree_code if mode == "octree_code" else None,
+        scaling_controller_is_log=False,
+        validate_scaling_controller=validate_inputs,
+        validate_binary_code=validate_inputs,
+    )
+    if validate_inputs:
+        _validate_rasterizer_inputs(
+            means3d=xyz,
+            colors=decoded["color"],
+            opacity=decoded["opacity"],
+            scales=decoded["scaling"],
+            rotations=decoded["rotation"],
+            scaling_controller_active=scaling_controller,
+        )
+
+    screenspace_points = torch.zeros_like(xyz, dtype=xyz.dtype, device=xyz.device)
+    raster_settings = _make_raster_settings(
+        viewpoint_camera=viewpoint_camera,
+        bg_color=bg_color,
+        scaling_modifier=scaling_modifier,
+        debug=bool(getattr(pipe, "debug", False)),
+    )
+    rasterizer = GaussianRasterizer(raster_settings=raster_settings)
+    rendered_image, radii = rasterizer(
+        means3D=xyz,
+        means2D=screenspace_points,
+        shs=None,
+        colors_precomp=decoded["color"],
+        opacities=decoded["opacity"],
+        scales=decoded["scaling"],
+        rotations=decoded["rotation"],
+        cov3D_precomp=None,
+    )
+    return {
+        "render": rendered_image,
+        "radii": radii,
+        "visibility_filter": radii > 0,
+        "num_rendered": num_pts,
+        "positional_encoding": public_pos_encoding_name(mode),
+    }
+
+
+@torch.no_grad()
+def render_geometry_snapshot(
+    viewpoint_camera: Any,
+    snapshot: Any,
+    attribute_decoder: Any,
+    pipe: Any,
+    bg_color: torch.Tensor,
+    positional_encoding: str = "octree",
+    scaling_modifier: float = 1.0,
+    validate_inputs: bool = False,
+) -> Dict[str, Any]:
+    """Render a non-destructive SmolGeometrySnapshot using a shared attribute decoder."""
+    return render_smol_explicit(
+        viewpoint_camera=viewpoint_camera,
+        xyz=snapshot.quantized_xyz,
+        abstract_feature=snapshot.abstract_feature,
+        scaling_controller=snapshot.scaling_controller,
+        attribute_decoder=attribute_decoder,
+        pipe=pipe,
+        bg_color=bg_color,
+        positional_encoding=positional_encoding,
+        octree_code=snapshot.octree_code,
+        scaling_modifier=scaling_modifier,
+        validate_inputs=validate_inputs,
+    )

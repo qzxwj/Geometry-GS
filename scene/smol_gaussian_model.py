@@ -19,7 +19,36 @@ from torch import nn
 from scene.smol_attribute_decoder import SmolAttributeDecoder
 from utils.general_utils import get_expon_lr_func
 from utils.graphics_utils import BasicPointCloud
+from utils.smol_dedup import SmolGeometrySnapshot, build_geometry_compression_snapshot
+from utils.smol_geometry import (
+    SmolAABB,
+    compute_aabb,
+    validate_geometry_metadata,
+    xyz_to_octree_binary_code,
+)
 from utils.system_utils import mkdir_p
+
+
+def normalize_pos_encoding_mode(mode: str) -> str:
+    """Normalize public/internal positional encoding names to SmolAttributeDecoder modes."""
+    mapping = {
+        "none": "zero_placeholder",
+        "zero_placeholder": "zero_placeholder",
+        "octree": "octree_code",
+        "octree_code": "octree_code",
+    }
+    if mode not in mapping:
+        raise ValueError(
+            f"Unsupported positional encoding mode {mode!r}; "
+            "expected 'none'/'zero_placeholder' or 'octree'/'octree_code'."
+        )
+    return mapping[mode]
+
+
+def public_pos_encoding_name(internal_mode: str) -> str:
+    """Convert internal SmolAttributeDecoder mode to user-facing ('none' | 'octree')."""
+    normalized = normalize_pos_encoding_mode(internal_mode)
+    return "octree" if normalized == "octree_code" else "none"
 
 
 class SmolGaussianModel(nn.Module):
@@ -64,6 +93,9 @@ class SmolGaussianModel(nn.Module):
         octree_hidden_dim: int = 64,
         mlp_num_layers: int = 3,
         pos_encoding_mode: str = "zero_placeholder",
+        positional_encoding: Optional[str] = None,
+        aabb_update_mode: str = "dynamic",
+        aabb_oob_policy: str = "raise",
         device: str = "cuda",
     ):
         super().__init__()
@@ -89,10 +121,15 @@ class SmolGaussianModel(nn.Module):
             raise ValueError(f"octree_hidden_dim must be positive, got {octree_hidden_dim}.")
         if mlp_num_layers < 1:
             raise ValueError(f"mlp_num_layers must be >= 1, got {mlp_num_layers}.")
-        if pos_encoding_mode not in SmolAttributeDecoder.POS_ENCODING_MODES:
+        raw_pe_mode = pos_encoding_mode if positional_encoding is None else positional_encoding
+        normalized_pe_mode = normalize_pos_encoding_mode(raw_pe_mode)
+        if aabb_update_mode not in ("dynamic", "frozen"):
             raise ValueError(
-                f"Unsupported pos_encoding_mode {pos_encoding_mode!r}; "
-                f"expected one of {SmolAttributeDecoder.POS_ENCODING_MODES}."
+                f"Unsupported aabb_update_mode {aabb_update_mode!r}; expected 'dynamic' or 'frozen'."
+            )
+        if aabb_oob_policy not in ("raise", "clamp"):
+            raise ValueError(
+                f"Unsupported aabb_oob_policy {aabb_oob_policy!r}; expected 'raise' or 'clamp'."
             )
 
         self.feat_dim = int(feat_dim)
@@ -105,8 +142,11 @@ class SmolGaussianModel(nn.Module):
         self.mlp_hidden_dim = int(mlp_hidden_dim)
         self.octree_hidden_dim = int(octree_hidden_dim)
         self.mlp_num_layers = int(mlp_num_layers)
-        self.pos_encoding_mode = str(pos_encoding_mode)
+        self.pos_encoding_mode = normalized_pe_mode
+        self.aabb_update_mode = str(aabb_update_mode)
+        self.aabb_oob_policy = str(aabb_oob_policy)
         self.device = torch.device(device)
+        self._aabb: Optional[SmolAABB] = None
 
         # Core learnable parameters (empty until create_from_pcd / load / restore)
         self._xyz = torch.empty(0, 3, dtype=torch.float32, device=self.device)
@@ -177,6 +217,107 @@ class SmolGaussianModel(nn.Module):
     @property
     def num_gaussians(self) -> int:
         return int(self._xyz.shape[0])
+
+    @property
+    def positional_encoding(self) -> str:
+        return public_pos_encoding_name(self.pos_encoding_mode)
+
+    def set_positional_encoding(self, mode: str) -> None:
+        """Toggle positional encoding mode ('none' | 'octree' | 'zero_placeholder' | 'octree_code')."""
+        self.pos_encoding_mode = normalize_pos_encoding_mode(mode)
+
+    @property
+    def aabb(self) -> Optional[SmolAABB]:
+        return self._aabb
+
+    @torch.no_grad()
+    def update_aabb(self, freeze: bool = False) -> SmolAABB:
+        """Recompute tight global AABB over ALL N Gaussians without modifying _xyz."""
+        computed = compute_aabb(
+            self._xyz.detach(),
+            depth=self.octree_depth,
+            is_frozen=bool(freeze),
+        )
+        self._aabb = computed
+        if freeze:
+            self.aabb_update_mode = "frozen"
+        return computed
+
+    def set_aabb(self, aabb: SmolAABB, freeze: bool = True) -> None:
+        """Validate and set an explicit global AABB aligned with octree_depth and MLP_oct."""
+        validate_geometry_metadata(
+            aabb,
+            depth=self.octree_depth,
+            expected_mlp_oct_in_dim=self.octree_code_dim,
+        )
+        stored = aabb.to(device=self.device, dtype=torch.float32)
+        if freeze:
+            stored = stored.freeze()
+            self.aabb_update_mode = "frozen"
+        self._aabb = stored
+
+    @torch.no_grad()
+    def compute_octree_positional_code(
+        self,
+        aabb: Optional[SmolAABB] = None,
+        validate_inputs: bool = True,
+        return_details: bool = False,
+    ):
+        """Compute fresh [N, 3R] binary Morton positional codes from global continuous _xyz.
+
+        Always operates under torch.no_grad() on ALL N Gaussians using a global AABB,
+        never mutates _xyz, never deduplicates Gaussians, and never reuses stale codes
+        when _xyz updates.
+        """
+        num_pts = self.num_gaussians
+        if num_pts == 0:
+            empty_code = torch.empty(
+                (0, self.octree_code_dim),
+                dtype=self._feature.dtype,
+                device=self.device,
+            )
+            if not return_details:
+                return empty_code
+            return {
+                "octree_code": empty_code,
+                "voxel_indices": torch.empty((0, 3), dtype=torch.int64, device=self.device),
+                "morton_codes": torch.empty((0,), dtype=torch.int64, device=self.device),
+                "aabb": self._aabb,
+            }
+
+        if aabb is not None:
+            validate_geometry_metadata(
+                aabb,
+                depth=self.octree_depth,
+                expected_mlp_oct_in_dim=self.octree_code_dim,
+            )
+            active_aabb = aabb.to(device=self.device, dtype=torch.float32)
+        elif self.aabb_update_mode == "dynamic" or self._aabb is None:
+            active_aabb = self.update_aabb(freeze=False)
+        else:
+            validate_geometry_metadata(
+                self._aabb,
+                depth=self.octree_depth,
+                expected_mlp_oct_in_dim=self.octree_code_dim,
+            )
+            active_aabb = self._aabb
+
+        binary_code, voxel_indices, morton_codes = xyz_to_octree_binary_code(
+            xyz=self._xyz.detach(),
+            aabb=active_aabb,
+            depth=self.octree_depth,
+            out_of_bounds=self.aabb_oob_policy,
+            dtype=self._feature.dtype,
+            validate_inputs=validate_inputs,
+        )
+        if not return_details:
+            return binary_code
+        return {
+            "octree_code": binary_code,
+            "voxel_indices": voxel_indices,
+            "morton_codes": morton_codes,
+            "aabb": active_aabb,
+        }
 
     @property
     def get_xyz(self) -> torch.Tensor:
@@ -286,6 +427,11 @@ class SmolGaussianModel(nn.Module):
         self._feature = nn.Parameter(features.requires_grad_(True))
         self._scaling_controller = nn.Parameter(scale_ctrl.requires_grad_(True))
         self._validate_parameter_consistency()
+        self._aabb = compute_aabb(
+            self._xyz.detach(),
+            depth=self.octree_depth,
+            is_frozen=(self.aabb_update_mode == "frozen"),
+        )
 
     def _build_lr_configs(self, training_args: Any = None) -> Dict[str, Dict[str, float]]:
         xyz_scale = self.spatial_lr_scale if self.scale_xyz_lr_by_extent else 1.0
@@ -480,6 +626,8 @@ class SmolGaussianModel(nn.Module):
             "total_elements": total_elements,
             "current_iteration": self.current_iteration,
             "pos_encoding_mode": self.pos_encoding_mode,
+            "positional_encoding": self.positional_encoding,
+            "aabb_update_mode": self.aabb_update_mode,
             "groups": groups_info,
         }
 
@@ -582,6 +730,9 @@ class SmolGaussianModel(nn.Module):
             "octree_hidden_dim": self.octree_hidden_dim,
             "mlp_num_layers": self.mlp_num_layers,
             "pos_encoding_mode": self.pos_encoding_mode,
+            "positional_encoding": self.positional_encoding,
+            "aabb_update_mode": self.aabb_update_mode,
+            "aabb_oob_policy": self.aabb_oob_policy,
         }
 
     def capture(self, iteration: Optional[int] = None) -> Dict[str, Any]:
@@ -626,9 +777,15 @@ class SmolGaussianModel(nn.Module):
             },
             "optimizer": opt_state_cpu,
             "spatial_lr_scale": self.spatial_lr_scale,
+            "aabb": (self._aabb.to_dict() if self._aabb is not None else None),
         }
 
-    def restore(self, model_state: Any, training_args: Any = None) -> int:
+    def restore(
+        self,
+        model_state: Any,
+        training_args: Any = None,
+        strict_depth: bool = False,
+    ) -> int:
         """Validate and restore Abstract Gaussian state, 5 decoder MLPs, scheduler, and optimizer."""
         if not isinstance(model_state, dict):
             raise ValueError(
@@ -667,6 +824,11 @@ class SmolGaussianModel(nn.Module):
 
         new_feat_dim = int(cfg.get("feat_dim", params["feature"].shape[1]))
         new_octree_depth = int(cfg.get("octree_depth", self.octree_depth))
+        if strict_depth and new_octree_depth != self.octree_depth:
+            raise ValueError(
+                f"Checkpoint octree_depth ({new_octree_depth}) does not match "
+                f"expected model octree_depth ({self.octree_depth})."
+            )
         new_octree_embedding_dim = int(
             cfg.get("octree_embedding_dim", cfg.get("pos_enc_dim", self.octree_embedding_dim))
         )
@@ -690,7 +852,10 @@ class SmolGaussianModel(nn.Module):
         self.mlp_hidden_dim = new_hidden_dim
         self.octree_hidden_dim = new_octree_hidden_dim
         self.mlp_num_layers = new_num_layers
-        self.pos_encoding_mode = str(cfg.get("pos_encoding_mode", self.pos_encoding_mode))
+        raw_pe_cfg = cfg.get("positional_encoding", cfg.get("pos_encoding_mode", self.pos_encoding_mode))
+        self.pos_encoding_mode = normalize_pos_encoding_mode(str(raw_pe_cfg))
+        self.aabb_update_mode = str(cfg.get("aabb_update_mode", self.aabb_update_mode))
+        self.aabb_oob_policy = str(cfg.get("aabb_oob_policy", self.aabb_oob_policy))
         self.spatial_lr_scale = float(model_state.get("spatial_lr_scale", 1.0))
 
         if rebuild_mlps:
@@ -707,6 +872,24 @@ class SmolGaussianModel(nn.Module):
             params["scaling_controller"].to(device=self.device, dtype=torch.float32).requires_grad_(True)
         )
         self._validate_parameter_consistency()
+
+        aabb_payload = model_state.get("aabb")
+        if aabb_payload is not None:
+            restored_aabb = SmolAABB.from_dict(aabb_payload, device=self.device)
+            validate_geometry_metadata(
+                restored_aabb,
+                depth=self.octree_depth,
+                expected_mlp_oct_in_dim=self.octree_code_dim,
+            )
+            self._aabb = restored_aabb
+        elif self.num_gaussians > 0:
+            self._aabb = compute_aabb(
+                self._xyz.detach(),
+                depth=self.octree_depth,
+                is_frozen=(self.aabb_update_mode == "frozen"),
+            )
+        else:
+            self._aabb = None
 
         restored_iter = int(model_state.get("iteration", 0))
         saved_lr_configs = model_state.get("lr_configs")
@@ -888,6 +1071,34 @@ class SmolGaussianModel(nn.Module):
             torch.tensor(scale_ctrl, dtype=torch.float32, device=self.device).requires_grad_(True)
         )
         self._validate_parameter_consistency()
+        self._aabb = compute_aabb(
+            self._xyz.detach(),
+            depth=self.octree_depth,
+            is_frozen=(self.aabb_update_mode == "frozen"),
+        )
+
+    @torch.no_grad()
+    def create_geometry_snapshot(
+        self,
+        depth: Optional[int] = None,
+        policy: str = "first",
+        aabb: Optional[SmolAABB] = None,
+        out_of_bounds: str = "raise",
+        validate_inputs: bool = True,
+    ) -> SmolGeometrySnapshot:
+        """Create a non-destructive Morton-sorted, voxel-deduplicated geometry snapshot.
+
+        Does NOT modify self._xyz, self._feature, self._scaling_controller,
+        self.num_gaussians, or self.optimizer.state.
+        """
+        return build_geometry_compression_snapshot(
+            model=self,
+            depth=depth,
+            policy=policy,
+            aabb=aabb,
+            out_of_bounds=out_of_bounds,
+            validate_inputs=validate_inputs,
+        )
 
     def load_ply_sparse_gaussian(self, path: str) -> None:
         # [COMPATIBILITY-ONLY] Alias for unified Scene loading interface.

@@ -75,6 +75,8 @@ class ModelParams(ParamGroup):
         self.smol_octree_hidden_dim = 64
         self.smol_pos_enc_dim = 8
         self.smol_pos_encoding_mode = "zero_placeholder"
+        self.smol_positional_encoding = "none"
+        self.smol_aabb_update_mode = "dynamic"
         self.smol_use_prefilter = False
         self.smol_validate_inputs = False
         super().__init__(parser, "Loading Parameters", sentinel)
