@@ -63,6 +63,16 @@ class ModelParams(ParamGroup):
         self.data_device = "cuda"
         self.eval = True
         self.lod = 0
+
+        # Smol-GS Abstract Gaussian representation options (default keeps HAC++ intact)
+        self.representation = "hac"
+        self.smol_feat_dim = 8
+        self.smol_feat_init_std = 0.01
+        self.smol_mlp_hidden_dim = 128
+        self.smol_mlp_num_layers = 3
+        self.smol_pos_enc_dim = 0
+        self.smol_use_prefilter = False
+        self.smol_opacity_threshold = 0.0
         super().__init__(parser, "Loading Parameters", sentinel)
 
     def extract(self, args):
@@ -152,6 +162,30 @@ class OptimizationParams(ParamGroup):
         self.min_opacity = 0.005  # 0.2
         self.success_threshold = 0.8
         self.densify_grad_threshold = 0.0002
+
+        # Smol-GS Abstract Gaussian optimization parameters (Appendix A.2 Table A5)
+        self.smol_xyz_lr_init = 0.0002
+        self.smol_xyz_lr_final = 1e-5
+        self.smol_xyz_lr_max_steps = 30_000
+        self.smol_scale_xyz_lr_by_extent = False
+
+        self.smol_feature_lr_init = 0.0075
+        self.smol_feature_lr_final = 0.0075
+        self.smol_feature_lr_max_steps = 30_000
+
+        self.smol_scaling_ctrl_lr_init = 0.01
+        self.smol_scaling_ctrl_lr_final = 0.002
+        self.smol_scaling_ctrl_lr_max_steps = 30_000
+
+        self.smol_mlp_opacity_lr_init = 0.002
+        self.smol_mlp_opacity_lr_final = 2e-5
+        self.smol_mlp_color_lr_init = 0.008
+        self.smol_mlp_color_lr_final = 5e-5
+        self.smol_mlp_rotation_lr_init = 0.004
+        self.smol_mlp_rotation_lr_final = 0.004
+        self.smol_mlp_scaling_lr_init = 0.004
+        self.smol_mlp_scaling_lr_final = 0.004
+        self.smol_mlp_lr_max_steps = 30_000
 
         super().__init__(parser, "Optimization Parameters")
 
