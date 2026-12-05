@@ -8,7 +8,8 @@
 #
 
 import os
-from typing import Any, Dict, List, Optional
+import warnings
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -80,6 +81,25 @@ class SmolGaussianModel(nn.Module):
         "scaling_controller": "_scaling_controller",
     }
     MLP_ATTR_NAMES = SmolAttributeDecoder.MLP_NAMES
+    ADC_BUFFER_SPECS: Tuple[Tuple[str, int, torch.dtype], ...] = (
+        ("grad_accum", 1, torch.float32),
+        ("grad_count", 1, torch.int64),
+        ("opacity_accum", 1, torch.float32),
+        ("opacity_count", 1, torch.int64),
+        ("visibility_count", 1, torch.int64),
+        ("consecutive_invisible_steps", 1, torch.int64),
+        ("observation_steps", 1, torch.int64),
+        ("last_visible_iter", 1, torch.int64),
+        ("created_iter", 1, torch.int64),
+    )
+    ADC_COUNT_BUFFERS = (
+        "grad_count",
+        "opacity_count",
+        "visibility_count",
+        "consecutive_invisible_steps",
+        "observation_steps",
+        "created_iter",
+    )
 
     def __init__(
         self,
@@ -150,6 +170,7 @@ class SmolGaussianModel(nn.Module):
 
         # Core learnable parameters (empty until create_from_pcd / load / restore)
         self._xyz = torch.empty(0, 3, dtype=torch.float32, device=self.device)
+        self.device = self._xyz.device  # Resolve generic 'cuda' to concrete index (e.g., cuda:0)
         self._feature = torch.empty(0, self.feat_dim, dtype=torch.float32, device=self.device)
         self._scaling_controller = torch.empty(0, 3, dtype=torch.float32, device=self.device)
 
@@ -166,6 +187,15 @@ class SmolGaussianModel(nn.Module):
         self._lr_configs: Dict[str, Dict[str, Any]] = {}
         self.current_iteration: int = 0
         self.spatial_lr_scale: float = 1.0
+
+        # Geometry cache tracking and per-Gaussian ADC/ID state (Step 5.3)
+        self._geometry_cache_valid: bool = False
+        self._geometry_cache_version: int = 0
+        self._cached_morton_codes: Optional[torch.Tensor] = None
+        self._cached_octree_code: Optional[torch.Tensor] = None
+        self._id_to_row_cache: Optional[Dict[int, int]] = None
+        self._next_gaussian_id: int = 0
+        self.init_adc_state(0)
 
     def _init_decoder_mlps(self) -> None:
         self.attribute_decoder = SmolAttributeDecoder(
@@ -310,6 +340,7 @@ class SmolGaussianModel(nn.Module):
             dtype=self._feature.dtype,
             validate_inputs=validate_inputs,
         )
+        self._geometry_cache_valid = True
         if not return_details:
             return binary_code
         return {
@@ -432,6 +463,8 @@ class SmolGaussianModel(nn.Module):
             depth=self.octree_depth,
             is_frozen=(self.aabb_update_mode == "frozen"),
         )
+        self.init_adc_state(num_pts)
+        self.invalidate_geometry_cache(refresh_aabb=False)
 
     def _build_lr_configs(self, training_args: Any = None) -> Dict[str, Dict[str, float]]:
         xyz_scale = self.spatial_lr_scale if self.scale_xyz_lr_by_extent else 1.0
@@ -631,6 +664,949 @@ class SmolGaussianModel(nn.Module):
             "groups": groups_info,
         }
 
+    @property
+    def next_gaussian_id(self) -> int:
+        return int(self._next_gaussian_id)
+
+    @property
+    def geometry_cache_valid(self) -> bool:
+        return bool(self._geometry_cache_valid)
+
+    @property
+    def geometry_cache_version(self) -> int:
+        return int(self._geometry_cache_version)
+
+    def _make_default_adc_buffer(
+        self,
+        buf_name: str,
+        num_pts: int,
+        created_iter: Optional[int] = None,
+    ) -> torch.Tensor:
+        spec_map = {name: (cols, dt) for name, cols, dt in self.ADC_BUFFER_SPECS}
+        cols, buf_dtype = spec_map[buf_name]
+        if buf_name == "last_visible_iter":
+            return torch.full((num_pts, cols), -1, dtype=buf_dtype, device=self.device)
+        if buf_name == "created_iter":
+            init_iter = self.current_iteration if created_iter is None else int(created_iter)
+            return torch.full((num_pts, cols), init_iter, dtype=buf_dtype, device=self.device)
+        return torch.zeros((num_pts, cols), dtype=buf_dtype, device=self.device)
+
+    @torch.no_grad()
+    def init_adc_state(
+        self,
+        num_gaussians: Optional[int] = None,
+        created_iter: Optional[int] = None,
+    ) -> None:
+        """Initialize per-Gaussian ADC statistics buffers and monotonic unique IDs."""
+        n_pts = self.num_gaussians if num_gaussians is None else int(num_gaussians)
+        if n_pts < 0:
+            raise ValueError(f"num_gaussians must be non-negative, got {n_pts}.")
+        resolved_created = 0 if created_iter is None else int(created_iter)
+        for buf_name, _, _ in self.ADC_BUFFER_SPECS:
+            setattr(
+                self,
+                buf_name,
+                self._make_default_adc_buffer(buf_name, n_pts, created_iter=resolved_created),
+            )
+        self.gaussian_id = torch.arange(n_pts, dtype=torch.int64, device=self.device)
+        self._next_gaussian_id = n_pts
+        self._id_to_row_cache = None
+
+    def get_gaussian_id_to_row_map(self) -> Dict[int, int]:
+        """Return a mapping from persistent unique gaussian_id to current row index [0..N-1]."""
+        if self._id_to_row_cache is None:
+            ids_list = self.gaussian_id.detach().cpu().tolist()
+            self._id_to_row_cache = {int(gid): row for row, gid in enumerate(ids_list)}
+        return dict(self._id_to_row_cache)
+
+    def get_row_indices_by_ids(self, gaussian_ids: torch.Tensor) -> torch.Tensor:
+        """Resolve a 1D tensor or sequence of gaussian_id values to current row indices."""
+        id_map = self.get_gaussian_id_to_row_map()
+        if torch.is_tensor(gaussian_ids):
+            query_list = gaussian_ids.detach().cpu().tolist()
+        else:
+            query_list = list(gaussian_ids)
+        rows: List[int] = []
+        for gid in query_list:
+            key = int(gid)
+            if key not in id_map:
+                raise KeyError(f"Gaussian ID {key} is not present in active model.")
+            rows.append(id_map[key])
+        return torch.tensor(rows, dtype=torch.int64, device=self.device)
+
+    @torch.no_grad()
+    def invalidate_geometry_cache(self, refresh_aabb: Optional[bool] = None) -> None:
+        """Invalidate Morton/ID caches and refresh AABB according to policy (never quantizes _xyz)."""
+        self._cached_morton_codes = None
+        self._cached_octree_code = None
+        self._id_to_row_cache = None
+        self._geometry_cache_valid = False
+        self._geometry_cache_version += 1
+
+        should_refresh = (
+            (self.aabb_update_mode == "dynamic")
+            if refresh_aabb is None
+            else bool(refresh_aabb)
+        )
+        if should_refresh and self.num_gaussians > 0:
+            self.update_aabb(freeze=False)
+
+    @torch.no_grad()
+    def update_gaussian_statistics(
+        self,
+        render_pkg: Dict[str, Any],
+        iteration: Optional[int] = None,
+        collect_grad: bool = True,
+        collect_opacity: bool = True,
+        grad_space: str = "viewspace",
+    ) -> Dict[str, Any]:
+        """Accumulate per-Gaussian gradient, predicted opacity, and visibility statistics.
+
+        Must be called after loss.backward() and before optimizer.zero_grad().
+        Never modifies Gaussian count, parameters, or autograd graphs.
+        """
+        if grad_space not in ("viewspace", "world"):
+            raise ValueError(
+                f"Unsupported grad_space {grad_space!r}; expected 'viewspace' or 'world'."
+            )
+
+        n_pts = self.num_gaussians
+        resolved_iter = self.current_iteration if iteration is None else int(iteration)
+        if n_pts == 0:
+            return {
+                "iteration": resolved_iter,
+                "num_total": 0,
+                "num_rendered": 0,
+                "num_visible": 0,
+                "grad_space": grad_space,
+                "grad_updated": False,
+                "opacity_updated": False,
+            }
+
+        if not isinstance(render_pkg, dict):
+            raise TypeError(f"render_pkg must be a dict, got {type(render_pkg).__name__}.")
+        if "rendered_to_abstract_idx" not in render_pkg or "visibility_filter" not in render_pkg:
+            raise KeyError(
+                "render_pkg must contain 'rendered_to_abstract_idx' and 'visibility_filter'."
+            )
+
+        rendered_idx = render_pkg["rendered_to_abstract_idx"]
+        visibility_filter = render_pkg["visibility_filter"]
+        if not torch.is_tensor(rendered_idx) or rendered_idx.ndim != 1:
+            raise ValueError("render_pkg['rendered_to_abstract_idx'] must be a 1D tensor.")
+        if rendered_idx.dtype not in (torch.int32, torch.int64):
+            raise ValueError(
+                f"rendered_to_abstract_idx must have integer dtype, got {rendered_idx.dtype}."
+            )
+        if not torch.is_tensor(visibility_filter) or visibility_filter.ndim != 1:
+            raise ValueError("render_pkg['visibility_filter'] must be a 1D tensor.")
+        if visibility_filter.dtype != torch.bool:
+            raise ValueError(
+                f"visibility_filter must have dtype torch.bool, got {visibility_filter.dtype}."
+            )
+
+        num_rendered = int(rendered_idx.shape[0])
+        if int(visibility_filter.shape[0]) != num_rendered:
+            raise ValueError(
+                f"Shape mismatch: rendered_to_abstract_idx has {num_rendered}, "
+                f"visibility_filter has {int(visibility_filter.shape[0])}."
+            )
+
+        rendered_idx_dev = rendered_idx.detach().to(device=self.device, dtype=torch.int64)
+        vis_local = visibility_filter.detach().to(device=self.device, dtype=torch.bool)
+        if num_rendered > 0:
+            idx_min = int(rendered_idx_dev.min().item())
+            idx_max = int(rendered_idx_dev.max().item())
+            if idx_min < 0 or idx_max >= n_pts:
+                raise ValueError(
+                    f"rendered_to_abstract_idx out of bounds [0, {n_pts - 1}]: min={idx_min}, max={idx_max}."
+                )
+            if int(torch.unique(rendered_idx_dev).numel()) != num_rendered:
+                raise ValueError("Duplicate indices detected in rendered_to_abstract_idx.")
+
+        vis_abstract_idx = rendered_idx_dev[vis_local]
+        num_visible = int(vis_abstract_idx.shape[0])
+
+        if "visible_abstract_idx" in render_pkg and render_pkg["visible_abstract_idx"] is not None:
+            provided_vis_idx = render_pkg["visible_abstract_idx"].detach().to(
+                device=self.device, dtype=torch.int64
+            )
+            if tuple(provided_vis_idx.shape) != (num_visible,) or not bool(
+                torch.equal(provided_vis_idx, vis_abstract_idx)
+            ):
+                raise ValueError(
+                    "render_pkg['visible_abstract_idx'] is inconsistent with "
+                    "rendered_to_abstract_idx[visibility_filter]."
+                )
+
+        # Visibility lifecycle updates for ALL N Gaussians on every observed iteration
+        self.observation_steps.add_(1)
+        self.consecutive_invisible_steps.add_(1)
+        if num_visible > 0:
+            ones_i64 = torch.ones((num_visible, 1), dtype=torch.int64, device=self.device)
+            self.visibility_count.index_add_(0, vis_abstract_idx, ones_i64)
+            self.consecutive_invisible_steps[vis_abstract_idx] = 0
+            self.last_visible_iter[vis_abstract_idx] = resolved_iter
+        else:
+            ones_i64 = None
+
+        grad_updated = False
+        if collect_grad and num_visible > 0:
+            if grad_space == "viewspace":
+                viewspace_points = render_pkg.get("viewspace_points")
+                if viewspace_points is None or not torch.is_tensor(viewspace_points):
+                    raise ValueError(
+                        "render_pkg['viewspace_points'] is required for grad_space='viewspace'."
+                    )
+                if viewspace_points.grad is None:
+                    raise RuntimeError(
+                        "viewspace_points.grad is None; pass retain_grad=True to render_smol() "
+                        "and call update_gaussian_statistics() after backward() and before zero_grad()."
+                    )
+                vs_grad = viewspace_points.grad
+                if vs_grad.ndim != 2 or vs_grad.shape[0] != num_rendered or vs_grad.shape[1] < 2:
+                    raise ValueError(
+                        f"viewspace_points.grad must have shape ({num_rendered}, >=2), "
+                        f"got {tuple(vs_grad.shape)}."
+                    )
+                grad_vec = vs_grad[vis_local, :2].detach().to(device=self.device, dtype=torch.float32)
+            else:
+                if self._xyz.grad is None:
+                    raise RuntimeError(
+                        "_xyz.grad is None; call update_gaussian_statistics() after backward() "
+                        "and before zero_grad()."
+                    )
+                grad_vec = (
+                    self._xyz.grad[vis_abstract_idx]
+                    .detach()
+                    .to(device=self.device, dtype=torch.float32)
+                )
+
+            if not bool(torch.isfinite(grad_vec).all().item()):
+                raise ValueError(f"{grad_space} gradient contains NaN or Inf values.")
+            grad_norm = torch.linalg.norm(grad_vec, dim=-1, keepdim=True)
+            self.grad_accum.index_add_(0, vis_abstract_idx, grad_norm)
+            self.grad_count.index_add_(0, vis_abstract_idx, ones_i64)
+            grad_updated = True
+
+        opacity_updated = False
+        if collect_opacity and num_visible > 0:
+            opacity_tensor = render_pkg.get("opacity")
+            if opacity_tensor is None or not torch.is_tensor(opacity_tensor):
+                raise ValueError("render_pkg['opacity'] is required for opacity statistics.")
+            if tuple(opacity_tensor.shape) != (num_rendered, 1):
+                raise ValueError(
+                    f"render_pkg['opacity'] must have shape ({num_rendered}, 1), "
+                    f"got {tuple(opacity_tensor.shape)}."
+                )
+            vis_opacity = (
+                opacity_tensor[vis_local]
+                .detach()
+                .to(device=self.device, dtype=torch.float32)
+            )
+            if not bool(torch.isfinite(vis_opacity).all().item()):
+                raise ValueError("render_pkg['opacity'] contains NaN or Inf values.")
+            if bool(((vis_opacity < -1e-6) | (vis_opacity > 1.0 + 1e-6)).any().item()):
+                raise ValueError(
+                    "render_pkg['opacity'] must lie in [0, 1] (Abs(Tanh) output from SmolAttributeDecoder)."
+                )
+            self.opacity_accum.index_add_(0, vis_abstract_idx, vis_opacity)
+            self.opacity_count.index_add_(0, vis_abstract_idx, ones_i64)
+            opacity_updated = True
+
+        return {
+            "iteration": resolved_iter,
+            "num_total": n_pts,
+            "num_rendered": num_rendered,
+            "num_visible": num_visible,
+            "grad_space": grad_space,
+            "grad_updated": grad_updated,
+            "opacity_updated": opacity_updated,
+        }
+
+    @torch.no_grad()
+    def reset_adc_window_statistics(
+        self,
+        reset_grad: bool = True,
+        reset_opacity: bool = True,
+        reset_visibility_window: bool = True,
+    ) -> None:
+        """Reset windowed ADC accumulators without altering persistent visibility/lifecycle buffers."""
+        if reset_grad:
+            self.grad_accum.zero_()
+            self.grad_count.zero_()
+        if reset_opacity:
+            self.opacity_accum.zero_()
+            self.opacity_count.zero_()
+        if reset_visibility_window:
+            self.visibility_count.zero_()
+
+    @torch.no_grad()
+    def compute_gradient_scores(self, min_grad_observations: int = 1) -> Dict[str, torch.Tensor]:
+        """Compute per-Gaussian mean coordinate gradient scores; invalid entries remain NaN."""
+        if min_grad_observations < 1:
+            raise ValueError(
+                f"min_grad_observations must be >= 1, got {min_grad_observations}."
+            )
+        n_pts = self.num_gaussians
+        counts = self.grad_count[:, 0]
+        valid_mask = counts >= int(min_grad_observations)
+        unobserved_mask = counts == 0
+        scores = torch.full((n_pts,), float("nan"), dtype=torch.float32, device=self.device)
+        if bool(valid_mask.any().item()):
+            scores[valid_mask] = (
+                self.grad_accum[valid_mask, 0] / counts[valid_mask].to(torch.float32)
+            )
+        return {
+            "gradient_score": scores,
+            "valid_mask": valid_mask,
+            "unobserved_mask": unobserved_mask,
+            "grad_count": counts.clone(),
+        }
+
+    @torch.no_grad()
+    def compute_average_opacity(self, min_opacity_observations: int = 1) -> Dict[str, torch.Tensor]:
+        """Compute per-Gaussian mean predicted opacity; unobserved/invalid entries remain NaN (never 0)."""
+        if min_opacity_observations < 1:
+            raise ValueError(
+                f"min_opacity_observations must be >= 1, got {min_opacity_observations}."
+            )
+        n_pts = self.num_gaussians
+        counts = self.opacity_count[:, 0]
+        valid_mask = counts >= int(min_opacity_observations)
+        unobserved_mask = counts == 0
+        avg_opacity = torch.full((n_pts,), float("nan"), dtype=torch.float32, device=self.device)
+        if bool(valid_mask.any().item()):
+            avg_opacity[valid_mask] = (
+                self.opacity_accum[valid_mask, 0] / counts[valid_mask].to(torch.float32)
+            )
+        return {
+            "average_opacity": avg_opacity,
+            "valid_mask": valid_mask,
+            "unobserved_mask": unobserved_mask,
+            "opacity_count": counts.clone(),
+        }
+
+    @torch.no_grad()
+    def get_visibility_statistics(self) -> Dict[str, torch.Tensor]:
+        """Return read-only clones of visibility and lifecycle statistics."""
+        return {
+            "observation_steps": self.observation_steps[:, 0].detach().clone(),
+            "visibility_count": self.visibility_count[:, 0].detach().clone(),
+            "consecutive_invisible_steps": self.consecutive_invisible_steps[:, 0].detach().clone(),
+            "last_visible_iter": self.last_visible_iter[:, 0].detach().clone(),
+            "created_iter": self.created_iter[:, 0].detach().clone(),
+            "never_visible_mask": (self.last_visible_iter[:, 0] < 0).detach().clone(),
+        }
+
+    @torch.no_grad()
+    def summarize_adc_statistics(
+        self,
+        grad_threshold: float = 2e-4,
+        opacity_threshold: float = 0.005,
+        min_grad_observations: int = 1,
+        min_opacity_observations: int = 5,
+        invisible_steps_threshold: int = 500,
+    ) -> Dict[str, Any]:
+        """Compute read-only distribution quantiles and candidate densify/prune proportions."""
+        n_pts = self.num_gaussians
+        grad_info = self.compute_gradient_scores(min_grad_observations=min_grad_observations)
+        opa_info = self.compute_average_opacity(min_opacity_observations=min_opacity_observations)
+        vis_info = self.get_visibility_statistics()
+
+        def _quantile_summary(values: torch.Tensor) -> Dict[str, Any]:
+            if values.numel() == 0:
+                return {
+                    "count": 0,
+                    "min": None,
+                    "mean": None,
+                    "p10": None,
+                    "p50": None,
+                    "p90": None,
+                    "p95": None,
+                    "p99": None,
+                    "max": None,
+                }
+            vf = values.to(torch.float32)
+            qs = torch.quantile(
+                vf,
+                torch.tensor([0.10, 0.50, 0.90, 0.95, 0.99], dtype=torch.float32, device=vf.device),
+            )
+            return {
+                "count": int(vf.numel()),
+                "min": float(vf.min().item()),
+                "mean": float(vf.mean().item()),
+                "p10": float(qs[0].item()),
+                "p50": float(qs[1].item()),
+                "p90": float(qs[2].item()),
+                "p95": float(qs[3].item()),
+                "p99": float(qs[4].item()),
+                "max": float(vf.max().item()),
+            }
+
+        grad_valid = grad_info["valid_mask"]
+        grad_vals = grad_info["gradient_score"][grad_valid]
+        cand_densify_mask = grad_valid & (grad_info["gradient_score"] > float(grad_threshold))
+
+        opa_valid = opa_info["valid_mask"]
+        opa_vals = opa_info["average_opacity"][opa_valid]
+        cand_low_opa_mask = opa_valid & (opa_info["average_opacity"] < float(opacity_threshold))
+
+        cand_invis_mask = (
+            (vis_info["observation_steps"] >= int(invisible_steps_threshold))
+            & (vis_info["consecutive_invisible_steps"] >= int(invisible_steps_threshold))
+        )
+        cand_prune_union_mask = cand_low_opa_mask | cand_invis_mask
+
+        vis_counts_f = vis_info["visibility_count"].to(torch.float32)
+        return {
+            "num_gaussians": n_pts,
+            "thresholds": {
+                "grad_threshold": float(grad_threshold),
+                "opacity_threshold": float(opacity_threshold),
+                "min_grad_observations": int(min_grad_observations),
+                "min_opacity_observations": int(min_opacity_observations),
+                "invisible_steps_threshold": int(invisible_steps_threshold),
+            },
+            "gradient": {
+                **_quantile_summary(grad_vals),
+                "unobserved_count": int(grad_info["unobserved_mask"].sum().item()),
+                "cand_densify_count": int(cand_densify_mask.sum().item()),
+                "cand_densify_ratio": float(cand_densify_mask.sum().item() / n_pts) if n_pts > 0 else 0.0,
+            },
+            "opacity": {
+                **_quantile_summary(opa_vals),
+                "unobserved_count": int(opa_info["unobserved_mask"].sum().item()),
+                "cand_low_opacity_count": int(cand_low_opa_mask.sum().item()),
+                "cand_low_opacity_ratio": float(cand_low_opa_mask.sum().item() / n_pts) if n_pts > 0 else 0.0,
+            },
+            "visibility": {
+                **_quantile_summary(vis_counts_f),
+                "never_visible_count": int(vis_info["never_visible_mask"].sum().item()),
+                "zero_window_vis_count": int((vis_info["visibility_count"] == 0).sum().item()),
+                "consecutive_invisible_p50": float(
+                    torch.quantile(vis_info["consecutive_invisible_steps"].to(torch.float32), 0.50).item()
+                ) if n_pts > 0 else None,
+                "consecutive_invisible_p90": float(
+                    torch.quantile(vis_info["consecutive_invisible_steps"].to(torch.float32), 0.90).item()
+                ) if n_pts > 0 else None,
+                "consecutive_invisible_max": int(vis_info["consecutive_invisible_steps"].max().item()) if n_pts > 0 else None,
+                "cand_invisible_count": int(cand_invis_mask.sum().item()),
+                "cand_invisible_ratio": float(cand_invis_mask.sum().item() / n_pts) if n_pts > 0 else 0.0,
+            },
+            "cand_prune_union_count": int(cand_prune_union_mask.sum().item()),
+            "cand_prune_union_ratio": float(cand_prune_union_mask.sum().item() / n_pts) if n_pts > 0 else 0.0,
+        }
+
+    @staticmethod
+    def _migrate_adam_state_entry(
+        stored_state: Optional[Dict[str, Any]],
+        mode: str,
+        param_shape_before: Tuple[int, ...],
+        ext_tensor: Optional[torch.Tensor] = None,
+        keep_mask: Optional[torch.Tensor] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Safely migrate an Adam state dict across cat/prune/replace without mutating stored_state."""
+        if stored_state is None:
+            return None
+
+        moment_keys = {"exp_avg", "exp_avg_sq", "max_exp_avg_sq"}
+        new_state: Dict[str, Any] = {}
+        for state_key, state_val in stored_state.items():
+            if not torch.is_tensor(state_val):
+                new_state[state_key] = state_val
+                continue
+
+            # PyTorch Adam 'step' is a 0-D scalar tensor shared by the whole Parameter;
+            # never slice or concatenate it along dim=0.
+            if state_key == "step" or state_val.ndim == 0:
+                new_state[state_key] = state_val.detach().clone()
+                continue
+
+            if state_key in moment_keys or tuple(state_val.shape) == param_shape_before:
+                if tuple(state_val.shape) != param_shape_before:
+                    raise ValueError(
+                        f"Adam state '{state_key}' shape {tuple(state_val.shape)} does not match "
+                        f"parameter shape {param_shape_before}."
+                    )
+                if mode == "replace":
+                    assert ext_tensor is not None
+                    new_state[state_key] = torch.zeros(
+                        tuple(ext_tensor.shape),
+                        dtype=state_val.dtype,
+                        device=state_val.device,
+                    )
+                elif mode == "cat":
+                    assert ext_tensor is not None
+                    zeros_ext = torch.zeros(
+                        (ext_tensor.shape[0], *state_val.shape[1:]),
+                        dtype=state_val.dtype,
+                        device=state_val.device,
+                    )
+                    new_state[state_key] = torch.cat((state_val.detach(), zeros_ext), dim=0)
+                elif mode == "prune":
+                    assert keep_mask is not None
+                    mask_on_state_dev = keep_mask.to(device=state_val.device, dtype=torch.bool)
+                    new_state[state_key] = state_val.detach()[mask_on_state_dev].clone()
+                else:
+                    raise ValueError(f"Unknown optimizer state migration mode: {mode!r}.")
+            else:
+                raise ValueError(
+                    f"Unsupported non-scalar Adam state '{state_key}' with shape "
+                    f"{tuple(state_val.shape)} (expected scalar or {param_shape_before})."
+                )
+        return new_state
+
+    def validate_dynamic_state(self, check_optimizer: bool = True) -> Dict[str, Any]:
+        """Validate per-Gaussian parameter shapes, optimizer states, IDs, and ADC buffers."""
+        self._validate_parameter_consistency()
+        n_pts = self.num_gaussians
+
+        if n_pts > 0:
+            for attr_name in self.PARAM_ATTR_MAP.values():
+                tensor = getattr(self, attr_name)
+                if not isinstance(tensor, nn.Parameter):
+                    raise AssertionError(f"{attr_name} must be an nn.Parameter when N={n_pts} > 0.")
+                if tensor.device != self.device:
+                    raise AssertionError(f"{attr_name} device {tensor.device} != model device {self.device}.")
+
+        for buf_name, cols, expected_dtype in self.ADC_BUFFER_SPECS:
+            if not hasattr(self, buf_name):
+                raise AssertionError(f"Missing ADC buffer '{buf_name}'.")
+            buf = getattr(self, buf_name)
+            if not torch.is_tensor(buf):
+                raise AssertionError(f"ADC buffer '{buf_name}' must be a torch.Tensor.")
+            if tuple(buf.shape) != (n_pts, cols):
+                raise AssertionError(
+                    f"ADC buffer '{buf_name}' shape {tuple(buf.shape)} != ({n_pts}, {cols})."
+                )
+            if buf.dtype != expected_dtype:
+                raise AssertionError(
+                    f"ADC buffer '{buf_name}' dtype {buf.dtype} != {expected_dtype}."
+                )
+            if buf.device != self.device:
+                raise AssertionError(f"ADC buffer '{buf_name}' device {buf.device} != {self.device}.")
+            if buf.requires_grad:
+                raise AssertionError(f"ADC buffer '{buf_name}' must have requires_grad=False.")
+            if buf.is_floating_point():
+                if not bool(torch.isfinite(buf).all().item()):
+                    raise AssertionError(f"ADC buffer '{buf_name}' contains NaN or Inf.")
+            if buf_name in self.ADC_COUNT_BUFFERS and n_pts > 0:
+                if bool((buf < 0).any().item()):
+                    raise AssertionError(f"Count buffer '{buf_name}' contains negative values.")
+            if buf_name == "last_visible_iter" and n_pts > 0:
+                if bool((buf < -1).any().item()):
+                    raise AssertionError("ADC buffer 'last_visible_iter' contains values < -1.")
+
+        if not hasattr(self, "gaussian_id") or not torch.is_tensor(self.gaussian_id):
+            raise AssertionError("Missing tensor 'gaussian_id'.")
+        if tuple(self.gaussian_id.shape) != (n_pts,):
+            raise AssertionError(
+                f"gaussian_id shape {tuple(self.gaussian_id.shape)} != ({n_pts},)."
+            )
+        if self.gaussian_id.dtype != torch.int64:
+            raise AssertionError(f"gaussian_id dtype {self.gaussian_id.dtype} != torch.int64.")
+        if self.gaussian_id.device != self.device:
+            raise AssertionError(f"gaussian_id device {self.gaussian_id.device} != {self.device}.")
+        if self.gaussian_id.requires_grad:
+            raise AssertionError("gaussian_id must have requires_grad=False.")
+        if n_pts > 0:
+            if bool((self.gaussian_id < 0).any().item()):
+                raise AssertionError("gaussian_id contains negative IDs.")
+            if bool((self.gaussian_id >= self._next_gaussian_id).any().item()):
+                raise AssertionError(
+                    f"gaussian_id exceeds _next_gaussian_id={self._next_gaussian_id}."
+                )
+            if int(torch.unique(self.gaussian_id).numel()) != n_pts:
+                raise AssertionError("Duplicate values detected in gaussian_id.")
+
+        for mlp_name in self.MLP_ATTR_NAMES:
+            for p_name, p in getattr(self, mlp_name).named_parameters():
+                if not bool(torch.isfinite(p).all().item()):
+                    raise AssertionError(f"Shared MLP parameter {mlp_name}.{p_name} has NaN or Inf.")
+
+        num_opt_entries = 0
+        if check_optimizer and self.optimizer is not None:
+            self.verify_optimizer_registration()
+            active_params = []
+            for group in self.optimizer.param_groups:
+                gname = group["name"]
+                if gname in self.PARAM_ATTR_MAP:
+                    model_param = getattr(self, self.PARAM_ATTR_MAP[gname])
+                    if group["params"][0] is not model_param:
+                        raise AssertionError(
+                            f"Optimizer param_group '{gname}' reference diverges from model.{self.PARAM_ATTR_MAP[gname]}."
+                        )
+                active_params.extend(group["params"])
+
+            active_param_set = set(active_params)
+            state_keys = set(self.optimizer.state.keys())
+            stale_keys = state_keys - active_param_set
+            if stale_keys:
+                raise AssertionError(
+                    f"Found {len(stale_keys)} stale Parameter object(s) left in optimizer.state."
+                )
+
+            for p in active_params:
+                if p not in self.optimizer.state:
+                    continue
+                num_opt_entries += 1
+                st = self.optimizer.state[p]
+                for sk, sv in st.items():
+                    if not torch.is_tensor(sv):
+                        continue
+                    if sk in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                        if tuple(sv.shape) != tuple(p.shape):
+                            raise AssertionError(
+                                f"Optimizer state '{sk}' shape {tuple(sv.shape)} != param shape {tuple(p.shape)}."
+                            )
+                    elif sk == "step":
+                        if sv.ndim != 0:
+                            raise AssertionError(
+                                f"Adam 'step' must be a 0-D scalar tensor, got shape {tuple(sv.shape)}."
+                            )
+                    if sv.is_floating_point() and not bool(torch.isfinite(sv).all().item()):
+                        raise AssertionError(f"Optimizer state '{sk}' contains NaN or Inf.")
+
+        return {
+            "num_gaussians": n_pts,
+            "num_optimizer_state_entries": num_opt_entries,
+            "geometry_cache_version": self.geometry_cache_version,
+            "geometry_cache_valid": self.geometry_cache_valid,
+            "next_gaussian_id": self.next_gaussian_id,
+        }
+
+    def _validate_append_inputs(
+        self,
+        new_xyz: torch.Tensor,
+        new_feature: torch.Tensor,
+        new_scaling_controller: torch.Tensor,
+        metadata: Optional[Dict[str, torch.Tensor]],
+    ) -> int:
+        expected_specs = (
+            ("new_xyz", new_xyz, 3),
+            ("new_feature", new_feature, self.feat_dim),
+            ("new_scaling_controller", new_scaling_controller, 3),
+        )
+        counts: List[int] = []
+        for name, tensor, cols in expected_specs:
+            if not isinstance(tensor, torch.Tensor):
+                raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}.")
+            if tensor.ndim != 2 or tensor.shape[1] != cols:
+                raise ValueError(f"{name} must have shape [K, {cols}], got {tuple(tensor.shape)}.")
+            if tensor.dtype != torch.float32:
+                raise ValueError(f"{name} must have dtype float32, got {tensor.dtype}.")
+            if tensor.device != self.device:
+                raise ValueError(f"{name} device {tensor.device} does not match model device {self.device}.")
+            if tensor.shape[0] > 0 and not bool(torch.isfinite(tensor).all().item()):
+                raise ValueError(f"{name} contains NaN or Inf values.")
+            counts.append(int(tensor.shape[0]))
+
+        if len(set(counts)) != 1:
+            raise ValueError(
+                f"Mismatched batch sizes in append_gaussians: new_xyz={counts[0]}, "
+                f"new_feature={counts[1]}, new_scaling_controller={counts[2]}."
+            )
+        num_add = counts[0]
+
+        if metadata is not None:
+            if not isinstance(metadata, dict):
+                raise TypeError(f"metadata must be a dict or None, got {type(metadata).__name__}.")
+            spec_map = {name: (cols, dt) for name, cols, dt in self.ADC_BUFFER_SPECS}
+            for k, val in metadata.items():
+                if k not in spec_map:
+                    raise KeyError(f"Unknown ADC metadata key {k!r}; expected subset of {tuple(spec_map.keys())}.")
+                cols, expected_dtype = spec_map[k]
+                if not isinstance(val, torch.Tensor):
+                    raise TypeError(f"metadata[{k!r}] must be a torch.Tensor.")
+                if tuple(val.shape) != (num_add, cols):
+                    raise ValueError(
+                        f"metadata[{k!r}] must have shape ({num_add}, {cols}), got {tuple(val.shape)}."
+                    )
+                if val.dtype != expected_dtype:
+                    raise ValueError(
+                        f"metadata[{k!r}] dtype {val.dtype} does not match expected {expected_dtype}."
+                    )
+                if val.device != self.device:
+                    raise ValueError(
+                        f"metadata[{k!r}] device {val.device} does not match model device {self.device}."
+                    )
+                if num_add > 0 and val.is_floating_point() and not bool(torch.isfinite(val).all().item()):
+                    raise ValueError(f"metadata[{k!r}] contains NaN or Inf values.")
+                if k in self.ADC_COUNT_BUFFERS and num_add > 0 and bool((val < 0).any().item()):
+                    raise ValueError(f"metadata[{k!r}] count buffer cannot be negative.")
+                if k == "last_visible_iter" and num_add > 0 and bool((val < -1).any().item()):
+                    raise ValueError(f"metadata[{k!r}] cannot contain values < -1.")
+        return num_add
+
+    @torch.no_grad()
+    def append_gaussians(
+        self,
+        new_xyz: torch.Tensor,
+        new_feature: torch.Tensor,
+        new_scaling_controller: torch.Tensor,
+        metadata: Optional[Dict[str, torch.Tensor]] = None,
+        refresh_aabb: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Atomically append K Abstract Gaussians, migrate Adam states, extend ADC buffers, and assign IDs."""
+        num_add = self._validate_append_inputs(new_xyz, new_feature, new_scaling_controller, metadata)
+        if num_add == 0:
+            return {
+                "num_gaussians": self.num_gaussians,
+                "num_added": 0,
+                "new_gaussian_ids": torch.empty((0,), dtype=torch.int64, device=self.device),
+                "params": {
+                    "xyz": self._xyz,
+                    "feature": self._feature,
+                    "scaling_controller": self._scaling_controller,
+                },
+                "is_noop": True,
+            }
+
+        self.validate_dynamic_state(check_optimizer=(self.optimizer is not None))
+
+        ext_map = {
+            "xyz": new_xyz.detach(),
+            "feature": new_feature.detach(),
+            "scaling_controller": new_scaling_controller.detach(),
+        }
+
+        staged_params: Dict[str, nn.Parameter] = {}
+        for name, attr_name in self.PARAM_ATTR_MAP.items():
+            old_tensor = getattr(self, attr_name).detach()
+            cat_data = torch.cat((old_tensor, ext_map[name]), dim=0).clone()
+            staged_params[name] = nn.Parameter(cat_data.requires_grad_(True))
+
+        staged_opt_updates: List[Tuple[Dict[str, Any], nn.Parameter, nn.Parameter, Optional[Dict[str, Any]]]] = []
+        if self.optimizer is not None:
+            for group in self.optimizer.param_groups:
+                gname = group["name"]
+                if gname not in self.PARAM_ATTR_MAP:
+                    continue
+                old_param = group["params"][0]
+                stored_state = self.optimizer.state.get(old_param, None)
+                new_state = self._migrate_adam_state_entry(
+                    stored_state=stored_state,
+                    mode="cat",
+                    param_shape_before=tuple(old_param.shape),
+                    ext_tensor=ext_map[gname],
+                )
+                staged_opt_updates.append((group, old_param, staged_params[gname], new_state))
+
+        staged_buffers: Dict[str, torch.Tensor] = {}
+        for buf_name, _, _ in self.ADC_BUFFER_SPECS:
+            old_buf = getattr(self, buf_name)
+            if metadata is not None and buf_name in metadata:
+                ext_buf = metadata[buf_name].detach().clone()
+            else:
+                ext_buf = self._make_default_adc_buffer(
+                    buf_name, num_add, created_iter=self.current_iteration
+                )
+            staged_buffers[buf_name] = torch.cat((old_buf.detach(), ext_buf), dim=0)
+
+        new_ids = torch.arange(
+            self._next_gaussian_id,
+            self._next_gaussian_id + num_add,
+            dtype=torch.int64,
+            device=self.device,
+        )
+        staged_gaussian_id = torch.cat((self.gaussian_id.detach(), new_ids), dim=0)
+        new_next_id = self._next_gaussian_id + num_add
+
+        # Atomic commit phase
+        for group, old_param, new_param, new_state in staged_opt_updates:
+            if old_param in self.optimizer.state:
+                del self.optimizer.state[old_param]
+            if new_state is not None:
+                self.optimizer.state[new_param] = new_state
+            group["params"][0] = new_param
+
+        for name, attr_name in self.PARAM_ATTR_MAP.items():
+            setattr(self, attr_name, staged_params[name])
+        for buf_name, buf_val in staged_buffers.items():
+            setattr(self, buf_name, buf_val)
+        self.gaussian_id = staged_gaussian_id
+        self._next_gaussian_id = new_next_id
+
+        self.invalidate_geometry_cache(refresh_aabb=refresh_aabb)
+        self.validate_dynamic_state(check_optimizer=(self.optimizer is not None))
+
+        return {
+            "num_gaussians": self.num_gaussians,
+            "num_added": num_add,
+            "new_gaussian_ids": new_ids.clone(),
+            "params": {
+                "xyz": self._xyz,
+                "feature": self._feature,
+                "scaling_controller": self._scaling_controller,
+            },
+            "is_noop": False,
+        }
+
+    def _select_fallback_keep_indices(self, currently_kept: torch.Tensor, num_needed: int) -> torch.Tensor:
+        """Engineering safety guard (not Smol-GS algorithm): pick candidates to keep if all would be pruned."""
+        pruned_idx = torch.nonzero(~currently_kept, as_tuple=False).squeeze(1)
+        if pruned_idx.numel() == 0 or num_needed <= 0:
+            return torch.empty((0,), dtype=torch.int64, device=self.device)
+
+        opa_cnt = self.opacity_count[pruned_idx, 0]
+        opa_acc = self.opacity_accum[pruned_idx, 0]
+        mean_opa = torch.where(
+            opa_cnt > 0,
+            opa_acc / torch.clamp_min(opa_cnt, 1).to(torch.float32),
+            torch.full((pruned_idx.shape[0],), -1.0, dtype=torch.float32, device=self.device),
+        )
+        invis = self.consecutive_invisible_steps[pruned_idx, 0]
+        candidates = [
+            (
+                float(mean_opa[pos].item()),
+                -int(invis[pos].item()),
+                -int(pruned_idx[pos].item()),
+                int(pruned_idx[pos].item()),
+            )
+            for pos in range(pruned_idx.shape[0])
+        ]
+        candidates.sort(reverse=True)
+        chosen = [entry[3] for entry in candidates[:num_needed]]
+        return torch.tensor(chosen, dtype=torch.int64, device=self.device)
+
+    @torch.no_grad()
+    def prune_gaussians(
+        self,
+        keep_mask: Optional[torch.Tensor] = None,
+        prune_mask: Optional[torch.Tensor] = None,
+        min_num_gaussians: int = 1,
+        allow_empty_fallback: bool = False,
+        refresh_aabb: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Atomically prune Abstract Gaussians, migrate Adam states, slice ADC buffers, and update IDs."""
+        if (keep_mask is None) == (prune_mask is None):
+            raise ValueError(
+                "Provide exactly one of keep_mask or prune_mask (mutually exclusive to avoid inversion bugs)."
+            )
+        if not isinstance(min_num_gaussians, int) or isinstance(min_num_gaussians, bool) or min_num_gaussians < 1:
+            raise ValueError(f"min_num_gaussians must be an int >= 1, got {min_num_gaussians!r}.")
+
+        num_total = self.num_gaussians
+        if num_total == 0:
+            raise ValueError("Cannot prune Gaussians from an empty model (N=0).")
+
+        raw_mask = keep_mask if keep_mask is not None else prune_mask
+        mask_name = "keep_mask" if keep_mask is not None else "prune_mask"
+        if not isinstance(raw_mask, torch.Tensor):
+            raise TypeError(f"{mask_name} must be a torch.Tensor, got {type(raw_mask).__name__}.")
+        if raw_mask.dtype != torch.bool:
+            raise ValueError(f"{mask_name} must have dtype torch.bool, got {raw_mask.dtype}.")
+        if raw_mask.ndim != 1 or raw_mask.shape[0] != num_total:
+            raise ValueError(
+                f"{mask_name} must have shape ({num_total},), got {tuple(raw_mask.shape)}."
+            )
+        if raw_mask.device != self.device:
+            raise ValueError(
+                f"{mask_name} device {raw_mask.device} does not match model device {self.device}."
+            )
+
+        resolved_keep = raw_mask.detach().clone() if keep_mask is not None else (~raw_mask.detach())
+        num_keep = int(resolved_keep.sum().item())
+        effective_min = min(min_num_gaussians, num_total)
+        fallback_triggered = False
+
+        if num_keep < effective_min:
+            if not allow_empty_fallback:
+                raise ValueError(
+                    f"Pruning would leave {num_keep} Gaussians (< min_num_gaussians={effective_min}); "
+                    "empty or under-minimum models are rejected."
+                )
+            num_needed = effective_min - num_keep
+            rescue_idx = self._select_fallback_keep_indices(resolved_keep, num_needed)
+            resolved_keep[rescue_idx] = True
+            fallback_triggered = True
+            warnings.warn(
+                f"Engineering safety guard triggered in prune_gaussians: rescued {int(rescue_idx.numel())} "
+                f"Gaussian(s) to maintain min_num_gaussians={effective_min} (not part of Smol-GS algorithm).",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            num_keep = int(resolved_keep.sum().item())
+
+        if num_keep == num_total:
+            return {
+                "num_gaussians": num_total,
+                "num_pruned": 0,
+                "kept_gaussian_ids": self.gaussian_id.detach().clone(),
+                "removed_gaussian_ids": torch.empty((0,), dtype=torch.int64, device=self.device),
+                "params": {
+                    "xyz": self._xyz,
+                    "feature": self._feature,
+                    "scaling_controller": self._scaling_controller,
+                },
+                "fallback_triggered": fallback_triggered,
+                "is_noop": True,
+            }
+
+        self.validate_dynamic_state(check_optimizer=(self.optimizer is not None))
+
+        staged_params: Dict[str, nn.Parameter] = {}
+        for name, attr_name in self.PARAM_ATTR_MAP.items():
+            old_tensor = getattr(self, attr_name).detach()
+            pruned_data = old_tensor[resolved_keep].clone()
+            staged_params[name] = nn.Parameter(pruned_data.requires_grad_(True))
+
+        staged_opt_updates: List[Tuple[Dict[str, Any], nn.Parameter, nn.Parameter, Optional[Dict[str, Any]]]] = []
+        if self.optimizer is not None:
+            for group in self.optimizer.param_groups:
+                gname = group["name"]
+                if gname not in self.PARAM_ATTR_MAP:
+                    continue
+                old_param = group["params"][0]
+                stored_state = self.optimizer.state.get(old_param, None)
+                new_state = self._migrate_adam_state_entry(
+                    stored_state=stored_state,
+                    mode="prune",
+                    param_shape_before=tuple(old_param.shape),
+                    keep_mask=resolved_keep,
+                )
+                staged_opt_updates.append((group, old_param, staged_params[gname], new_state))
+
+        staged_buffers: Dict[str, torch.Tensor] = {}
+        for buf_name, _, _ in self.ADC_BUFFER_SPECS:
+            old_buf = getattr(self, buf_name).detach()
+            staged_buffers[buf_name] = old_buf[resolved_keep].clone()
+
+        kept_ids = self.gaussian_id.detach()[resolved_keep].clone()
+        removed_ids = self.gaussian_id.detach()[~resolved_keep].clone()
+
+        # Atomic commit phase
+        for group, old_param, new_param, new_state in staged_opt_updates:
+            if old_param in self.optimizer.state:
+                del self.optimizer.state[old_param]
+            if new_state is not None:
+                self.optimizer.state[new_param] = new_state
+            group["params"][0] = new_param
+
+        for name, attr_name in self.PARAM_ATTR_MAP.items():
+            setattr(self, attr_name, staged_params[name])
+        for buf_name, buf_val in staged_buffers.items():
+            setattr(self, buf_name, buf_val)
+        self.gaussian_id = kept_ids
+
+        self.invalidate_geometry_cache(refresh_aabb=refresh_aabb)
+        self.validate_dynamic_state(check_optimizer=(self.optimizer is not None))
+
+        return {
+            "num_gaussians": self.num_gaussians,
+            "num_pruned": num_total - self.num_gaussians,
+            "kept_gaussian_ids": kept_ids.clone(),
+            "removed_gaussian_ids": removed_ids,
+            "params": {
+                "xyz": self._xyz,
+                "feature": self._feature,
+                "scaling_controller": self._scaling_controller,
+            },
+            "fallback_triggered": fallback_triggered,
+            "is_noop": False,
+        }
+
     def _update_optimizer_tensor(
         self,
         group: Dict[str, Any],
@@ -641,80 +1617,83 @@ class SmolGaussianModel(nn.Module):
         old_param = group["params"][0]
         stored_state = self.optimizer.state.get(old_param, None)
         if mode == "replace":
-            new_param_data = new_tensor.detach()
+            new_param_data = new_tensor.detach().clone()
         elif mode == "cat":
-            new_param_data = torch.cat((old_param.detach(), new_tensor.detach()), dim=0)
+            new_param_data = torch.cat((old_param.detach(), new_tensor.detach()), dim=0).clone()
         elif mode == "prune":
-            new_param_data = old_param.detach()[keep_mask]
+            new_param_data = old_param.detach()[keep_mask].clone()
         else:
             raise ValueError(f"Unknown optimizer update mode: {mode}")
 
         new_param = nn.Parameter(new_param_data.requires_grad_(True))
-        if stored_state is not None:
-            new_state = dict(stored_state)
-            if mode == "replace":
-                new_state["exp_avg"] = torch.zeros_like(new_param_data)
-                new_state["exp_avg_sq"] = torch.zeros_like(new_param_data)
-            elif mode == "cat":
-                zeros_ext = torch.zeros_like(new_tensor.detach())
-                new_state["exp_avg"] = torch.cat((stored_state["exp_avg"], zeros_ext), dim=0)
-                new_state["exp_avg_sq"] = torch.cat((stored_state["exp_avg_sq"], zeros_ext), dim=0)
-            elif mode == "prune":
-                new_state["exp_avg"] = stored_state["exp_avg"][keep_mask]
-                new_state["exp_avg_sq"] = stored_state["exp_avg_sq"][keep_mask]
+        new_state = self._migrate_adam_state_entry(
+            stored_state=stored_state,
+            mode=mode,
+            param_shape_before=tuple(old_param.shape),
+            ext_tensor=new_tensor,
+            keep_mask=keep_mask,
+        )
+        if old_param in self.optimizer.state:
             del self.optimizer.state[old_param]
+        if new_state is not None:
             self.optimizer.state[new_param] = new_state
 
         group["params"][0] = new_param
         setattr(self, self.PARAM_ATTR_MAP[group["name"]], new_param)
         return new_param
 
+    @torch.no_grad()
     def replace_tensor_to_optimizer(self, tensor: torch.Tensor, name: str) -> Dict[str, nn.Parameter]:
-        """Replace one per-Gaussian registered tensor and reset its Adam moments."""
+        """Replace one per-Gaussian registered tensor and reset its Adam moments safely."""
         if self.optimizer is None:
             raise RuntimeError("Optimizer is not initialized.")
         if name not in self.PARAM_ATTR_MAP:
             raise KeyError(f"'{name}' is not a per-Gaussian parameter group.")
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(f"tensor must be a torch.Tensor, got {type(tensor).__name__}.")
+        expected_cols = self.feat_dim if name == "feature" else 3
+        if tuple(tensor.shape) != (self.num_gaussians, expected_cols):
+            raise ValueError(
+                f"Replacement tensor for '{name}' must have shape ({self.num_gaussians}, {expected_cols}), "
+                f"got {tuple(tensor.shape)}."
+            )
+        if tensor.dtype != torch.float32 or tensor.device != self.device:
+            raise ValueError(
+                f"Replacement tensor for '{name}' must be float32 on {self.device}, "
+                f"got {tensor.dtype} on {tensor.device}."
+            )
+        if self.num_gaussians > 0 and not bool(torch.isfinite(tensor).all().item()):
+            raise ValueError(f"Replacement tensor for '{name}' contains NaN or Inf values.")
+
         updated: Dict[str, nn.Parameter] = {}
         for group in self.optimizer.param_groups:
             if group["name"] == name:
                 updated[name] = self._update_optimizer_tensor(group, tensor, mode="replace")
+        if name == "xyz":
+            self.invalidate_geometry_cache()
+        self.validate_dynamic_state(check_optimizer=True)
         return updated
 
     def cat_tensors_to_optimizer(self, tensors_dict: Dict[str, torch.Tensor]) -> Dict[str, nn.Parameter]:
-        """Append new Abstract Gaussians to per-Gaussian parameter groups and Adam states."""
+        """Compatibility wrapper delegating to atomic append_gaussians()."""
         if self.optimizer is None:
             raise RuntimeError("Optimizer is not initialized.")
-        updated: Dict[str, nn.Parameter] = {}
-        for group in self.optimizer.param_groups:
-            name = group["name"]
-            if name not in self.PARAM_ATTR_MAP:
-                continue
-            if name not in tensors_dict:
-                raise KeyError(f"Missing extension tensor for parameter group '{name}'.")
-            updated[name] = self._update_optimizer_tensor(group, tensors_dict[name], mode="cat")
-        self._validate_parameter_consistency()
-        return updated
+        for req_name in self.PARAM_ATTR_MAP:
+            if req_name not in tensors_dict:
+                raise KeyError(f"Missing extension tensor for parameter group '{req_name}'.")
+        res = self.append_gaussians(
+            new_xyz=tensors_dict["xyz"],
+            new_feature=tensors_dict["feature"],
+            new_scaling_controller=tensors_dict["scaling_controller"],
+        )
+        return res["params"]
 
     def prune_tensors_in_optimizer(self, keep_mask: torch.Tensor) -> Dict[str, nn.Parameter]:
-        """Prune Abstract Gaussians across per-Gaussian parameter groups and Adam states."""
+        """Compatibility wrapper delegating to atomic prune_gaussians()."""
         if self.optimizer is None:
             raise RuntimeError("Optimizer is not initialized.")
-        keep_mask = keep_mask.to(dtype=torch.bool, device=self._xyz.device)
-        if keep_mask.ndim != 1 or keep_mask.shape[0] != self.num_gaussians:
-            raise ValueError(
-                f"keep_mask must have shape [{self.num_gaussians}], got {tuple(keep_mask.shape)}."
-            )
-        updated: Dict[str, nn.Parameter] = {}
-        for group in self.optimizer.param_groups:
-            name = group["name"]
-            if name not in self.PARAM_ATTR_MAP:
-                continue
-            updated[name] = self._update_optimizer_tensor(
-                group, group["params"][0], mode="prune", keep_mask=keep_mask
-            )
-        self._validate_parameter_consistency()
-        return updated
+        res = self.prune_gaussians(keep_mask=keep_mask)
+        return res["params"]
 
     def _build_metadata_config(self) -> Dict[str, Any]:
         return {
@@ -778,6 +1757,14 @@ class SmolGaussianModel(nn.Module):
             "optimizer": opt_state_cpu,
             "spatial_lr_scale": self.spatial_lr_scale,
             "aabb": (self._aabb.to_dict() if self._aabb is not None else None),
+            "adc_state": {
+                "buffers": {
+                    buf_name: getattr(self, buf_name).detach().cpu().clone()
+                    for buf_name, _, _ in self.ADC_BUFFER_SPECS
+                },
+                "gaussian_id": self.gaussian_id.detach().cpu().clone(),
+                "next_gaussian_id": int(self._next_gaussian_id),
+            },
         }
 
     def restore(
@@ -919,6 +1906,41 @@ class SmolGaussianModel(nn.Module):
         else:
             self.current_iteration = restored_iter
 
+        adc_payload = model_state.get("adc_state")
+        if isinstance(adc_payload, dict) and isinstance(adc_payload.get("buffers"), dict):
+            buf_dict = adc_payload["buffers"]
+            n_pts = self.num_gaussians
+            for buf_name, cols, buf_dtype in self.ADC_BUFFER_SPECS:
+                if buf_name in buf_dict:
+                    val = buf_dict[buf_name].to(device=self.device, dtype=buf_dtype).clone()
+                    if tuple(val.shape) != (n_pts, cols):
+                        raise ValueError(
+                            f"Checkpoint adc_state buffer '{buf_name}' shape {tuple(val.shape)} != ({n_pts}, {cols})."
+                        )
+                    setattr(self, buf_name, val)
+                else:
+                    setattr(
+                        self,
+                        buf_name,
+                        self._make_default_adc_buffer(buf_name, n_pts, created_iter=0),
+                    )
+            if "gaussian_id" in adc_payload:
+                gid_val = adc_payload["gaussian_id"].to(device=self.device, dtype=torch.int64).clone()
+                if tuple(gid_val.shape) != (n_pts,):
+                    raise ValueError(
+                        f"Checkpoint adc_state 'gaussian_id' shape {tuple(gid_val.shape)} != ({n_pts},)."
+                    )
+                self.gaussian_id = gid_val
+            else:
+                self.gaussian_id = torch.arange(n_pts, dtype=torch.int64, device=self.device)
+            default_next_id = (int(self.gaussian_id.max().item()) + 1) if n_pts > 0 else 0
+            self._next_gaussian_id = int(adc_payload.get("next_gaussian_id", default_next_id))
+            self._id_to_row_cache = None
+        else:
+            self.init_adc_state(self.num_gaussians)
+
+        self.invalidate_geometry_cache(refresh_aabb=False)
+        self.validate_dynamic_state(check_optimizer=(self.optimizer is not None))
         return restored_iter
 
     def save_checkpoint(self, path: str, iteration: Optional[int] = None) -> None:
@@ -1076,6 +2098,8 @@ class SmolGaussianModel(nn.Module):
             depth=self.octree_depth,
             is_frozen=(self.aabb_update_mode == "frozen"),
         )
+        self.init_adc_state(self.num_gaussians)
+        self.invalidate_geometry_cache(refresh_aabb=False)
 
     @torch.no_grad()
     def create_geometry_snapshot(

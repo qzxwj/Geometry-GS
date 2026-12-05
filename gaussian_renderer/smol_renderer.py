@@ -177,6 +177,7 @@ def decode_abstract_gaussians(
     validate_inputs: bool = False,
     validate_binary_code: bool = False,
     return_debug: bool = False,
+    return_octree_code: bool = False,
 ) -> Dict[str, Any]:
     """Decode each visible Abstract Gaussian 1-to-1 via SmolAttributeDecoder."""
     xyz_all = pc.get_xyz
@@ -274,6 +275,8 @@ def decode_abstract_gaussians(
     }
     if return_debug:
         result["debug"] = decoded["debug"]
+    if return_octree_code:
+        result["octree_code"] = octree_code.detach() if octree_code is not None else None
     return result
 
 
@@ -293,6 +296,7 @@ def render_smol(
     validate_inputs: bool = False,
     validate_binary_code: bool = False,
     return_debug: bool = False,
+    return_octree_code: bool = False,
 ) -> Dict[str, Any]:
     """Render an independent Abstract Gaussian scene using the unmodified CUDA GaussianRasterizer."""
     if visible_mask is None and use_prefilter:
@@ -315,6 +319,7 @@ def render_smol(
         validate_inputs=validate_inputs,
         validate_binary_code=validate_binary_code,
         return_debug=return_debug,
+        return_octree_code=return_octree_code,
     )
 
     means3d = decoded["means3D"]
@@ -359,6 +364,8 @@ def render_smol(
         }
         if return_debug:
             result["debug"] = decoded["debug"]
+        if return_octree_code:
+            result["octree_code"] = decoded.get("octree_code", None)
         return result
 
     screenspace_points = torch.zeros_like(
@@ -413,6 +420,8 @@ def render_smol(
     }
     if return_debug:
         result["debug"] = decoded["debug"]
+    if return_octree_code:
+        result["octree_code"] = decoded.get("octree_code", None)
     return result
 
 

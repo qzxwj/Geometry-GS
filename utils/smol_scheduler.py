@@ -1,0 +1,968 @@
+"""Smol-GS Stage-wise Training Scheduler & Checkpoint Manager (Step 5.7)."""
+
+from __future__ import annotations
+
+import math
+import os
+import random
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+import numpy as np
+import torch
+
+from gaussian_renderer.smol_renderer import render_smol
+from scene.smol_gaussian_model import SmolGaussianModel, normalize_pos_encoding_mode
+from utils.smol_adc import (
+    SmolDensificationConfig,
+    SmolLossConfig,
+    SmolOpacityRegularizationConfig,
+    SmolPruningConfig,
+    compute_smol_training_loss,
+    densify_and_prune_gaussians,
+    densify_gaussians,
+    prune_gaussians_by_criteria,
+)
+from utils.system_utils import mkdir_p
+
+
+class SmolTrainingStage(str, Enum):
+    """Five training stages defined in Smol-GS v3 Section 3.6 & Figure 5."""
+
+    WARMUP = "WARMUP"
+    DENSIFICATION = "DENSIFICATION"
+    COMPACTION = "COMPACTION"
+    FEATURE_COMPRESSION = "FEATURE_COMPRESSION"
+    COORDINATE_COMPRESSION = "COORDINATE_COMPRESSION"
+
+
+@dataclass
+class SmolStageScheduleConfig:
+    """Global-step boundaries `[start, end)` and stage hyperparameters."""
+
+    warmup_end: int = 500
+    densification_end: int = 15000
+    compaction_end: int = 20000
+    feature_compression_end: int = 30000
+    coordinate_compression_end: int = 35000
+    densify_interval: int = 100
+    prune_interval: int = 100
+    lambda_ssim: float = 0.2
+    lambda_opacity: float = 3e-7
+    lambda_q: float = 5e-4
+    lr_decay_max_steps: int = 30000
+
+    def __post_init__(self) -> None:
+        boundaries = (
+            self.warmup_end,
+            self.densification_end,
+            self.compaction_end,
+            self.feature_compression_end,
+            self.coordinate_compression_end,
+        )
+        if not (
+            0
+            < boundaries[0]
+            < boundaries[1]
+            < boundaries[2]
+            < boundaries[3]
+            < boundaries[4]
+        ):
+            raise ValueError(
+                "Stage boundaries must strictly satisfy "
+                "0 < warmup_end < densification_end < compaction_end "
+                f"< feature_compression_end < coordinate_compression_end, got {boundaries}."
+            )
+        if self.densify_interval < 1 or self.prune_interval < 1:
+            raise ValueError(
+                f"densify_interval ({self.densify_interval}) and prune_interval "
+                f"({self.prune_interval}) must be >= 1."
+            )
+        if not (0.0 <= self.lambda_ssim <= 1.0):
+            raise ValueError(f"lambda_ssim must be in [0, 1], got {self.lambda_ssim}.")
+        if self.lambda_opacity < 0.0:
+            raise ValueError(f"lambda_opacity must be >= 0, got {self.lambda_opacity}.")
+        if self.lambda_q < 0.0:
+            raise ValueError(f"lambda_q must be >= 0, got {self.lambda_q}.")
+        if self.lr_decay_max_steps < 1:
+            raise ValueError(
+                f"lr_decay_max_steps must be >= 1, got {self.lr_decay_max_steps}."
+            )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "warmup_end": int(self.warmup_end),
+            "densification_end": int(self.densification_end),
+            "compaction_end": int(self.compaction_end),
+            "feature_compression_end": int(self.feature_compression_end),
+            "coordinate_compression_end": int(self.coordinate_compression_end),
+            "densify_interval": int(self.densify_interval),
+            "prune_interval": int(self.prune_interval),
+            "lambda_ssim": float(self.lambda_ssim),
+            "lambda_opacity": float(self.lambda_opacity),
+            "lambda_q": float(self.lambda_q),
+            "lr_decay_max_steps": int(self.lr_decay_max_steps),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "SmolStageScheduleConfig":
+        return cls(
+            warmup_end=int(data["warmup_end"]),
+            densification_end=int(data["densification_end"]),
+            compaction_end=int(data["compaction_end"]),
+            feature_compression_end=int(data["feature_compression_end"]),
+            coordinate_compression_end=int(data["coordinate_compression_end"]),
+            densify_interval=int(data["densify_interval"]),
+            prune_interval=int(data["prune_interval"]),
+            lambda_ssim=float(data["lambda_ssim"]),
+            lambda_opacity=float(data["lambda_opacity"]),
+            lambda_q=float(data["lambda_q"]),
+            lr_decay_max_steps=int(data["lr_decay_max_steps"]),
+        )
+
+
+@dataclass(frozen=True)
+class SmolStageDecision:
+    """Resolved feature switches and stage metadata for a specific `global_step`."""
+
+    global_step: int
+    stage: Optional[SmolTrainingStage]
+    stage_name: str
+    stage_start: int
+    stage_end: int
+    is_completed: bool
+    enable_reconstruction_loss: bool
+    use_octree_pe: bool
+    collect_grad: bool
+    collect_opacity: bool
+    collect_visibility: bool
+    retain_grad: bool
+    enable_densification: bool
+    enable_pruning: bool
+    enable_opacity_reg: bool
+    lambda_opacity: float
+    enable_feature_compression: bool
+    enable_coordinate_compression: bool
+    lambda_q: float
+    is_stage_implemented_builtin: bool
+
+
+class SmolCompressionHooks:
+    """Reserved interface for Stage 4 (Feature Compression) & Stage 5 (Coordinate Compression).
+
+    Stage 4 & Stage 5 (full NLL attribute quantization & Step 4 Octree Codec integration)
+    are intentionally deferred to Step 6. By default, every method refuses silent fallback
+    and raises NotImplementedError.
+    """
+
+    def supports_feature_compression(self) -> bool:
+        return False
+
+    def supports_coordinate_compression(self) -> bool:
+        return False
+
+    def compute_feature_rate_loss(
+        self,
+        model: SmolGaussianModel,
+        render_pkg: Dict[str, Any],
+        global_step: int,
+        lambda_q: float,
+    ) -> Dict[str, Any]:
+        raise NotImplementedError(
+            "Stage 4 (FEATURE_COMPRESSION) attribute quantization and NLL loss "
+            "are reserved for Step 6 and not yet implemented."
+        )
+
+    def prepare_coordinate_compression(
+        self,
+        model: SmolGaussianModel,
+        global_step: int,
+    ) -> Dict[str, Any]:
+        raise NotImplementedError(
+            "Stage 5 (COORDINATE_COMPRESSION) Step 4 Octree Codec training integration "
+            "is reserved for Step 6 and not yet implemented."
+        )
+
+    def compute_coordinate_rate_loss(
+        self,
+        model: SmolGaussianModel,
+        render_pkg: Dict[str, Any],
+        global_step: int,
+        lambda_q: float,
+    ) -> Dict[str, Any]:
+        raise NotImplementedError(
+            "Stage 5 (COORDINATE_COMPRESSION) joint geometry & NLL rate loss "
+            "is reserved for Step 6 and not yet implemented."
+        )
+
+
+class SmolStageScheduler:
+    """Five-stage controller tracking `global_step` semantics, switches, and ADC events."""
+
+    def __init__(
+        self,
+        config: Optional[SmolStageScheduleConfig] = None,
+        compression_hooks: Optional[SmolCompressionHooks] = None,
+    ) -> None:
+        self.config = config if config is not None else SmolStageScheduleConfig()
+        self.compression_hooks = (
+            compression_hooks if compression_hooks is not None else SmolCompressionHooks()
+        )
+        self.last_densify_completed_step: int = -1
+        self.last_prune_completed_step: int = -1
+        self.densify_event_count: int = 0
+        self.prune_event_count: int = 0
+        self.window_start_step: int = 0
+        self.entered_stages: List[str] = []
+        self.stage_transitions: List[Dict[str, Any]] = []
+
+    def get_stage_info(self, global_step: int) -> SmolStageDecision:
+        """Map completed-iteration `global_step` to next-iteration stage and feature switches."""
+        if isinstance(global_step, bool) or not isinstance(global_step, int) or global_step < 0:
+            raise ValueError(f"global_step must be a non-negative integer, got {global_step!r}.")
+
+        c = self.config
+        if global_step < c.warmup_end:
+            return SmolStageDecision(
+                global_step=global_step,
+                stage=SmolTrainingStage.WARMUP,
+                stage_name=SmolTrainingStage.WARMUP.value,
+                stage_start=0,
+                stage_end=c.warmup_end,
+                is_completed=False,
+                enable_reconstruction_loss=True,
+                use_octree_pe=True,
+                collect_grad=False,
+                collect_opacity=False,
+                collect_visibility=False,
+                retain_grad=False,
+                enable_densification=False,
+                enable_pruning=False,
+                enable_opacity_reg=False,
+                lambda_opacity=0.0,
+                enable_feature_compression=False,
+                enable_coordinate_compression=False,
+                lambda_q=0.0,
+                is_stage_implemented_builtin=True,
+            )
+        if global_step < c.densification_end:
+            return SmolStageDecision(
+                global_step=global_step,
+                stage=SmolTrainingStage.DENSIFICATION,
+                stage_name=SmolTrainingStage.DENSIFICATION.value,
+                stage_start=c.warmup_end,
+                stage_end=c.densification_end,
+                is_completed=False,
+                enable_reconstruction_loss=True,
+                use_octree_pe=True,
+                collect_grad=True,
+                collect_opacity=True,
+                collect_visibility=True,
+                retain_grad=True,
+                enable_densification=True,
+                enable_pruning=True,
+                enable_opacity_reg=False,
+                lambda_opacity=0.0,
+                enable_feature_compression=False,
+                enable_coordinate_compression=False,
+                lambda_q=0.0,
+                is_stage_implemented_builtin=True,
+            )
+        if global_step < c.compaction_end:
+            return SmolStageDecision(
+                global_step=global_step,
+                stage=SmolTrainingStage.COMPACTION,
+                stage_name=SmolTrainingStage.COMPACTION.value,
+                stage_start=c.densification_end,
+                stage_end=c.compaction_end,
+                is_completed=False,
+                enable_reconstruction_loss=True,
+                use_octree_pe=True,
+                collect_grad=False,
+                collect_opacity=True,
+                collect_visibility=True,
+                retain_grad=False,
+                enable_densification=False,
+                enable_pruning=True,
+                enable_opacity_reg=True,
+                lambda_opacity=float(c.lambda_opacity),
+                enable_feature_compression=False,
+                enable_coordinate_compression=False,
+                lambda_q=0.0,
+                is_stage_implemented_builtin=True,
+            )
+        if global_step < c.feature_compression_end:
+            return SmolStageDecision(
+                global_step=global_step,
+                stage=SmolTrainingStage.FEATURE_COMPRESSION,
+                stage_name=SmolTrainingStage.FEATURE_COMPRESSION.value,
+                stage_start=c.compaction_end,
+                stage_end=c.feature_compression_end,
+                is_completed=False,
+                enable_reconstruction_loss=True,
+                use_octree_pe=True,
+                collect_grad=False,
+                collect_opacity=False,
+                collect_visibility=False,
+                retain_grad=False,
+                enable_densification=False,
+                enable_pruning=False,
+                enable_opacity_reg=False,
+                lambda_opacity=0.0,
+                enable_feature_compression=True,
+                enable_coordinate_compression=False,
+                lambda_q=float(c.lambda_q),
+                is_stage_implemented_builtin=False,
+            )
+        if global_step < c.coordinate_compression_end:
+            return SmolStageDecision(
+                global_step=global_step,
+                stage=SmolTrainingStage.COORDINATE_COMPRESSION,
+                stage_name=SmolTrainingStage.COORDINATE_COMPRESSION.value,
+                stage_start=c.feature_compression_end,
+                stage_end=c.coordinate_compression_end,
+                is_completed=False,
+                enable_reconstruction_loss=True,
+                use_octree_pe=True,
+                collect_grad=False,
+                collect_opacity=False,
+                collect_visibility=False,
+                retain_grad=False,
+                enable_densification=False,
+                enable_pruning=False,
+                enable_opacity_reg=False,
+                lambda_opacity=0.0,
+                enable_feature_compression=False,
+                enable_coordinate_compression=True,
+                lambda_q=float(c.lambda_q),
+                is_stage_implemented_builtin=False,
+            )
+
+        return SmolStageDecision(
+            global_step=global_step,
+            stage=None,
+            stage_name="COMPLETED",
+            stage_start=c.coordinate_compression_end,
+            stage_end=c.coordinate_compression_end,
+            is_completed=True,
+            enable_reconstruction_loss=False,
+            use_octree_pe=True,
+            collect_grad=False,
+            collect_opacity=False,
+            collect_visibility=False,
+            retain_grad=False,
+            enable_densification=False,
+            enable_pruning=False,
+            enable_opacity_reg=False,
+            lambda_opacity=0.0,
+            enable_feature_compression=False,
+            enable_coordinate_compression=False,
+            lambda_q=0.0,
+            is_stage_implemented_builtin=False,
+        )
+
+    def validate_step_runnable(self, global_step: int) -> SmolStageDecision:
+        """Verify `global_step` is runnable; never silently skip unimplemented compression stages."""
+        decision = self.get_stage_info(global_step)
+        if decision.is_completed:
+            raise RuntimeError(
+                f"Training schedule already completed at global_step={global_step} "
+                f"(max={self.config.coordinate_compression_end})."
+            )
+        if (
+            decision.stage == SmolTrainingStage.FEATURE_COMPRESSION
+            and not self.compression_hooks.supports_feature_compression()
+        ):
+            raise NotImplementedError(
+                f"Cannot execute step {global_step} in Stage 4 (FEATURE_COMPRESSION): "
+                "attribute quantization and NLL rate loss are not implemented in Step 5.7 "
+                "(requires Step 6 SmolCompressionHooks implementation)."
+            )
+        if (
+            decision.stage == SmolTrainingStage.COORDINATE_COMPRESSION
+            and not self.compression_hooks.supports_coordinate_compression()
+        ):
+            raise NotImplementedError(
+                f"Cannot execute step {global_step} in Stage 5 (COORDINATE_COMPRESSION): "
+                "Octree Codec joint compression finetuning is not implemented in Step 5.7 "
+                "(requires Step 6 SmolCompressionHooks implementation)."
+            )
+        return decision
+
+    def validate_runnable_range(self, start_step: int, end_step: int) -> None:
+        """Upfront validation ensuring `[start_step, end_step)` does not touch blocked stages."""
+        if end_step < start_step:
+            raise ValueError(
+                f"end_step ({end_step}) cannot be less than start_step ({start_step})."
+            )
+        if end_step == start_step:
+            return
+        check_points = {start_step, end_step - 1}
+        for boundary in (
+            self.config.warmup_end,
+            self.config.densification_end,
+            self.config.compaction_end,
+            self.config.feature_compression_end,
+            self.config.coordinate_compression_end,
+        ):
+            if start_step <= boundary < end_step:
+                check_points.add(boundary)
+        for step in sorted(check_points):
+            self.validate_step_runnable(step)
+
+    def evaluate_adc_events(
+        self,
+        decision: SmolStageDecision,
+        completed_step: int,
+    ) -> Dict[str, bool]:
+        """Determine whether densification and/or pruning fire after `completed_step`."""
+        expected_completed = decision.global_step + 1
+        if completed_step != expected_completed:
+            raise ValueError(
+                f"completed_step ({completed_step}) must equal decision.global_step + 1 "
+                f"({expected_completed})."
+            )
+
+        elapsed_densify = completed_step - self.config.warmup_end
+        should_densify = (
+            decision.enable_densification
+            and elapsed_densify > 0
+            and (elapsed_densify % self.config.densify_interval == 0)
+            and (completed_step > self.last_densify_completed_step)
+        )
+
+        elapsed_in_stage = completed_step - decision.stage_start
+        should_prune = (
+            decision.enable_pruning
+            and elapsed_in_stage > 0
+            and (elapsed_in_stage % self.config.prune_interval == 0)
+            and (completed_step > self.last_prune_completed_step)
+        )
+
+        return {
+            "should_densify": bool(should_densify),
+            "should_prune": bool(should_prune),
+        }
+
+    def record_stage_entry_if_new(self, decision: SmolStageDecision) -> bool:
+        """Record first-time entry into `decision.stage_name`; returns True iff newly entered."""
+        if decision.stage_name in self.entered_stages:
+            return False
+        prev_stage = self.entered_stages[-1] if self.entered_stages else None
+        self.entered_stages.append(decision.stage_name)
+        self.stage_transitions.append(
+            {
+                "global_step": int(decision.global_step),
+                "from_stage": prev_stage,
+                "to_stage": decision.stage_name,
+            }
+        )
+        return True
+
+    def mark_adc_executed(
+        self,
+        completed_step: int,
+        did_densify: bool,
+        did_prune: bool,
+        reset_window: bool,
+    ) -> None:
+        if did_densify:
+            self.last_densify_completed_step = int(completed_step)
+            self.densify_event_count += 1
+        if did_prune:
+            self.last_prune_completed_step = int(completed_step)
+            self.prune_event_count += 1
+        if reset_window:
+            self.window_start_step = int(completed_step)
+
+    def expected_eq9_lr(
+        self,
+        lr_init: float,
+        lr_end: float,
+        global_step: int,
+        max_steps: Optional[int] = None,
+    ) -> float:
+        """Compute exact Eq. (9) exponential learning rate without resetting per stage."""
+        horizon = self.config.lr_decay_max_steps if max_steps is None else int(max_steps)
+        t = min(max(float(global_step) / float(horizon), 0.0), 1.0)
+        return float(math.exp((1.0 - t) * math.log(lr_init) + t * math.log(lr_end)))
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {
+            "config": self.config.to_dict(),
+            "last_densify_completed_step": int(self.last_densify_completed_step),
+            "last_prune_completed_step": int(self.last_prune_completed_step),
+            "densify_event_count": int(self.densify_event_count),
+            "prune_event_count": int(self.prune_event_count),
+            "window_start_step": int(self.window_start_step),
+            "entered_stages": list(self.entered_stages),
+            "stage_transitions": [dict(t) for t in self.stage_transitions],
+        }
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        if "config" in state:
+            self.config = SmolStageScheduleConfig.from_dict(state["config"])
+        self.last_densify_completed_step = int(state["last_densify_completed_step"])
+        self.last_prune_completed_step = int(state["last_prune_completed_step"])
+        self.densify_event_count = int(state["densify_event_count"])
+        self.prune_event_count = int(state["prune_event_count"])
+        self.window_start_step = int(state["window_start_step"])
+        self.entered_stages = list(state["entered_stages"])
+        self.stage_transitions = [dict(t) for t in state["stage_transitions"]]
+
+
+class SmolCameraSampler:
+    """Deterministic, checkpointable epoch-shuffled training camera sampler."""
+
+    def __init__(self, num_cameras: int, seed: int = 0) -> None:
+        if num_cameras < 1:
+            raise ValueError(f"num_cameras must be >= 1, got {num_cameras}")
+        self.num_cameras = int(num_cameras)
+        self.seed = int(seed)
+        self._rng = random.Random(self.seed)
+        self.epoch = 0
+        self.order: List[int] = list(range(self.num_cameras))
+        self._rng.shuffle(self.order)
+        self.cursor = 0
+
+    def next_index(self) -> int:
+        if self.cursor >= len(self.order):
+            self.epoch += 1
+            self.order = list(range(self.num_cameras))
+            self._rng.shuffle(self.order)
+            self.cursor = 0
+        idx = self.order[self.cursor]
+        self.cursor += 1
+        return idx
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {
+            "num_cameras": int(self.num_cameras),
+            "seed": int(self.seed),
+            "epoch": int(self.epoch),
+            "order": list(self.order),
+            "cursor": int(self.cursor),
+            "rng_state": self._rng.getstate(),
+        }
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        if int(state["num_cameras"]) != self.num_cameras:
+            raise ValueError(
+                f"Camera count mismatch on restore: checkpoint has {state['num_cameras']}, "
+                f"trainer has {self.num_cameras}."
+            )
+        self.seed = int(state["seed"])
+        self.epoch = int(state["epoch"])
+        self.order = [int(x) for x in state["order"]]
+        self.cursor = int(state["cursor"])
+        self._rng.setstate(state["rng_state"])
+
+
+@dataclass
+class SmolTrainerConfig:
+    """Complete stage trainer configuration bundling schedule, ADC, and runtime flags."""
+
+    schedule: SmolStageScheduleConfig = field(default_factory=SmolStageScheduleConfig)
+    densify: SmolDensificationConfig = field(default_factory=SmolDensificationConfig)
+    prune: SmolPruningConfig = field(default_factory=SmolPruningConfig)
+    opacity_reg: SmolOpacityRegularizationConfig = field(
+        default_factory=SmolOpacityRegularizationConfig
+    )
+    use_prefilter: bool = True
+    grad_space: str = "viewspace"
+    bg_color: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    seed: int = 0
+    require_octree_pe: bool = True
+
+
+class SmolStageTrainer:
+    """Safe stage-wise training orchestrator for Stages 1-3 (up to 20,000 steps)."""
+
+    STAGE_CHECKPOINT_FORMAT = "smol_gs_stage_checkpoint"
+    STAGE_CHECKPOINT_VERSION = 1
+
+    def __init__(
+        self,
+        model: SmolGaussianModel,
+        train_cameras: List[Any],
+        pipe: Any,
+        config: Optional[SmolTrainerConfig] = None,
+        compression_hooks: Optional[SmolCompressionHooks] = None,
+    ) -> None:
+        if model.optimizer is None:
+            raise RuntimeError("SmolGaussianModel.training_setup() must be called before SmolStageTrainer.")
+        if len(train_cameras) < 1:
+            raise ValueError("train_cameras must contain at least one camera.")
+
+        self.model = model
+        self.train_cameras = list(train_cameras)
+        self.pipe = pipe
+        self.config = config if config is not None else SmolTrainerConfig()
+
+        if self.config.require_octree_pe:
+            mode = normalize_pos_encoding_mode(model.pos_encoding_mode)
+            if mode != "octree_code":
+                raise ValueError(
+                    "SmolStageTrainer requires real Morton octree positional encoding "
+                    f"('octree_code'), got {mode!r}."
+                )
+
+        self.scheduler = SmolStageScheduler(
+            config=self.config.schedule,
+            compression_hooks=compression_hooks,
+        )
+        self.camera_sampler = SmolCameraSampler(
+            num_cameras=len(self.train_cameras),
+            seed=self.config.seed,
+        )
+        self.densify_generator = torch.Generator(device=model.device).manual_seed(
+            self.config.seed + 2026
+        )
+        self.bg_color = torch.tensor(
+            self.config.bg_color, dtype=torch.float32, device=model.device
+        )
+        self.global_step: int = 0
+        self.history: List[Dict[str, Any]] = []
+
+    def _handle_stage_transition(self, decision: SmolStageDecision) -> bool:
+        """Perform clean stage-entry initialization once per stage boundary."""
+        is_new_entry = self.scheduler.record_stage_entry_if_new(decision)
+        if not is_new_entry:
+            return False
+
+        if decision.stage == SmolTrainingStage.WARMUP:
+            self.scheduler.window_start_step = int(decision.global_step)
+        elif decision.stage == SmolTrainingStage.DENSIFICATION:
+            self.model.reset_adc_window_statistics(
+                reset_grad=True,
+                reset_opacity=True,
+                reset_visibility_window=True,
+            )
+            self.scheduler.window_start_step = int(decision.global_step)
+        elif decision.stage == SmolTrainingStage.COMPACTION:
+            # Clear gradient accumulators on leaving Densification; keep persistent
+            # visibility/lifecycle and accumulated opacity window intact for Compaction.
+            self.model.reset_adc_window_statistics(
+                reset_grad=True,
+                reset_opacity=False,
+                reset_visibility_window=False,
+            )
+            self.scheduler.window_start_step = int(decision.global_step)
+        return True
+
+    def run_single_iteration(self) -> Dict[str, Any]:
+        """Execute one iteration strictly following safe ordering A -> L."""
+        cfg = self.config
+        sched_cfg = cfg.schedule
+
+        # A. Resolve stage from completed-iteration `global_step` and handle stage entry.
+        step_idx = self.global_step
+        decision = self.scheduler.validate_step_runnable(step_idx)
+        entered_new_stage = self._handle_stage_transition(decision)
+
+        # B. Update learning rates via global Eq. (9) over 30k horizon (never per-stage reset).
+        lrs = self.model.update_learning_rate(step_idx)
+
+        # C. Sample next training camera.
+        cam_idx = self.camera_sampler.next_index()
+        cam = self.train_cameras[cam_idx]
+
+        # D. Forward render with stage-appropriate retain_grad / octree_code reuse.
+        need_octree_reuse = decision.enable_opacity_reg and (
+            normalize_pos_encoding_mode(self.model.pos_encoding_mode) == "octree_code"
+        )
+        render_pkg = render_smol(
+            viewpoint_camera=cam,
+            pc=self.model,
+            pipe=self.pipe,
+            bg_color=self.bg_color,
+            use_prefilter=cfg.use_prefilter,
+            retain_grad=decision.retain_grad,
+            return_octree_code=need_octree_reuse,
+        )
+
+        # E. Compute stage-specific loss (never feed empty/fake NLL loss).
+        effective_opa_cfg = SmolOpacityRegularizationConfig(
+            lambda_opacity=decision.lambda_opacity,
+            chunk_size=cfg.opacity_reg.chunk_size,
+            use_checkpoint=cfg.opacity_reg.use_checkpoint,
+            mode=cfg.opacity_reg.mode,
+        )
+        loss_cfg = SmolLossConfig(
+            lambda_ssim=sched_cfg.lambda_ssim,
+            enable_opacity_reg=decision.enable_opacity_reg,
+            opacity_reg=effective_opa_cfg,
+        )
+        gt_img = cam.original_image.to(render_pkg["render"].device)
+        loss_dict = compute_smol_training_loss(
+            rendered_image=render_pkg["render"],
+            gt_image=gt_img,
+            model=self.model,
+            viewpoint_camera=cam,
+            render_pkg=render_pkg,
+            config=loss_cfg,
+        )
+
+        # F. Backward pass.
+        loss_dict["total_loss"].backward()
+
+        # G. Collect ADC statistics before optimizer step & zero_grad.
+        if decision.collect_grad or decision.collect_opacity:
+            self.model.update_gaussian_statistics(
+                render_pkg,
+                iteration=step_idx,
+                collect_grad=decision.collect_grad,
+                collect_opacity=decision.collect_opacity,
+                grad_space=cfg.grad_space,
+            )
+
+        # H. Optimizer step.
+        self.model.optimizer.step()
+
+        # I. Clear grads & drop autograd graph references BEFORE structural mutations.
+        self.model.optimizer.zero_grad(set_to_none=True)
+        loss_scalars = {
+            "total_loss": float(loss_dict["total_loss"].item()),
+            "recon_loss": float(loss_dict["recon_loss"].item()),
+            "l1_loss": float(loss_dict["l1_loss"].item()),
+            "ssim": float(loss_dict["ssim"].item()),
+            "ssim_loss": float(loss_dict["ssim_loss"].item()),
+            "opacity_loss": (
+                float(loss_dict["opacity_loss"].item())
+                if loss_dict["opacity_loss"] is not None
+                else None
+            ),
+            "weighted_opacity_loss": (
+                float(loss_dict["weighted_opacity_loss"].item())
+                if loss_dict["weighted_opacity_loss"] is not None
+                else None
+            ),
+        }
+        del loss_dict, render_pkg
+
+        # J. Execute ADC densification / pruning events strictly after step & zero_grad.
+        completed_step = step_idx + 1
+        events = self.scheduler.evaluate_adc_events(decision, completed_step)
+        did_densify = events["should_densify"]
+        did_prune = events["should_prune"]
+        adc_event_summary: Dict[str, Any] = {
+            "triggered": bool(did_densify or did_prune),
+            "did_densify": did_densify,
+            "did_prune": did_prune,
+            "num_before": int(self.model.num_gaussians),
+            "num_after": int(self.model.num_gaussians),
+            "num_added": 0,
+            "num_pruned": 0,
+            "aabb_changed": False,
+        }
+
+        if did_densify and did_prune:
+            res = densify_and_prune_gaussians(
+                model=self.model,
+                viewpoint_camera=cam,
+                densify_config=cfg.densify,
+                prune_config=cfg.prune,
+                generator=self.densify_generator,
+                reset_grad_stats=True,
+                reset_opacity_stats=True,
+                reset_visibility_window=True,
+            )
+            adc_event_summary.update(
+                {
+                    "num_after": int(res["num_after"]),
+                    "num_added": int(res["num_added"]),
+                    "num_pruned": int(res["num_pruned"]),
+                    "overlap_excluded_count": int(res["overlap_excluded_count"]),
+                    "prune_stats": {
+                        "low_opacity_only_count": res["prune_stats"]["low_opacity_only_count"],
+                        "invisible_only_count": res["prune_stats"]["invisible_only_count"],
+                        "both_conditions_count": res["prune_stats"]["both_conditions_count"],
+                    },
+                    "aabb_changed": bool(res["aabb_changed"]),
+                }
+            )
+            self.scheduler.mark_adc_executed(
+                completed_step=completed_step,
+                did_densify=True,
+                did_prune=True,
+                reset_window=True,
+            )
+        elif did_densify:
+            res = densify_gaussians(
+                model=self.model,
+                viewpoint_camera=cam,
+                config=cfg.densify,
+                generator=self.densify_generator,
+                reset_grad_stats=True,
+            )
+            adc_event_summary.update(
+                {
+                    "num_after": int(res["num_after"]),
+                    "num_added": int(res["num_added"]),
+                    "aabb_changed": bool(res["aabb_changed"]),
+                }
+            )
+            self.scheduler.mark_adc_executed(
+                completed_step=completed_step,
+                did_densify=True,
+                did_prune=False,
+                reset_window=True,
+            )
+        elif did_prune:
+            res = prune_gaussians_by_criteria(
+                model=self.model,
+                config=cfg.prune,
+                reset_opacity_stats=True,
+                reset_visibility_window=True,
+            )
+            adc_event_summary.update(
+                {
+                    "num_after": int(res["num_after"]),
+                    "num_pruned": int(res["num_pruned"]),
+                    "prune_stats": {
+                        "low_opacity_only_count": res["low_opacity_only_count"],
+                        "invisible_only_count": res["invisible_only_count"],
+                        "both_conditions_count": res["both_conditions_count"],
+                    },
+                    "aabb_changed": bool(res["aabb_changed"]),
+                }
+            )
+            self.scheduler.mark_adc_executed(
+                completed_step=completed_step,
+                did_densify=False,
+                did_prune=True,
+                reset_window=True,
+            )
+
+        # K. Geometry cache version & metadata snapshot.
+        geom_version = int(self.model.geometry_cache_version)
+
+        # L. Advance global_step and construct structured stage log.
+        self.global_step = completed_step
+        next_decision = self.scheduler.get_stage_info(self.global_step)
+        log_entry = {
+            "global_step": int(self.global_step),
+            "step_executed": int(step_idx),
+            "current_stage": decision.stage_name,
+            "next_stage": next_decision.stage_name,
+            "entered_new_stage": bool(entered_new_stage),
+            "num_gaussians": int(self.model.num_gaussians),
+            "densification_enabled": bool(decision.enable_densification),
+            "pruning_enabled": bool(decision.enable_pruning),
+            "opacity_reg_enabled": bool(decision.enable_opacity_reg),
+            "feature_compression_enabled": bool(decision.enable_feature_compression),
+            "coordinate_compression_enabled": bool(decision.enable_coordinate_compression),
+            "lambda_opacity": float(decision.lambda_opacity),
+            "lambda_q": float(decision.lambda_q),
+            "learning_rates": dict(lrs),
+            "stat_window": {
+                "start_step": int(self.scheduler.window_start_step),
+                "current_step": int(self.global_step),
+                "window_age": int(self.global_step - self.scheduler.window_start_step),
+                "collect_grad": bool(decision.collect_grad),
+                "collect_opacity": bool(decision.collect_opacity),
+                "collect_visibility": bool(decision.collect_visibility),
+            },
+            "adc_event": adc_event_summary,
+            "camera_index": int(cam_idx),
+            "losses": loss_scalars,
+            "geometry_cache_version": geom_version,
+        }
+        self.history.append(log_entry)
+        return log_entry
+
+    def train_until(
+        self,
+        target_steps: int,
+        checkpoint_steps: Optional[Set[int]] = None,
+        checkpoint_dir: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Run training until `self.global_step == target_steps`, validating range upfront."""
+        self.scheduler.validate_runnable_range(self.global_step, target_steps)
+        ckpt_steps = set(checkpoint_steps) if checkpoint_steps is not None else set()
+        run_logs: List[Dict[str, Any]] = []
+
+        while self.global_step < target_steps:
+            entry = self.run_single_iteration()
+            run_logs.append(entry)
+            if self.global_step in ckpt_steps and checkpoint_dir is not None:
+                ckpt_path = os.path.join(
+                    checkpoint_dir, f"stage_ckpt_step{self.global_step}.pth"
+                )
+                self.save_checkpoint(ckpt_path)
+
+        return run_logs
+
+    def capture_checkpoint(self) -> Dict[str, Any]:
+        """Serialize complete resumable state across stages, optimizer, ADC stats, sampler, and RNG."""
+        next_decision = self.scheduler.get_stage_info(self.global_step)
+        cuda_rng_states = (
+            [s.cpu().clone() for s in torch.cuda.get_rng_state_all()]
+            if torch.cuda.is_available()
+            else []
+        )
+        return {
+            "format_name": self.STAGE_CHECKPOINT_FORMAT,
+            "format_version": self.STAGE_CHECKPOINT_VERSION,
+            "global_step": int(self.global_step),
+            "current_stage": next_decision.stage_name,
+            "schedule_config": self.config.schedule.to_dict(),
+            "model_state": self.model.capture(iteration=self.global_step),
+            "scheduler_state": self.scheduler.state_dict(),
+            "camera_sampler_state": self.camera_sampler.state_dict(),
+            "rng_state": {
+                "python_random": random.getstate(),
+                "numpy_random": np.random.get_state(),
+                "torch_cpu": torch.get_rng_state().cpu().clone(),
+                "torch_cuda_all": cuda_rng_states,
+                "densify_generator": self.densify_generator.get_state().cpu().clone(),
+            },
+        }
+
+    def save_checkpoint(self, path: str) -> None:
+        parent = os.path.dirname(path)
+        if parent:
+            mkdir_p(parent)
+        torch.save(self.capture_checkpoint(), path)
+
+    def restore_checkpoint(self, payload: Dict[str, Any]) -> int:
+        """Restore full trainer, model, optimizer, scheduler, sampler, and RNG state."""
+        if not isinstance(payload, dict) or payload.get("format_name") != self.STAGE_CHECKPOINT_FORMAT:
+            raise ValueError(
+                f"Expected stage checkpoint dict with format_name={self.STAGE_CHECKPOINT_FORMAT!r}."
+            )
+        if int(payload.get("format_version", -1)) != self.STAGE_CHECKPOINT_VERSION:
+            raise ValueError(
+                f"Unsupported stage checkpoint format_version: {payload.get('format_version')!r}."
+            )
+
+        restored_iter = self.model.restore(payload["model_state"], training_args=None)
+        saved_global_step = int(payload["global_step"])
+        if restored_iter != saved_global_step:
+            raise ValueError(
+                f"Checkpoint global_step ({saved_global_step}) disagrees with "
+                f"model iteration ({restored_iter})."
+            )
+
+        self.global_step = saved_global_step
+        self.scheduler.load_state_dict(payload["scheduler_state"])
+        self.config.schedule = self.scheduler.config
+        self.camera_sampler.load_state_dict(payload["camera_sampler_state"])
+
+        rng_state = payload["rng_state"]
+        random.setstate(rng_state["python_random"])
+        np.random.set_state(rng_state["numpy_random"])
+        torch.set_rng_state(rng_state["torch_cpu"].cpu())
+        if torch.cuda.is_available() and rng_state.get("torch_cuda_all"):
+            cuda_states = [s.cpu() for s in rng_state["torch_cuda_all"]]
+            if len(cuda_states) == torch.cuda.device_count():
+                torch.cuda.set_rng_state_all(cuda_states)
+        self.densify_generator.set_state(rng_state["densify_generator"].cpu())
+
+        self.model.validate_dynamic_state(check_optimizer=True)
+        return self.global_step
+
+    def load_checkpoint(self, path: str) -> int:
+        payload = torch.load(path, map_location="cpu")
+        return self.restore_checkpoint(payload)
