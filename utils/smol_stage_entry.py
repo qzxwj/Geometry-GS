@@ -1,9 +1,9 @@
-"""Smol-GS Stage 1-3 training entry used by train.py.
+"""Smol-GS training entry used by train.py across Stages 1-5 and standalone `.zip` export/eval.
 
-This module runs the existing SmolStageTrainer through Warm-up, Densification, and
-Compaction, then stops at the feature-compression boundary. It does not implement
-Stage 4 or Stage 5. A checkpoint saved at global_step == compaction_end has completed
-exactly that many optimizer steps and has not entered feature compression.
+Supports:
+  - Stage 1-3 pre-compression training (1..20,000 steps) without attaching compression hooks.
+  - Full Stage 1-5 training (up to 35,000 steps) with Stage 4 Feature Compression,
+    Stage 5 Coordinate Compression, `.zip` bitstream export, and isolated subprocess eval.
 """
 
 from __future__ import annotations
@@ -12,6 +12,10 @@ import json
 import math
 import os
 import random
+import shutil
+import subprocess
+import sys
+import tempfile
 import time
 from typing import Any, Dict, List, Optional, Sequence, TextIO
 
@@ -54,6 +58,19 @@ def assert_smol_stage123_target(target_steps: int, schedule: SmolStageScheduleCo
             f"compaction_end={schedule.compaction_end}. Feature compression and coordinate "
             "compression are not implemented. Produce the real pre-compression checkpoint "
             f"with --smol_target_steps {schedule.compaction_end} before starting Stage 4."
+        )
+
+
+def assert_smol_target_steps(target_steps: int, schedule: SmolStageScheduleConfig) -> None:
+    """Validate full Smol-GS target_steps in [1, coordinate_compression_end]."""
+    if isinstance(target_steps, bool) or not isinstance(target_steps, int):
+        raise ValueError(f"smol_target_steps must be an int, got {target_steps!r}.")
+    if target_steps < 1:
+        raise ValueError(f"smol_target_steps must be >= 1, got {target_steps}.")
+    if target_steps > int(schedule.coordinate_compression_end):
+        raise ValueError(
+            f"smol_target_steps={target_steps} exceeds coordinate_compression_end="
+            f"{schedule.coordinate_compression_end}."
         )
 
 
@@ -175,12 +192,15 @@ def _git_head() -> Optional[str]:
 
 def _json_ready_log(entry: Dict[str, Any]) -> Dict[str, Any]:
     adc = entry["adc_event"]
+    losses = entry.get("losses", {})
     return {
         "global_step": int(entry["global_step"]),
         "current_stage": entry["current_stage"],
         "next_stage": entry["next_stage"],
         "entered_new_stage": bool(entry["entered_new_stage"]),
         "num_gaussians": int(entry["num_gaussians"]),
+        "geometry_committed": bool(entry.get("geometry_committed", False)),
+        "xyz_frozen": bool(entry.get("xyz_frozen", False)),
         "densification_enabled": bool(entry["densification_enabled"]),
         "pruning_enabled": bool(entry["pruning_enabled"]),
         "opacity_reg_enabled": bool(entry["opacity_reg_enabled"]),
@@ -188,9 +208,13 @@ def _json_ready_log(entry: Dict[str, Any]) -> Dict[str, Any]:
         "coordinate_compression_enabled": bool(entry["coordinate_compression_enabled"]),
         "lambda_opacity": float(entry["lambda_opacity"]),
         "lambda_q": float(entry["lambda_q"]),
-        "total_loss": float(entry["losses"]["total_loss"]),
-        "recon_loss": float(entry["losses"]["recon_loss"]),
-        "opacity_loss": entry["losses"]["opacity_loss"],
+        "total_loss": float(losses["total_loss"]) if "total_loss" in losses else None,
+        "recon_loss": float(losses["recon_loss"]) if "recon_loss" in losses else None,
+        "opacity_loss": losses.get("opacity_loss"),
+        "rate_loss": losses.get("rate_loss"),
+        "rate_f": losses.get("rate_f"),
+        "rate_s": losses.get("rate_s"),
+        "weighted_rate_loss": losses.get("weighted_rate_loss"),
         "learning_rate_xyz": float(entry["learning_rates"]["xyz"]),
         "camera_index": int(entry["camera_index"]),
         "adc_triggered": bool(adc["triggered"]),
@@ -251,6 +275,8 @@ def _trainer_config(
     scene_radius: float,
     scene_center: Sequence[float] = (0.0, 0.0, 0.0),
     use_prefilter: bool = True,
+    lambda_q: float = 5e-4,
+    lambda_opacity: float = 3e-7,
 ) -> SmolTrainerConfig:
     radius = float(scene_radius)
     if not math.isfinite(radius) or radius <= 0.0:
@@ -259,7 +285,11 @@ def _trainer_config(
     if len(center) != 3 or not all(math.isfinite(v) for v in center):
         raise ValueError(f"scene_center must be 3 finite floats, got {scene_center!r}.")
     bg = (1.0, 1.0, 1.0) if bool(dataset.white_background) else (0.0, 0.0, 0.0)
-    schedule = SmolStageScheduleConfig(lambda_ssim=float(opt.lambda_dssim))
+    schedule = SmolStageScheduleConfig(
+        lambda_ssim=float(opt.lambda_dssim),
+        lambda_opacity=float(lambda_opacity),
+        lambda_q=float(lambda_q),
+    )
     return SmolTrainerConfig(
         schedule=schedule,
         densify=SmolDensificationConfig(
@@ -312,6 +342,64 @@ def _truncate_stage_log_for_resume(log_path: str, resume_step: int) -> int:
     return dropped
 
 
+def _run_isolated_eval_zip(
+    zip_path: str,
+    dataset: Any,
+    use_prefilter: bool,
+    eval_protocol: str,
+    out_json_path: str,
+) -> Dict[str, Any]:
+    """Decode & evaluate `zip_path` inside a clean temporary directory containing only the `.zip`."""
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with tempfile.TemporaryDirectory(prefix="smol_rd_eval_") as iso_dir:
+        iso_zip = os.path.join(iso_dir, os.path.basename(zip_path))
+        shutil.copy2(zip_path, iso_zip)
+        iso_json = os.path.join(iso_dir, "isolated_eval.json")
+        env = dict(os.environ)
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{repo_root}:{existing_pp}" if existing_pp else repo_root
+
+        cmd = [
+            sys.executable,
+            "-m",
+            "utils.smol_package_codec",
+            "eval-zip",
+            "--zip-path",
+            iso_zip,
+            "--source-path",
+            os.path.abspath(dataset.source_path),
+            "--resolution",
+            str(int(dataset.resolution)),
+            "--images",
+            str(getattr(dataset, "images", "images")),
+            "--lod",
+            str(int(getattr(dataset, "lod", 0))),
+            "--eval-protocol",
+            str(eval_protocol),
+            "--out-json",
+            iso_json,
+            "--device",
+            "cuda",
+        ]
+        if bool(getattr(dataset, "white_background", False)):
+            cmd.append("--white_background")
+        if bool(getattr(dataset, "eval", True)):
+            cmd.append("--eval")
+        else:
+            cmd.append("--no_eval")
+        if not bool(use_prefilter):
+            cmd.append("--disable-prefilter")
+
+        proc = subprocess.run(cmd, cwd=iso_dir, env=env, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Isolated eval-zip subprocess failed (rc={proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
+            )
+        shutil.copy2(iso_json, out_json_path)
+        with open(out_json_path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+
+
 def run_smol_stage_training(
     cli_args: Any,
     dataset: Any,
@@ -319,9 +407,9 @@ def run_smol_stage_training(
     pipe: Any,
     logger: Any,
 ) -> str:
-    """Train Stage 1-3 from train.py and return the final checkpoint path."""
+    """Train Smol-GS (Stage 1-3 or full Stage 1-5 + .zip export/eval) and return final checkpoint."""
     if not torch.cuda.is_available():
-        raise RuntimeError("Smol Stage 1-3 training requires CUDA.")
+        raise RuntimeError("Smol-GS training requires CUDA.")
     if not getattr(dataset, "source_path", ""):
         raise ValueError("Smol training requires --source_path / -s.")
     if not getattr(dataset, "model_path", ""):
@@ -334,6 +422,12 @@ def run_smol_stage_training(
     opacity_chunk = int(cli_args.smol_opacity_chunk_size)
     opacity_ckpt = bool(cli_args.smol_opacity_use_checkpoint)
     use_prefilter = not bool(getattr(cli_args, "smol_disable_prefilter", False))
+    lambda_opacity = float(getattr(cli_args, "smol_lambda_opacity", 3e-7))
+    lambda_q = float(getattr(cli_args, "smol_lambda_q", 5e-4))
+    mlp_dtype = str(getattr(cli_args, "smol_mlp_dtype", "float16"))
+    dedup_policy = str(getattr(cli_args, "smol_dedup_policy", "first"))
+    export_zip_flag = not bool(getattr(cli_args, "smol_no_export_zip", False))
+    eval_protocol = str(getattr(cli_args, "smol_eval_protocol", "both"))
     if log_interval < 1:
         raise ValueError(f"smol_log_interval must be >= 1, got {log_interval}.")
     if ckpt_interval < 0:
@@ -344,6 +438,7 @@ def run_smol_stage_training(
     log_path = os.path.join(model_path, "stage_log.jsonl")
     progress_path = os.path.join(model_path, "progress.json")
     manifest_path = os.path.join(model_path, "smol_run_manifest.json")
+    rd_summary_path = os.path.join(model_path, "rd_summary.json")
     mkdir_p(ckpt_dir)
     mkdir_p(model_path)
 
@@ -371,21 +466,45 @@ def run_smol_stage_training(
         scene_radius=spatial_lr_scale,
         scene_center=scene_center,
         use_prefilter=use_prefilter,
+        lambda_q=lambda_q,
+        lambda_opacity=lambda_opacity,
     )
-    assert_smol_stage123_target(target_steps, config.schedule)
+    assert_smol_target_steps(target_steps, config.schedule)
+    enable_full_compression = target_steps > int(config.schedule.compaction_end)
+    compression_hooks = None
+    if enable_full_compression:
+        from utils.smol_coordinate_compression import (
+            SmolCoordinateCompressionConfig,
+            SmolCoordinateCompressionHooks,
+        )
+
+        compression_hooks = SmolCoordinateCompressionHooks(
+            SmolCoordinateCompressionConfig(
+                octree_depth=int(dataset.smol_octree_depth),
+                dedup_policy=dedup_policy,
+                freeze_xyz=True,
+            )
+        )
 
     logger.info(
-        "Smol Stage 1-3 entry: target_steps=%d, compaction_end=%d, seed=%d, prefilter=%s, octree PE required.",
+        "Smol training entry: target_steps=%d, compaction_end=%d, coord_end=%d, seed=%d, "
+        "lambda_opacity=%.6g, lambda_q=%.6g, mlp_dtype=%s, dedup_policy=%s, prefilter=%s",
         target_steps,
         config.schedule.compaction_end,
+        config.schedule.coordinate_compression_end,
         seed,
+        lambda_opacity,
+        lambda_q,
+        mlp_dtype,
+        dedup_policy,
         use_prefilter,
     )
     logger.info(
-        "Cameras: train=%d test=%d, resolution=%s, scene_radius=%.6f, scene_center=%s",
+        "Cameras: train=%d test=%d, resolution=%s, white_background=%s, scene_radius=%.6f, scene_center=%s",
         len(train_cams),
         len(test_cams),
         dataset.resolution,
+        bool(dataset.white_background),
         spatial_lr_scale,
         [round(v, 3) for v in scene_center],
     )
@@ -420,7 +539,13 @@ def run_smol_stage_training(
         int(config.prune.invisible_steps_threshold),
     )
 
-    trainer = SmolStageTrainer(model, train_cams, pipe, config)
+    trainer = SmolStageTrainer(
+        model,
+        train_cams,
+        pipe,
+        config,
+        compression_hooks=compression_hooks,
+    )
     resumed_from = None
     prior_elapsed = 0.0
     if cli_args.start_checkpoint:
@@ -432,9 +557,18 @@ def run_smol_stage_training(
             with open(prior_manifest_path, "r", encoding="utf-8") as handle:
                 prior_manifest = json.load(handle)
             _check_resume_manifest(prior_manifest, dataset, seed, positional_encoding, config)
-            prior_elapsed = float(prior_manifest.get("elapsed_sec", 0.0))
-        restored = trainer.load_checkpoint(resumed_from)
-        logger.info("Restored Smol checkpoint %s at global_step=%d", resumed_from, restored)
+            if os.path.abspath(prior_manifest.get("model_path", "")) == os.path.abspath(model_path):
+                prior_elapsed = float(prior_manifest.get("elapsed_sec", 0.0))
+        restored = trainer.load_checkpoint(
+            resumed_from,
+            override_lambda_q=(lambda_q if enable_full_compression else None),
+        )
+        logger.info(
+            "Restored Smol checkpoint %s at global_step=%d (lambda_q=%.6g)",
+            resumed_from,
+            restored,
+            float(trainer.config.schedule.lambda_q),
+        )
 
     if trainer.global_step > target_steps:
         raise ValueError(
@@ -445,6 +579,9 @@ def run_smol_stage_training(
     milestones = {
         int(config.schedule.warmup_end),
         int(config.schedule.densification_end),
+        int(config.schedule.compaction_end),
+        int(config.schedule.feature_compression_end),
+        int(config.schedule.coordinate_compression_end),
         int(target_steps),
     }
     milestones = {step for step in milestones if trainer.global_step < step <= target_steps}
@@ -489,6 +626,7 @@ def run_smol_stage_training(
         if os.path.isfile(latest_path):
             with open(latest_path, "r", encoding="utf-8") as handle:
                 latest = handle.read().strip() or None
+        last_losses = last_entry.get("losses", {}) if last_entry is not None else {}
         payload = {
             "status": state,
             "global_step": done,
@@ -498,7 +636,7 @@ def run_smol_stage_training(
             "steps_per_sec": float(step_rate),
             "eta_sec": None if eta is None else float(eta),
             "current_stage": None if last_entry is None else last_entry.get("current_stage"),
-            "total_loss": None if last_entry is None else last_entry["losses"]["total_loss"],
+            "total_loss": last_losses.get("total_loss"),
             "peak_gpu_memory_mb": float(torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)),
             "latest_checkpoint": latest,
         }
@@ -506,43 +644,72 @@ def run_smol_stage_training(
 
     json_manifest_start = int(trainer.global_step)
     last_entry: Optional[Dict[str, Any]] = None
+    last_logged_entry: Optional[Dict[str, Any]] = None
     try:
         if trainer.global_step == 0:
             logger.info(
-                "Stage 1-3 schedule: warmup_end=%d densification_end=%d compaction_end=%d. "
-                "Stopping at %d leaves feature compression unentered.",
+                "Smol schedule: warmup_end=%d densification_end=%d compaction_end=%d "
+                "feature_compression_end=%d coordinate_compression_end=%d target_steps=%d.",
                 config.schedule.warmup_end,
                 config.schedule.densification_end,
                 config.schedule.compaction_end,
+                config.schedule.feature_compression_end,
+                config.schedule.coordinate_compression_end,
                 target_steps,
             )
         while trainer.global_step < target_steps:
-            entry = trainer.run_single_iteration()
-            last_entry = entry
-            loss_value = float(entry["losses"]["total_loss"])
-            if not np.isfinite(loss_value):
-                raise RuntimeError(
-                    f"Non-finite total_loss at global_step={entry['global_step']}: {loss_value}"
+            next_step = trainer.global_step + 1
+            is_comp_step = trainer.global_step >= int(config.schedule.compaction_end)
+            collect_comp = (
+                (not is_comp_step)
+                or (next_step % log_interval == 0)
+                or (next_step in milestones)
+                or (
+                    next_step
+                    in (
+                        int(config.schedule.compaction_end) + 1,
+                        int(config.schedule.feature_compression_end) + 1,
+                    )
                 )
-            record = _json_ready_log(entry)
-            assert log_handle is not None
-            log_handle.write(json.dumps(record, sort_keys=True) + "\n")
+            )
+            entry = trainer.run_single_iteration(collect_compression_metrics=collect_comp)
+            last_entry = entry
+            losses = entry["losses"]
             step = int(entry["global_step"])
+            if "total_loss" in losses:
+                loss_value = float(losses["total_loss"])
+                if not np.isfinite(loss_value):
+                    raise RuntimeError(
+                        f"Non-finite total_loss at global_step={step}: {loss_value}"
+                    )
+                last_logged_entry = entry
+                record = _json_ready_log(entry)
+                assert log_handle is not None
+                log_handle.write(json.dumps(record, sort_keys=True) + "\n")
             should_log = (
-                step % log_interval == 0
-                or entry["entered_new_stage"]
-                or entry["adc_event"]["triggered"]
-                or step == target_steps
+                "total_loss" in losses
+                and (
+                    step % log_interval == 0
+                    or entry["entered_new_stage"]
+                    or entry["adc_event"]["triggered"]
+                    or step == target_steps
+                )
             )
             if should_log:
                 log_handle.flush()
+                rate_str = (
+                    f" rate={float(losses['rate_loss']):.4f}"
+                    if losses.get("rate_loss") is not None
+                    else ""
+                )
                 logger.info(
-                    "step %d/%d stage=%s N=%d loss=%.6f xyz_lr=%.6e added=%d pruned=%d",
+                    "step %d/%d stage=%s N=%d loss=%.6f%s xyz_lr=%.6e added=%d pruned=%d",
                     step,
                     target_steps,
                     entry["current_stage"],
                     entry["num_gaussians"],
-                    loss_value,
+                    float(losses["total_loss"]),
+                    rate_str,
                     float(entry["learning_rates"]["xyz"]),
                     int(entry["adc_event"].get("num_added", 0)),
                     int(entry["adc_event"].get("num_pruned", 0)),
@@ -555,15 +722,16 @@ def run_smol_stage_training(
         status = "completed"
     except Exception:
         status = "interrupted"
-        logger.exception("Smol Stage 1-3 training interrupted at global_step=%d", trainer.global_step)
+        logger.exception("Smol training interrupted at global_step=%d", trainer.global_step)
         raise
     finally:
         if log_handle is not None:
             log_handle.flush()
             log_handle.close()
         elapsed = prior_elapsed + (time.perf_counter() - started)
+        entered_stages = list(trainer.scheduler.entered_stages)
         manifest = {
-            "task": "smol_stage123",
+            "task": "smol_full_pipeline" if enable_full_compression else "smol_stage123",
             "status": status,
             "scene": os.path.abspath(dataset.source_path),
             "model_path": os.path.abspath(model_path),
@@ -573,6 +741,10 @@ def run_smol_stage_training(
             "seed": int(seed),
             "target_steps": int(target_steps),
             "global_step": int(trainer.global_step),
+            "lambda_opacity": float(config.schedule.lambda_opacity),
+            "lambda_q": float(config.schedule.lambda_q),
+            "mlp_dtype": mlp_dtype,
+            "dedup_policy": dedup_policy,
             "checkpoint": os.path.abspath(final_ckpt) if status == "completed" else None,
             "resumed_from": resumed_from,
             "num_gaussians": int(trainer.model.num_gaussians),
@@ -601,13 +773,74 @@ def run_smol_stage_training(
             "schedule": config.schedule.to_dict(),
             "elapsed_sec": float(elapsed),
             "peak_gpu_memory_mb": float(torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)),
-            "feature_compression_entered": False,
+            "feature_compression_entered": "FEATURE_COMPRESSION" in entered_stages,
+            "coordinate_compression_entered": "COORDINATE_COMPRESSION" in entered_stages,
+            "geometry_committed": bool(trainer.model.geometry_committed),
             "git_head": _git_head(),
             "stage_log": os.path.abspath(log_path),
+            "zip_path": None,
+            "rd_summary_path": None,
             "test_metrics": None,
         }
         _write_json(manifest_path, manifest)
-        if status == "completed" and len(test_cams) > 0:
+        if status == "completed" and trainer.model.geometry_committed and export_zip_flag:
+            try:
+                from utils.smol_package_codec import export_smol_package
+
+                zip_out_path = os.path.join(model_path, f"smol_model_{mlp_dtype}.zip")
+                logger.info("Exporting standalone Smol-GS .zip package -> %s", zip_out_path)
+                enc_out = export_smol_package(
+                    model=trainer.model,
+                    zip_path=zip_out_path,
+                    mlp_dtype=mlp_dtype,
+                    return_int_cdf_hashes=True,
+                )
+                manifest["zip_path"] = os.path.abspath(zip_out_path)
+                rd_summary: Dict[str, Any] = {
+                    "scene": os.path.abspath(dataset.source_path),
+                    "model_path": os.path.abspath(model_path),
+                    "global_step": int(trainer.global_step),
+                    "lambda_opacity": float(config.schedule.lambda_opacity),
+                    "lambda_q": float(config.schedule.lambda_q),
+                    "mlp_dtype": mlp_dtype,
+                    "num_gaussians": int(trainer.model.num_gaussians),
+                    "zip_path": os.path.abspath(zip_out_path),
+                    "size_breakdown": enc_out["size_breakdown"],
+                    "nll_summary": enc_out["nll_summary"],
+                    "encode_timings": enc_out["timings"],
+                    "isolated_eval": None,
+                }
+                if len(test_cams) > 0:
+                    iso_eval_json = os.path.join(model_path, f"isolated_eval_{mlp_dtype}.json")
+                    logger.info(
+                        "Running isolated subprocess eval-zip on %d test views (%s)...",
+                        len(test_cams),
+                        eval_protocol,
+                    )
+                    iso_res = _run_isolated_eval_zip(
+                        zip_path=zip_out_path,
+                        dataset=dataset,
+                        use_prefilter=bool(config.use_prefilter),
+                        eval_protocol=eval_protocol,
+                        out_json_path=iso_eval_json,
+                    )
+                    rd_summary["isolated_eval"] = iso_res["evaluation"]
+                    rd_summary["decode_timings"] = iso_res["decode_timings"]
+                    rd_summary["decode_memory"] = iso_res["decode_memory"]
+                    manifest["test_metrics"] = {
+                        "num_views": int(iso_res["evaluation"]["num_views"]),
+                        "psnr": float(iso_res["evaluation"]["psnr"]),
+                        "ssim": float(iso_res["evaluation"]["ssim"]),
+                        "lpips": float(iso_res["evaluation"]["lpips"]),
+                        "png_uint8_metrics": iso_res["evaluation"].get("png_uint8_metrics"),
+                        "rendering_fps": float(iso_res["evaluation"]["rendering_fps"]),
+                    }
+                _write_json(rd_summary_path, rd_summary)
+                manifest["rd_summary_path"] = os.path.abspath(rd_summary_path)
+                _write_json(manifest_path, manifest)
+            except Exception:
+                logger.exception("Package export / isolated evaluation failed after checkpoint was saved.")
+        elif status == "completed" and len(test_cams) > 0:
             try:
                 logger.info("Evaluating %d test views at global_step=%d", len(test_cams), trainer.global_step)
                 manifest["test_metrics"] = evaluate_test_views(
@@ -620,10 +853,10 @@ def run_smol_stage_training(
                 _write_json(manifest_path, manifest)
             except Exception:
                 logger.exception("Test-view evaluation failed after the checkpoint was saved.")
-        emit_progress(last_entry, status)
+        emit_progress(last_logged_entry if last_logged_entry is not None else last_entry, status)
 
     logger.info(
-        "Stage 1-3 finished at global_step=%d. Feature compression was not executed. Checkpoint: %s",
+        "Smol training finished at global_step=%d. Checkpoint: %s",
         trainer.global_step,
         final_ckpt,
     )

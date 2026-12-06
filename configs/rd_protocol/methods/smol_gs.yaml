@@ -1,0 +1,65 @@
+method:
+  name: "smol_gs"
+  display_name: "Smol-GS (Independent Reproduction)"
+  representation: "smol"
+  requires_external_binary: null
+  paper_ref: "arXiv:2512.00850v3"
+  official_code_status: >
+    Official repository AaltoML/Smol-GS is currently marked 'Codes to be released'.
+    This method is an independent engineering reproduction built on Geometry-GS; results must
+    not be claimed as identical to official unreleased code.
+
+fixed_params:
+  smol_target_steps: 35000
+  smol_checkpoint_interval: 5000
+  smol_log_interval: 50
+  smol_feat_dim: 8
+  smol_feat_init_std: 0.01
+  smol_octree_depth: 16
+  smol_octree_embedding_dim: 8
+  smol_mlp_hidden_dim: 128
+  smol_octree_hidden_dim: 64
+  smol_mlp_num_layers: 3
+  smol_mlp_dtype: "float16"
+  smol_dedup_policy: "first"
+  smol_eval_protocol: "both"
+
+rate_points:
+  # Track A: Paper Table A9 / Sec. 4 variants controlling Stage 3 pruning sparsity (lambda_o)
+  smol_small:
+    track: "paper_lambda_o_variants"
+    smol_lambda_opacity: 4.0e-7
+    smol_lambda_q: 5.0e-4
+    description: "Smol-GS-small (paper Sec. 4 / Table A9: lambda_o=4e-7, lambda_q=5e-4)"
+  smol_base:
+    track: "paper_lambda_o_variants"
+    smol_lambda_opacity: 3.0e-7
+    smol_lambda_q: 5.0e-4
+    description: "Smol-GS-base (paper Sec. 4 / App. A.4 default: lambda_o=3e-7, lambda_q=5e-4)"
+  smol_large:
+    track: "paper_lambda_o_variants"
+    smol_lambda_opacity: 1.0e-7
+    smol_lambda_q: 5.0e-4
+    description: "Smol-GS-large (paper Sec. 4 / Table A9: lambda_o=1e-7, lambda_q=5e-4)"
+
+  # Track B: Engineering lambda_q RD sweep (branchable from a shared smol_base 20k checkpoint)
+  lq_4e-3:
+    track: "engineering_lambda_q_sweep"
+    smol_lambda_opacity: 3.0e-7
+    smol_lambda_q: 4.0e-3
+    description: "Engineering RD sweep: strong feature compression (lambda_q=4e-3)"
+  lq_2e-3:
+    track: "engineering_lambda_q_sweep"
+    smol_lambda_opacity: 3.0e-7
+    smol_lambda_q: 2.0e-3
+    description: "Engineering RD sweep: low-mid bitrate (lambda_q=2e-3)"
+  lq_1e-3:
+    track: "engineering_lambda_q_sweep"
+    smol_lambda_opacity: 3.0e-7
+    smol_lambda_q: 1.0e-3
+    description: "Engineering RD sweep: mid bitrate (lambda_q=1e-3)"
+  lq_1e-4:
+    track: "engineering_lambda_q_sweep"
+    smol_lambda_opacity: 3.0e-7
+    smol_lambda_q: 1.0e-4
+    description: "Engineering RD sweep: high-fidelity bitrate (lambda_q=1e-4)"

@@ -1,0 +1,57 @@
+method:
+  name: "hac_plus"
+  display_name: "HAC++ (Official Baseline)"
+  representation: "hac"
+  requires_external_binary: "tmc3"
+  paper_ref: "arXiv:2501.12255 (TPAMI'25)"
+  code_provenance: "Local repository baseline (train.py, scene/gaussian_model.py, run_shell_*.py)"
+
+fixed_params:
+  iterations: 30000
+  test_iterations: [30000]
+  save_iterations: [30000]
+  n_features: 4
+  log2: 13
+  log2_2D: 15
+  feat_dim: 50
+  n_offsets: 10
+
+dataset_params:
+  tandt:
+    voxel_size: 0.01
+    update_init_factor: 16
+    mask_lr_final_base: 0.0001
+  deep_blending:
+    voxel_size: 0.005
+    update_init_factor: 16
+    mask_lr_final_base: 0.00008
+  mipnerf360:
+    voxel_size: 0.001
+    update_init_factor: 16
+    mask_lr_final_base: 0.0005
+    mask_lr_final_cap: 0.0015
+  nerf_synthetic:
+    voxel_size: 0.001
+    update_init_factor: 4
+    mask_lr_final_base: 0.00008
+  bungeenerf:
+    voxel_size: 0.0
+    update_init_factor: 128
+    mask_lr_final_base: 0.0001
+
+rate_points:
+  lmbda_0.004:
+    lmbda: 0.004
+    description: "HAC++ lowest-bitrate operating point (run_shell_*.py default)"
+  lmbda_0.003:
+    lmbda: 0.003
+    description: "HAC++ low-mid bitrate operating point"
+  lmbda_0.002:
+    lmbda: 0.002
+    description: "HAC++ medium bitrate operating point"
+  lmbda_0.001:
+    lmbda: 0.001
+    description: "HAC++ high-mid bitrate operating point (run_shell_blender.py default)"
+  lmbda_0.0005:
+    lmbda: 0.0005
+    description: "HAC++ highest-bitrate / highest-fidelity operating point"

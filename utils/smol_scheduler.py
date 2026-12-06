@@ -1182,7 +1182,12 @@ class SmolStageTrainer:
             mkdir_p(parent)
         torch.save(self.capture_checkpoint(), path)
 
-    def restore_checkpoint(self, payload: Dict[str, Any]) -> int:
+    def restore_checkpoint(
+        self,
+        payload: Dict[str, Any],
+        override_lambda_q: Optional[float] = None,
+        override_schedule_config: Optional[SmolStageScheduleConfig] = None,
+    ) -> int:
         """Restore full trainer, model, optimizer, scheduler, sampler, and RNG state."""
         if not isinstance(payload, dict) or payload.get("format_name") != self.STAGE_CHECKPOINT_FORMAT:
             raise ValueError(
@@ -1203,7 +1208,20 @@ class SmolStageTrainer:
 
         self.global_step = saved_global_step
         self.scheduler.load_state_dict(payload["scheduler_state"])
-        self.config.schedule = self.scheduler.config
+        if override_schedule_config is not None:
+            self.scheduler.config = override_schedule_config
+            self.config.schedule = override_schedule_config
+        elif override_lambda_q is not None:
+            lq_val = float(override_lambda_q)
+            if not math.isfinite(lq_val) or lq_val < 0.0:
+                raise ValueError(f"override_lambda_q must be finite and >= 0, got {override_lambda_q}.")
+            updated_sched = SmolStageScheduleConfig.from_dict(
+                {**self.scheduler.config.to_dict(), "lambda_q": lq_val}
+            )
+            self.scheduler.config = updated_sched
+            self.config.schedule = updated_sched
+        else:
+            self.config.schedule = self.scheduler.config
         self.camera_sampler.load_state_dict(payload["camera_sampler_state"])
         guards = payload.get("trainer_guards")
         if isinstance(guards, dict):
@@ -1242,6 +1260,15 @@ class SmolStageTrainer:
         self.model.validate_dynamic_state(check_optimizer=True)
         return self.global_step
 
-    def load_checkpoint(self, path: str) -> int:
+    def load_checkpoint(
+        self,
+        path: str,
+        override_lambda_q: Optional[float] = None,
+        override_schedule_config: Optional[SmolStageScheduleConfig] = None,
+    ) -> int:
         payload = torch.load(path, map_location="cpu")
-        return self.restore_checkpoint(payload)
+        return self.restore_checkpoint(
+            payload,
+            override_lambda_q=override_lambda_q,
+            override_schedule_config=override_schedule_config,
+        )

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
+import warnings
 
 import numpy as np
 import torch
@@ -178,7 +179,7 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
         if not model.entropy_context.training:
             model.entropy_context.train()
 
-        return prepare_compression_batch(
+        batch = prepare_compression_batch(
             model=model,
             mode="train",
             generator=generator,
@@ -192,6 +193,24 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
             compute_stats=bool(compute_stats),
             return_stats=False,
         )
+        if compute_stats and model.num_gaussians > 0:
+            with torch.no_grad():
+                max_limit = int(self.config.quant_config.max_abs_symbol)
+                f_step = batch.entropy_params.feature_step.detach()
+                s_step = batch.entropy_params.scaling_step.detach()
+                max_abs_f = int(torch.round(model.get_feature.detach() / f_step).abs().max().item())
+                max_abs_s = int(torch.round(model.get_scaling_controller_raw.detach() / s_step).abs().max().item())
+                batch.lower_bound_stats["feature_max_abs_symbol"] = max_abs_f
+                batch.lower_bound_stats["scaling_max_abs_symbol"] = max_abs_s
+                warn_thresh = int(0.8 * max_limit)
+                if max_abs_f > warn_thresh or max_abs_s > warn_thresh:
+                    warnings.warn(
+                        f"Quantized symbol magnitude approaching/exceeding arithmetic limit {max_limit} "
+                        f"at step {global_step}: feature_max_abs={max_abs_f}, scaling_max_abs={max_abs_s}.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+        return batch
 
     def compute_feature_rate_loss(
         self,

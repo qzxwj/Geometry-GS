@@ -32,11 +32,12 @@ from utils.smol_stage_entry import _load_scene_info
 from utils.system_utils import mkdir_p
 
 
-DEFAULT_CKPT_35K = (
-    "/home/lsh/Data/xwj/Geometry-GS/outputs/smol_stage5_truck_r2/checkpoints/stage_ckpt_step35000.pth"
+DEFAULT_CKPT_35K = os.path.join(
+    REPO_ROOT,
+    "outputs/smol_stage5_truck/checkpoints/stage_ckpt_step35000.pth",
 )
-DEFAULT_SOURCE_PATH = "/home/lsh/Data/xwj/data/tandt/truck"
-DEFAULT_OUT_DIR = "/home/lsh/Data/xwj/Geometry-GS/outputs/smol_stage6_9_export"
+DEFAULT_SOURCE_PATH = os.path.join(REPO_ROOT, "data/tandt/truck")
+DEFAULT_OUT_DIR = os.path.join(REPO_ROOT, "outputs/smol_stage6_9_export")
 
 
 def _file_sha256(path: str) -> str:
@@ -137,6 +138,9 @@ def _run_isolated_subprocess_eval(
     renders_dir: str,
     save_render_count: int,
     fps_repeats: int,
+    white_background: bool = False,
+    images: str = "images",
+    lod: int = 0,
 ) -> Dict[str, Any]:
     """Decode & render `.zip` from a clean `/tmp` cwd with ONLY a copy of the `.zip`."""
     with tempfile.TemporaryDirectory(prefix="smol_step6_9_iso_") as iso_dir:
@@ -157,6 +161,10 @@ def _run_isolated_subprocess_eval(
             source_path,
             "--resolution",
             str(int(resolution)),
+            "--images",
+            str(images),
+            "--lod",
+            str(int(lod)),
             "--out-json",
             out_json,
             "--save-renders-dir",
@@ -168,8 +176,12 @@ def _run_isolated_subprocess_eval(
             "--device",
             "cuda",
         ]
+        if white_background:
+            cmd.append("--white_background")
         if eval_split:
             cmd.append("--eval")
+        else:
+            cmd.append("--no_eval")
 
         proc = subprocess.run(
             cmd,
@@ -250,7 +262,10 @@ def main() -> None:
     parser.add_argument("--ckpt-35k", default=DEFAULT_CKPT_35K)
     parser.add_argument("--source-path", default=DEFAULT_SOURCE_PATH)
     parser.add_argument("--out-dir", default=DEFAULT_OUT_DIR)
-    parser.add_argument("--resolution", type=int, default=2)
+    parser.add_argument("--resolution", type=int, default=-1)
+    parser.add_argument("--images", type=str, default="images")
+    parser.add_argument("--lod", type=int, default=0)
+    parser.add_argument("--white_background", action="store_true", default=False)
     parser.add_argument("--no-eval", action="store_true")
     parser.add_argument("--fps-repeats", type=int, default=5)
     args = parser.parse_args()
@@ -268,6 +283,9 @@ def main() -> None:
         model_path=args.out_dir,
         resolution=args.resolution,
         eval_split=eval_split,
+        white_background=bool(args.white_background),
+        images=str(args.images),
+        lod=int(args.lod),
     )
     scene_info = _load_scene_info(dataset)
     train_cams = cameraList_from_camInfos(scene_info.train_cameras, 1.0, dataset)
@@ -346,6 +364,9 @@ def main() -> None:
             renders_dir=renders_dir,
             save_render_count=4,
             fps_repeats=int(args.fps_repeats),
+            white_background=bool(args.white_background),
+            images=str(args.images),
+            lod=int(args.lod),
         )
 
         # Cross-check isolated subprocess metrics match in-process decoded model

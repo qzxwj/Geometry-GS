@@ -43,11 +43,12 @@ from utils.smol_stage_entry import _load_scene_info
 from utils.system_utils import mkdir_p
 
 
-DEFAULT_CKPT_30K = (
-    "/home/lsh/Data/xwj/Geometry-GS/outputs/smol_stage4_truck_r2/checkpoints/stage_ckpt_step30000.pth"
+DEFAULT_CKPT_30K = os.path.join(
+    REPO_ROOT,
+    "outputs/smol_stage4_truck/checkpoints/stage_ckpt_step30000.pth",
 )
-DEFAULT_SOURCE_PATH = "/home/lsh/Data/xwj/data/tandt/truck"
-DEFAULT_OUT_DIR = "/home/lsh/Data/xwj/Geometry-GS/outputs/smol_stage5_truck_r2"
+DEFAULT_SOURCE_PATH = os.path.join(REPO_ROOT, "data/tandt/truck")
+DEFAULT_OUT_DIR = os.path.join(REPO_ROOT, "outputs/smol_stage5_truck")
 
 
 def _build_args(
@@ -55,6 +56,9 @@ def _build_args(
     model_path: str,
     resolution: int,
     eval_split: bool,
+    white_background: bool = False,
+    images: str = "images",
+    lod: int = 0,
 ):
     parser = ArgumentParser(description="Smol-GS Step 6.8 internal dataset/opt/pipe parser")
     mp = ModelParams(parser)
@@ -67,9 +71,17 @@ def _build_args(
         model_path,
         "--resolution",
         str(int(resolution)),
+        "--images",
+        str(images),
+        "--lod",
+        str(int(lod)),
     ]
+    if white_background:
+        raw.append("--white_background")
     if eval_split:
         raw.append("--eval")
+    else:
+        raw.append("--no_eval")
     parsed = parser.parse_args(raw)
     return mp.extract(parsed), op.extract(parsed), pp.extract(parsed)
 
@@ -204,6 +216,9 @@ def run_step6_8(args: argparse.Namespace) -> Dict[str, Any]:
         model_path=args.out_dir,
         resolution=args.resolution,
         eval_split=not args.no_eval,
+        white_background=bool(args.white_background),
+        images=str(args.images),
+        lod=int(args.lod),
     )
     scene_info = _load_scene_info(dataset)
     train_cams = cameraList_from_camInfos(scene_info.train_cameras, 1.0, dataset)
@@ -219,7 +234,10 @@ def run_step6_8(args: argparse.Namespace) -> Dict[str, Any]:
         seed=args.seed,
         use_prefilter=use_prefilter,
     )
-    loaded_step = trainer.load_checkpoint(args.ckpt_30k)
+    loaded_step = trainer.load_checkpoint(
+        args.ckpt_30k,
+        override_lambda_q=args.lambda_q,
+    )
     if loaded_step != 30_000:
         raise RuntimeError(f"Expected 30k checkpoint, got global_step={loaded_step}.")
 
@@ -297,6 +315,7 @@ def run_step6_8(args: argparse.Namespace) -> Dict[str, Any]:
                 or (next_step == int(args.target_steps))
             )
             entry = trainer.run_single_iteration(collect_compression_metrics=should_log)
+            trainer.history.clear()
             step_ms = (time.perf_counter() - step_t0) * 1000.0
 
             if next_step == 32_500 and int(args.target_steps) >= 32_500:
@@ -514,7 +533,11 @@ def main() -> None:
     parser.add_argument("--ckpt-30k", type=str, default=DEFAULT_CKPT_30K)
     parser.add_argument("--source-path", type=str, default=DEFAULT_SOURCE_PATH)
     parser.add_argument("--out-dir", type=str, default=DEFAULT_OUT_DIR)
-    parser.add_argument("--resolution", type=int, default=2)
+    parser.add_argument("--resolution", type=int, default=-1)
+    parser.add_argument("--images", type=str, default="images")
+    parser.add_argument("--lod", type=int, default=0)
+    parser.add_argument("--white_background", action="store_true", default=False)
+    parser.add_argument("--lambda-q", type=float, default=None)
     parser.add_argument("--no-eval", action="store_true")
     parser.add_argument("--disable-prefilter", action="store_true")
     parser.add_argument("--target-steps", type=int, default=35_000)

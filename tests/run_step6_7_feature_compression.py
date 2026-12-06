@@ -45,23 +45,44 @@ from utils.smol_adc import SmolDensificationConfig, SmolPruningConfig, SmolOpaci
 
 DEFAULT_CKPT_20K = os.path.join(
     ROOT_DIR,
-    "outputs/smol_stage123_truck_r2_v2/checkpoints/stage_ckpt_step20000.pth",
+    "outputs/smol_stage123_truck/checkpoints/stage_ckpt_step20000.pth",
 )
-DEFAULT_SCENE_PATH = "/home/lsh/Data/xwj/data/tandt/truck"
-DEFAULT_OUT_DIR = os.path.join(ROOT_DIR, "outputs/smol_stage4_truck_r2")
+DEFAULT_SCENE_PATH = os.path.join(ROOT_DIR, "data/tandt/truck")
+DEFAULT_OUT_DIR = os.path.join(ROOT_DIR, "outputs/smol_stage4_truck")
 
 
 def _build_trainer_from_20k(
     ckpt_path: str,
     scene_path: str,
-    resolution: int = 2,
+    resolution: int = -1,
     seed: int = 0,
+    lambda_q: float = 5e-4,
+    white_background: bool = False,
+    images: str = "images",
+    lod: int = 0,
+    eval_split: bool = True,
 ) -> tuple:
     parser = argparse.ArgumentParser()
     mp = ModelParams(parser)
     op = OptimizationParams(parser)
     pp = PipelineParams(parser)
-    parsed = parser.parse_args(["-s", scene_path, "-r", str(resolution), "--eval"])
+    raw = [
+        "-s",
+        scene_path,
+        "-r",
+        str(resolution),
+        "--images",
+        str(images),
+        "--lod",
+        str(int(lod)),
+    ]
+    if white_background:
+        raw.append("--white_background")
+    if eval_split:
+        raw.append("--eval")
+    else:
+        raw.append("--no_eval")
+    parsed = parser.parse_args(raw)
     dataset = mp.extract(parsed)
     opt_args = op.extract(parsed)
     pipe = pp.extract(parsed)
@@ -71,6 +92,7 @@ def _build_trainer_from_20k(
     test_cams = cameraList_from_camInfos(scene_info.test_cameras, 1.0, dataset)
     spatial_lr_scale = float(scene_info.nerf_normalization["radius"])
     scene_center = tuple(float(-v) for v in scene_info.nerf_normalization["translate"])
+    bg_color = (1.0, 1.0, 1.0) if bool(dataset.white_background) else (0.0, 0.0, 0.0)
 
     schedule = SmolStageScheduleConfig(
         warmup_end=500,
@@ -80,7 +102,7 @@ def _build_trainer_from_20k(
         coordinate_compression_end=35000,
         lambda_ssim=0.2,
         lambda_opacity=3e-7,
-        lambda_q=5e-4,
+        lambda_q=float(lambda_q),
         lr_decay_max_steps=30000,
     )
     trainer_cfg = SmolTrainerConfig(
@@ -104,7 +126,7 @@ def _build_trainer_from_20k(
         ),
         use_prefilter=True,
         grad_space="viewspace",
-        bg_color=(0.0, 0.0, 0.0),
+        bg_color=bg_color,
         seed=int(seed),
         require_octree_pe=True,
         log_scale_min=-12.0,
@@ -112,7 +134,7 @@ def _build_trainer_from_20k(
     )
 
     model = SmolGaussianModel(
-        feat_dim=8,
+        feat_dim=int(dataset.smol_feat_dim),
         positional_encoding="octree",
         device="cuda",
     )
@@ -128,7 +150,10 @@ def _build_trainer_from_20k(
         compression_hooks=hooks,
     )
     ckpt_payload = torch.load(ckpt_path, map_location="cpu")
-    restored_step = trainer.restore_checkpoint(ckpt_payload)
+    restored_step = trainer.restore_checkpoint(
+        ckpt_payload,
+        override_lambda_q=float(lambda_q),
+    )
     if restored_step != 20000:
         raise RuntimeError(f"Expected 20k checkpoint, got global_step={restored_step}.")
     return trainer, train_cams, test_cams, pipe, opt_args, dataset, scene_info
@@ -141,7 +166,12 @@ def main() -> None:
     ap.add_argument("--out-dir", default=DEFAULT_OUT_DIR)
     ap.add_argument("--target-steps", type=int, default=30000)
     ap.add_argument("--log-interval", type=int, default=50)
-    ap.add_argument("--resolution", type=int, default=2)
+    ap.add_argument("--resolution", type=int, default=-1)
+    ap.add_argument("--images", type=str, default="images")
+    ap.add_argument("--lod", type=int, default=0)
+    ap.add_argument("--white_background", action="store_true", default=False)
+    ap.add_argument("--no-eval", action="store_true", default=False)
+    ap.add_argument("--lambda-q", type=float, default=5e-4)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument(
         "--finalize-from-checkpoints",
@@ -168,6 +198,11 @@ def main() -> None:
         scene_path=args.scene_path,
         resolution=int(args.resolution),
         seed=int(args.seed),
+        lambda_q=float(args.lambda_q),
+        white_background=bool(args.white_background),
+        images=str(args.images),
+        lod=int(args.lod),
+        eval_split=not bool(args.no_eval),
     )
     model = trainer.model
     lpips_fn = lpips.LPIPS(net="vgg").to(model.device).eval()

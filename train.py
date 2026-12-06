@@ -328,9 +328,9 @@ def training_report(tb_writer, dataset_name, iteration, Ll1, loss, l1_loss, elap
                                 if wandb:
                                     gt_image_list.append(gt_image[None])
                         l1_test += l1_loss(image, gt_image).mean().double()
-                        psnr_test += psnr(image, gt_image).mean().double()
-                        ssim_test += ssim(image, gt_image).mean().double()
-                        lpips_test += lpips_fn(image, gt_image, normalize=False).detach().mean().double()
+                        psnr_test += psnr(image.unsqueeze(0), gt_image.unsqueeze(0)).mean().double()
+                        ssim_test += ssim(image.unsqueeze(0), gt_image.unsqueeze(0)).mean().double()
+                        lpips_test += lpips_fn(image.unsqueeze(0), gt_image.unsqueeze(0), normalize=True).detach().mean().double()
                         # lpips_test += lpips(image, gt_image, net_type='vgg').detach().mean().double()
 
                     psnr_test /= len(config['cameras'])
@@ -394,7 +394,7 @@ def render_set(model_path, name, iteration, views, gaussians, pipeline, backgrou
         #
         gt_image = torch.clamp(view.original_image.to("cuda"), 0.0, 1.0)
         render_image = torch.clamp(rendering.to("cuda"), 0.0, 1.0)
-        psnr_view = psnr(render_image, gt_image).mean().double()
+        psnr_view = psnr(render_image.unsqueeze(0), gt_image.unsqueeze(0)).mean().double()
         psnr_list.append(psnr_view)
 
         # error maps
@@ -508,7 +508,7 @@ def evaluate(model_paths, visible_count=None, wandb=None, tb_writer=None, datase
         for idx in tqdm(range(len(renders)), desc="Metric evaluation progress"):
             ssims.append(ssim(renders[idx], gts[idx]))
             psnrs.append(psnr(renders[idx], gts[idx]))
-            lpipss.append(lpips_fn(renders[idx], gts[idx], normalize=False).detach().mean().double())
+            lpipss.append(lpips_fn(renders[idx], gts[idx], normalize=True).detach().mean().double())
             # lpipss.append(lpips(renders[idx], gts[idx], net_type='vgg'))
 
         if wandb is not None:
@@ -583,15 +583,27 @@ if __name__ == "__main__":
     parser.add_argument("--log2_2D", type=int, default = 15)
     parser.add_argument("--n_features", type=int, default = 4)
     parser.add_argument("--lmbda", type=float, default = 0.001)
-    parser.add_argument("--smol_target_steps", type=int, default=20_000,
-                        help="Stop Smol Stage 1-3 at this completed step. Values above 20000 are rejected.")
+    parser.add_argument("--smol_target_steps", type=int, default=35_000,
+                        help="Stop Smol-GS training at this completed step (1..35000). <=20000 stops at Stage 1-3; 35000 runs full Stage 1-5.")
     parser.add_argument("--smol_checkpoint_interval", type=int, default=1000)
     parser.add_argument("--smol_log_interval", type=int, default=50)
     parser.add_argument("--smol_seed", type=int, default=0)
+    parser.add_argument("--smol_lambda_opacity", type=float, default=3e-7,
+                        help="Opacity regularization weight lambda_o for Smol-GS Stage 3 Compaction (paper: large=1e-7, base=3e-7, small=4e-7).")
+    parser.add_argument("--smol_lambda_q", type=float, default=5e-4,
+                        help="Rate-distortion trade-off weight lambda_q for Smol-GS Stage 4-5.")
+    parser.add_argument("--smol_mlp_dtype", type=str, choices=["float16", "float32"], default="float16",
+                        help="MLP weight dtype stored inside the final Smol-GS .zip archive.")
+    parser.add_argument("--smol_dedup_policy", type=str, choices=["first", "nearest_center"], default="first",
+                        help="Voxel collision deduplication policy at Stage 5 coordinate quantization.")
+    parser.add_argument("--smol_no_export_zip", action="store_true", default=False,
+                        help="Skip automatic .zip export and isolated evaluation after Stage 5.")
+    parser.add_argument("--smol_eval_protocol", type=str, choices=["float32", "png_uint8", "both"], default="both",
+                        help="Metric protocol for isolated .zip test evaluation.")
     parser.add_argument("--smol_opacity_chunk_size", type=int, default=262144)
     parser.add_argument("--smol_opacity_use_checkpoint", action="store_true", default=False)
     parser.add_argument("--smol_disable_prefilter", action="store_true", default=False,
-                        help="Disable conservative frustum prefiltering during Smol Stage 1-3.")
+                        help="Disable conservative frustum prefiltering during Smol training.")
     args = parser.parse_args(sys.argv[1:])
     args.save_iterations.append(args.iterations)
 
@@ -630,8 +642,9 @@ if __name__ == "__main__":
             pipe=pp.extract(args),
             logger=logger,
         )
-        logger.info("Smol Stage 1-3 training complete: %s", final_ckpt)
-        logger.info("Feature compression was not started.")
+        logger.info("Smol training complete (target_steps=%d): %s", int(args.smol_target_steps), final_ckpt)
+        if int(args.smol_target_steps) <= 20_000:
+            logger.info("Feature compression was not started.")
         for handler in logger.handlers:
             handler.flush()
         sys.exit(0)

@@ -791,8 +791,12 @@ class SmolGaussianModel(nn.Module):
                 active = False
                 status = "registered_bypassed_zero_placeholder"
             elif name in self.ENTROPY_GROUP_NAMES:
-                active = False
-                status = "registered_idle_no_nll_yet"
+                if has_state:
+                    active = True
+                    status = "active"
+                else:
+                    active = False
+                    status = "registered_idle_no_nll_yet"
             else:
                 active = True
                 status = "active"

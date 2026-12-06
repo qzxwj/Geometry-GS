@@ -44,7 +44,7 @@ def loadCam(args, id, cam_info, resolution_scale):
     loaded_mask = None
 
     # print(f'gt_image: {gt_image.shape}')
-    if resized_image_rgb.shape[1] == 4:
+    if resized_image_rgb.shape[0] == 4:
         loaded_mask = resized_image_rgb[3:4, ...]
 
     return Camera(colmap_id=cam_info.uid, R=cam_info.R, T=cam_info.T, 

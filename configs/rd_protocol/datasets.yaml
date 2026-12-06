@@ -1,0 +1,105 @@
+datasets:
+  tandt:
+    tier: 1
+    type: "colmap"
+    source_root: "data/tandt"
+    scenes: ["truck", "train"]
+    images: "images"
+    resolution: 1
+    white_background: false
+    eval: true
+    lod: 0
+    split_rule: "Sorted image_name, idx % 8 == 0 as test (llffhold=8)"
+    provenance_notes: >
+      COLMAP dataset from 3DGS tandt_db.zip. Baseline run_shell_tnt.py uses --eval --lod 0
+      and default resolution=-1 (resizes only if orig_w > 1600; tandt native width is ~979-980px so resolution=1 and resolution=-1 match).
+
+  deep_blending:
+    tier: 1
+    type: "colmap"
+    source_root: "data/blending"
+    scenes: ["drjohnson", "playroom"]
+    images: "images"
+    resolution: 1
+    white_background: false
+    eval: true
+    lod: 0
+    split_rule: "Sorted image_name, idx % 8 == 0 as test (llffhold=8)"
+    provenance_notes: >
+      COLMAP dataset from 3DGS tandt_db.zip. Matches run_shell_db.py (--eval --lod 0).
+
+  mipnerf360:
+    tier: 1
+    type: "colmap"
+    source_root: "data/mipnerf360"
+    scenes: ["bicycle", "garden", "stump", "flowers", "treehill", "room", "counter", "kitchen", "bonsai"]
+    images: "images"
+    resolution: -1
+    white_background: false
+    eval: true
+    lod: 0
+    split_rule: "Sorted image_name, idx % 8 == 0 as test (llffhold=8)"
+    scene_overrides:
+      bicycle:
+        standard_3dgs_images: "images_4"
+        standard_3dgs_resolution: 1
+      garden:
+        standard_3dgs_images: "images_4"
+        standard_3dgs_resolution: 1
+      stump:
+        standard_3dgs_images: "images_4"
+        standard_3dgs_resolution: 1
+      flowers:
+        standard_3dgs_images: "images_4"
+        standard_3dgs_resolution: 1
+      treehill:
+        standard_3dgs_images: "images_4"
+        standard_3dgs_resolution: 1
+      room:
+        standard_3dgs_images: "images_2"
+        standard_3dgs_resolution: 1
+      counter:
+        standard_3dgs_images: "images_2"
+        standard_3dgs_resolution: 1
+      kitchen:
+        standard_3dgs_images: "images_2"
+        standard_3dgs_resolution: 1
+      bonsai:
+        standard_3dgs_images: "images_2"
+        standard_3dgs_resolution: 1
+    provenance_notes: >
+      Paper/code difference: run_shell_mip360.py uses images='images' with default resolution=-1
+      (which caps width at 1600px in utils/camera_utils.py:loadCam), whereas standard 3DGS/Mip-NeRF 360
+      literature often evaluates outdoor scenes at images_4 (1/4) and indoor scenes at images_2 (1/2).
+      Protocol defaults to resolution=-1 + images='images' to match HAC++ run_shell_mip360.py, while
+      recording standard_3dgs_images overrides and requiring both compared methods to use identical resolution settings.
+
+  nerf_synthetic:
+    tier: 2
+    type: "blender"
+    source_root: "data/nerf_synthetic"
+    scenes: ["chair", "drums", "ficus", "hotdog", "lego", "materials", "mic", "ship"]
+    images: "images"
+    resolution: 1
+    white_background: true
+    eval: true
+    lod: 0
+    split_rule: "transforms_train.json for train; transforms_test.json for test"
+    provenance_notes: >
+      Paper/code difference: run_shell_blender.py omits --white_background (defaulting to False / black),
+      whereas standard NeRF-Synthetic evaluation composites RGBA onto white_background=True.
+      Protocol sets white_background=True as default and enforces identical white_background across compared methods.
+
+  bungeenerf:
+    tier: 2
+    type: "colmap"
+    source_root: "data/bungeenerf"
+    scenes: ["amsterdam", "bilbao", "hollywood", "pompidou", "quebec", "rome"]
+    images: "images"
+    resolution: 1
+    white_background: false
+    eval: true
+    lod: 30
+    split_rule: "Sorted image_name, idx <= 30 as test, idx > 30 as train (lod=30)"
+    provenance_notes: >
+      Matches run_shell_bungee.py (--eval --lod 30).

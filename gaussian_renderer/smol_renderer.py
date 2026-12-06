@@ -416,10 +416,11 @@ def render_smol(
             result["octree_code"] = decoded.get("octree_code", None)
         return result
 
+    need_screenspace_grad = bool(torch.is_grad_enabled() or retain_grad)
     screenspace_points = torch.zeros_like(
-        means3d, dtype=means3d.dtype, requires_grad=True, device=means3d.device
-    ) + 0
-    if retain_grad:
+        means3d, dtype=means3d.dtype, requires_grad=need_screenspace_grad, device=means3d.device
+    )
+    if retain_grad and screenspace_points.requires_grad:
         screenspace_points.retain_grad()
 
     raster_settings = _make_raster_settings(

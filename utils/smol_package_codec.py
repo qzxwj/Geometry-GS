@@ -276,6 +276,8 @@ def validate_final_encoding_snapshot(model: SmolGaussianModel) -> Dict[str, Any]
         "num_gaussians": num_pts,
         "feat_dim": int(model.feat_dim),
         "octree_depth": int(model.octree_depth),
+        "pos_encoding_mode": str(model.pos_encoding_mode),
+        "positional_encoding": str(model.positional_encoding),
         "coord_voxel_center_max_abs": coord_center_max_abs,
         "num_binary_hash_params": int(bin_weights.numel()),
         "morton_min": int(morton[0].item()),
@@ -451,6 +453,8 @@ def export_smol_package(
             "scaling_dim": 3,
             "scale_domain": "log",
             "octree_depth": int(model.octree_depth),
+            "pos_encoding_mode": str(model.pos_encoding_mode),
+            "positional_encoding": str(model.positional_encoding),
             "geometry_codec_version": {
                 "format": SMOLGEO_MAGIC.decode("ascii"),
                 "version": int(SMOLGEO_VERSION),
@@ -664,6 +668,7 @@ def build_inference_smol_model_from_decoded(
     restored_decoder_mlps: SmolAttributeDecoder,
     restored_entropy_context: SmolEntropyContextModel,
     device: Union[str, torch.device] = "cuda",
+    positional_encoding: str = "octree",
 ) -> SmolGaussianModel:
     """Construct a standalone inference-only SmolGaussianModel strictly from decoded artifacts."""
     target_dev = torch.device(device)
@@ -675,7 +680,7 @@ def build_inference_smol_model_from_decoded(
         mlp_hidden_dim=int(cfg["attribute_hidden_dim"]),
         octree_hidden_dim=int(cfg["octree_hidden_dim"]),
         mlp_num_layers=int(cfg["mlp_num_layers"]),
-        positional_encoding="octree",
+        positional_encoding=positional_encoding,
         aabb_update_mode="frozen",
         device=str(target_dev),
     )
@@ -856,6 +861,9 @@ def decode_smol_package(
     if restored_decoder_mlps.get_config() != manifest["network_architecture"]["attribute_decoder"]:
         raise ValueError("Deserialized attribute_decoder architecture mismatches manifest.")
 
+    pe_mode = str(
+        manifest.get("pos_encoding_mode", manifest.get("positional_encoding", "octree"))
+    )
     model = build_inference_smol_model_from_decoded(
         geo_dec=geo_dec,
         quantized_feature=quantized_feature,
@@ -863,6 +871,7 @@ def decode_smol_package(
         restored_decoder_mlps=restored_decoder_mlps,
         restored_entropy_context=ser_ctx,
         device=target_dev,
+        positional_encoding=pe_mode,
     )
     _sync_if_cuda(target_dev)
     model_load_ms = (time.perf_counter() - t_load0) * 1000.0
@@ -956,6 +965,7 @@ def compare_encoder_snapshot_vs_decoded_model(
         restored_decoder_mlps=enc_out["restored_decoder_mlps"],
         restored_entropy_context=dec_model.entropy_context,
         device=enc_out["xyz"].device,
+        positional_encoding=dec_model.pos_encoding_mode,
     )
 
     f_cdf_ok = (
@@ -1076,8 +1086,15 @@ def evaluate_decoded_model_quality_and_fps(
     fps_repeats: int = 3,
     save_renders_dir: Optional[str] = None,
     save_render_count: int = 0,
+    eval_protocol: str = "both",
 ) -> Dict[str, Any]:
     """Evaluate a standalone decoded SmolGaussianModel on test views and benchmark CUDA FPS."""
+    if eval_protocol not in ("float32", "png_uint8", "both"):
+        raise ValueError(
+            f"Unsupported eval_protocol {eval_protocol!r}; expected 'float32', 'png_uint8', or 'both'."
+        )
+    from utils.eval_metrics import compute_view_metrics
+
     num_views = len(test_cams)
     if num_views == 0:
         raise ValueError("test_cams cannot be empty.")
@@ -1092,12 +1109,18 @@ def evaluate_decoded_model_quality_and_fps(
     psnr_vals: List[float] = []
     ssim_vals: List[float] = []
     lpips_vals: List[float] = []
+    png_psnr_vals: List[float] = []
+    png_ssim_vals: List[float] = []
+    png_lpips_vals: List[float] = []
     saved_images: List[Dict[str, Any]] = []
 
-    if save_renders_dir is not None and save_render_count > 0:
+    if save_renders_dir is not None and save_render_count != 0:
         os.makedirs(save_renders_dir, exist_ok=True)
-        stride = max(1, num_views // int(save_render_count))
-        save_indices = set(range(0, num_views, stride)[: int(save_render_count)])
+        if save_render_count < 0:
+            save_indices = set(range(num_views))
+        else:
+            stride = max(1, num_views // int(save_render_count))
+            save_indices = set(range(0, num_views, stride)[: int(save_render_count)])
     else:
         save_indices = set()
 
@@ -1111,9 +1134,25 @@ def evaluate_decoded_model_quality_and_fps(
         )
         rendered = torch.clamp(render_pkg["render"], 0.0, 1.0)
         gt = torch.clamp(cam.original_image.to(device=rendered.device, dtype=torch.float32), 0.0, 1.0)
-        p_val = float(compute_psnr(rendered.unsqueeze(0), gt.unsqueeze(0)).mean().item())
-        s_val = float(compute_ssim(rendered.unsqueeze(0), gt.unsqueeze(0)).mean().item())
-        l_val = float(lpips_fn(rendered.unsqueeze(0) * 2.0 - 1.0, gt.unsqueeze(0) * 2.0 - 1.0).mean().item())
+
+        if eval_protocol in ("float32", "both"):
+            m_f32 = compute_view_metrics(rendered, gt, lpips_fn=lpips_fn, quantize_uint8=False)
+        else:
+            m_f32 = None
+
+        if eval_protocol in ("png_uint8", "both"):
+            m_u8 = compute_view_metrics(rendered, gt, lpips_fn=lpips_fn, quantize_uint8=True)
+            png_psnr_vals.append(m_u8["psnr"])
+            png_ssim_vals.append(m_u8["ssim"])
+            png_lpips_vals.append(m_u8["lpips"])
+        else:
+            m_u8 = None
+
+        primary = m_f32 if m_f32 is not None else m_u8
+        assert primary is not None
+        p_val = primary["psnr"]
+        s_val = primary["ssim"]
+        l_val = primary["lpips"]
         psnr_vals.append(p_val)
         ssim_vals.append(s_val)
         lpips_vals.append(l_val)
@@ -1166,9 +1205,10 @@ def evaluate_decoded_model_quality_and_fps(
     render_elapsed_s = time.perf_counter() - t_fps0
     fps = float(total_frames) / float(max(render_elapsed_s, 1e-12))
 
-    return {
+    res_dict: Dict[str, Any] = {
         "num_views": int(num_views),
         "num_gaussians": int(model.num_gaussians),
+        "eval_protocol": str(eval_protocol),
         "psnr": float(sum(psnr_vals) / num_views),
         "ssim": float(sum(ssim_vals) / num_views),
         "lpips": float(sum(lpips_vals) / num_views),
@@ -1187,22 +1227,44 @@ def evaluate_decoded_model_quality_and_fps(
         ],
         "saved_images": saved_images,
     }
+    if png_psnr_vals:
+        res_dict["png_uint8_metrics"] = {
+            "psnr": float(sum(png_psnr_vals) / num_views),
+            "ssim": float(sum(png_ssim_vals) / num_views),
+            "lpips": float(sum(png_lpips_vals) / num_views),
+        }
+    return res_dict
 
 
 def _eval_zip_cli(argv: Optional[Sequence[str]] = None) -> None:
     parser = argparse.ArgumentParser(
-        description="Standalone independent-process Smol-GS .zip decoder & test-set evaluator."
+        description="Standalone independent-process Smol-GS .zip exporter, decoder & test-set evaluator."
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_exp = sub.add_parser("export-zip", help="Export a Stage 5 .pth checkpoint to a standalone .zip.")
+    p_exp.add_argument("--ckpt", required=True, help="Path to Stage 5 committed .pth checkpoint.")
+    p_exp.add_argument("--out-zip", required=True, help="Destination .zip archive path.")
+    p_exp.add_argument("--mlp-dtype", choices=list(SUPPORTED_PACKAGE_MLP_DTYPES), default="float16")
+    p_exp.add_argument("--context-batch-size", type=int, default=DEFAULT_CONTEXT_BATCH_SIZE)
+    p_exp.add_argument("--cuda-chunk-size", type=int, default=DEFAULT_CUDA_CHUNK_SIZE)
+    p_exp.add_argument("--max-cdf-bytes", type=int, default=DEFAULT_MAX_CDF_BYTES)
+    p_exp.add_argument("--out-json", default=None, help="Optional JSON summary output path.")
+    p_exp.add_argument("--device", default="cuda")
 
     p_eval = sub.add_parser("eval-zip", help="Decode a .zip package and evaluate on test views.")
     p_eval.add_argument("--zip-path", required=True, help="Path to compressed Smol-GS .zip archive.")
     p_eval.add_argument("--source-path", required=True, help="Dataset path (for test cameras & GT).")
-    p_eval.add_argument("--resolution", type=int, default=2, help="Dataset resolution scale.")
-    p_eval.add_argument("--eval", action="store_true", help="Use dataset train/test split.")
+    p_eval.add_argument("--resolution", type=int, default=-1, help="Dataset resolution scale.")
+    p_eval.add_argument("--images", type=str, default="images", help="Images directory name.")
+    p_eval.add_argument("--lod", type=int, default=0, help="LOD level.")
+    p_eval.add_argument("--white_background", "--white-background", dest="white_background", action="store_true", default=False)
+    p_eval.add_argument("--eval", dest="eval", action="store_true", default=True, help="Use dataset train/test split.")
+    p_eval.add_argument("--no_eval", "--no-eval", dest="eval", action="store_false", help="Disable dataset train/test split.")
+    p_eval.add_argument("--eval-protocol", choices=["float32", "png_uint8", "both"], default="both")
     p_eval.add_argument("--out-json", required=True, help="Output JSON report path.")
     p_eval.add_argument("--save-renders-dir", default=None, help="Directory to save decoded PNGs.")
-    p_eval.add_argument("--save-render-count", type=int, default=4, help="Number of views to save.")
+    p_eval.add_argument("--save-render-count", type=int, default=4, help="Number of views to save (<0 saves all).")
     p_eval.add_argument("--fps-repeats", type=int, default=3, help="Repeats over test set for FPS.")
     p_eval.add_argument("--disable-prefilter", action="store_true")
     p_eval.add_argument("--device", default="cuda")
@@ -1216,6 +1278,52 @@ def _eval_zip_cli(argv: Optional[Sequence[str]] = None) -> None:
     dev = torch.device(args.device)
     if dev.type == "cuda" and torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats(dev)
+
+    if args.cmd == "export-zip":
+        ckpt_payload = torch.load(args.ckpt, map_location="cpu")
+        if isinstance(ckpt_payload, dict) and ckpt_payload.get("format_name") == "smol_gs_stage_checkpoint":
+            model_state = ckpt_payload["model_state"]
+        else:
+            model_state = ckpt_payload
+        model = SmolGaussianModel(device=str(dev))
+        model.restore(model_state, training_args=None)
+        enc_out = export_smol_package(
+            model=model,
+            zip_path=args.out_zip,
+            mlp_dtype=args.mlp_dtype,
+            context_batch_size=int(args.context_batch_size),
+            cuda_chunk_size=int(args.cuda_chunk_size),
+            max_cdf_bytes=int(args.max_cdf_bytes),
+            return_int_cdf_hashes=True,
+        )
+        summary = {
+            "cmd": "export-zip",
+            "ckpt": os.path.abspath(args.ckpt),
+            "zip_path": enc_out["zip_path"],
+            "mlp_dtype": enc_out["mlp_dtype"],
+            "num_gaussians": int(enc_out["snapshot_info"]["num_gaussians"]),
+            "size_breakdown": enc_out["size_breakdown"],
+            "nll_summary": enc_out["nll_summary"],
+            "timings": enc_out["timings"],
+        }
+        if args.out_json:
+            out_dir = os.path.dirname(os.path.abspath(args.out_json))
+            if out_dir:
+                os.makedirs(out_dir, exist_ok=True)
+            with open(args.out_json, "w", encoding="utf-8") as handle:
+                json.dump(summary, handle, indent=2, sort_keys=True)
+                handle.write("\n")
+        print(
+            json.dumps(
+                {
+                    "cmd": "export-zip",
+                    "zip_path": enc_out["zip_path"],
+                    "final_zip_bytes": enc_out["size_breakdown"]["final_zip"]["bytes"],
+                    "num_gaussians": int(enc_out["snapshot_info"]["num_gaussians"]),
+                }
+            )
+        )
+        return
 
     dec_out = decode_smol_package(
         zip_path=args.zip_path,
@@ -1252,9 +1360,17 @@ def _eval_zip_cli(argv: Optional[Sequence[str]] = None) -> None:
             os.path.dirname(os.path.abspath(args.out_json)),
             "--resolution",
             str(int(args.resolution)),
+            "--images",
+            str(args.images),
+            "--lod",
+            str(int(args.lod)),
         ]
+        if args.white_background:
+            raw_ds.append("--white_background")
         if args.eval:
             raw_ds.append("--eval")
+        else:
+            raw_ds.append("--no_eval")
         parsed_ds = mp_parser.parse_args(raw_ds)
         dataset = mp.extract(parsed_ds)
         pipe = pp.extract(parsed_ds)
@@ -1272,6 +1388,7 @@ def _eval_zip_cli(argv: Optional[Sequence[str]] = None) -> None:
             fps_repeats=int(args.fps_repeats),
             save_renders_dir=args.save_renders_dir,
             save_render_count=int(args.save_render_count),
+            eval_protocol=str(args.eval_protocol),
         )
         peak_eval_gpu_bytes = (
             int(torch.cuda.max_memory_allocated(dev))

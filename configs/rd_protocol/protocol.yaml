@@ -1,0 +1,39 @@
+protocol_version: "1.0"
+seed: 0
+output_root: "experiments"
+registry_file: "experiments/registry.jsonl"
+
+evaluation:
+  metrics: ["psnr", "ssim", "lpips"]
+  psnr_mode: "4d_rgb_mse"
+  ssim_window: 11
+  lpips_net: "vgg"
+  lpips_input_range: "[-1, 1]"
+  primary_image_protocol: "png_uint8"
+  eval_protocol: "both"
+  fps_repeats: 5
+  save_render_count: 4
+
+size_accounting:
+  primary_unit: "bytes"
+  report_decimal_mb: true
+  report_binary_mib: true
+  unified_zip_compression: "ZIP_DEFLATED"
+  unified_zip_level: 6
+  include_all_decodable_components: true
+  notes: >
+    Smol-GS exports a self-contained .zip containing geometry.smolgeo,
+    features.smolac, scales.smolac, hash.smolhash, mlp_h.pt, decoder_mlps.pt,
+    and manifest.json. For cross-method parity, HAC++ artifacts in bitstreams/
+    plus point_cloud/iteration_30000/checkpoint.pth (MLP weights) are packaged
+    into an equivalent ZIP_DEFLATED(level=6) archive when computing unified
+    final_zip_bytes and uncompressed_bytes.
+
+fairness_constraints:
+  - "Identical dataset root, scene list, train/test camera split (eval=True, llffhold=8 for COLMAP, transforms_train/test.json for Blender), and view ordering."
+  - "Identical image directory (images / images_2 / images_4) and resolution scale per scene across all compared methods."
+  - "Identical background color (white_background) per dataset across all compared methods."
+  - "Identical CUDA rasterizer (diff_gaussian_rasterization.GaussianRasterizer) and camera intrinsics/extrinsics."
+  - "Identical metric computation: 4D RGB-MSE PSNR, 11x11 Gaussian SSIM, and VGG LPIPS with [-1, 1] normalization (normalize=True); primary cross-method table uses png_uint8 protocol alongside float32 reference."
+  - "Identical storage accounting: all bitstreams, hash tables, MLP weights, and metadata required for standalone decoding must be counted in both uncompressed_bytes and final_zip_bytes."
+  - "Mandatory standalone decode verification in an isolated process without training checkpoints or ground truth."
