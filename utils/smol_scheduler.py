@@ -6,6 +6,7 @@ import math
 import os
 import random
 import time
+import warnings
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -21,6 +22,7 @@ from utils.smol_adc import (
     SmolLossConfig,
     SmolOpacityRegularizationConfig,
     SmolPruningConfig,
+    compute_opacity_regularization,
     compute_smol_training_loss,
     densify_and_prune_gaussians,
     densify_gaussians,
@@ -627,6 +629,8 @@ class SmolTrainerConfig:
     # preventing runaway overflow.
     log_scale_min: float = -12.0
     log_scale_max: float = 5.0
+    grad_clip_norm: float = 0.0
+    skip_nonfinite_grad: bool = False
 
 
 class SmolStageTrainer:
@@ -828,46 +832,98 @@ class SmolStageTrainer:
             chunk_size=cfg.opacity_reg.chunk_size,
             use_checkpoint=cfg.opacity_reg.use_checkpoint,
             mode=cfg.opacity_reg.mode,
-        )
-        loss_cfg = SmolLossConfig(
-            lambda_ssim=sched_cfg.lambda_ssim,
-            enable_opacity_reg=decision.enable_opacity_reg,
-            opacity_reg=effective_opa_cfg,
+            detach_shared_mlps=bool(cfg.opacity_reg.detach_shared_mlps),
         )
         gt_img = cam.original_image.to(render_pkg["render"].device)
-        loss_dict = compute_smol_training_loss(
-            rendered_image=render_pkg["render"],
-            gt_image=gt_img,
-            model=self.model,
-            viewpoint_camera=cam,
-            render_pkg=render_pkg,
-            config=loss_cfg,
-        )
+        if (
+            decision.enable_opacity_reg
+            and effective_opa_cfg.detach_shared_mlps
+            and not compression_active
+        ):
+            recon_cfg = SmolLossConfig(
+                lambda_ssim=sched_cfg.lambda_ssim,
+                enable_opacity_reg=False,
+            )
+            loss_dict = compute_smol_training_loss(
+                rendered_image=render_pkg["render"],
+                gt_image=gt_img,
+                model=self.model,
+                viewpoint_camera=cam,
+                render_pkg=render_pkg,
+                config=recon_cfg,
+            )
+            loss_dict["recon_loss"].backward()
 
-        rate_info: Optional[Dict[str, Any]] = None
-        if decision.enable_coordinate_compression:
-            rate_info = self.scheduler.compression_hooks.compute_coordinate_rate_loss(
-                model=self.model,
-                render_pkg=render_pkg,
-                global_step=step_idx,
-                lambda_q=decision.lambda_q,
-                compression_batch=comp_batch,
+            octree_code = render_pkg.get("octree_code", None)
+            if octree_code is not None:
+                octree_code = octree_code.detach()
+            saved_req_grad = [
+                (p, bool(p.requires_grad))
+                for mod in (self.model.mlp_opacity, self.model.mlp_oct)
+                for p in mod.parameters()
+            ]
+            try:
+                for p, _ in saved_req_grad:
+                    p.requires_grad_(False)
+                opa_reg_info = compute_opacity_regularization(
+                    model=self.model,
+                    viewpoint_camera=cam,
+                    render_pkg=None,
+                    config=effective_opa_cfg,
+                    octree_code=octree_code,
+                )
+                opa_reg_info["weighted_opacity_loss"].backward()
+            finally:
+                for p, orig_req in saved_req_grad:
+                    p.requires_grad_(orig_req)
+
+            loss_dict["opacity_loss"] = opa_reg_info["opacity_loss"]
+            loss_dict["weighted_opacity_loss"] = opa_reg_info["weighted_opacity_loss"]
+            loss_dict["opacity_reg_info"] = opa_reg_info
+            total_loss = (
+                loss_dict["recon_loss"].detach()
+                + opa_reg_info["weighted_opacity_loss"].detach()
             )
-            total_loss = loss_dict["recon_loss"] + rate_info["weighted_rate_loss"]
-        elif decision.enable_feature_compression:
-            rate_info = self.scheduler.compression_hooks.compute_feature_rate_loss(
-                model=self.model,
-                render_pkg=render_pkg,
-                global_step=step_idx,
-                lambda_q=decision.lambda_q,
-                compression_batch=comp_batch,
-            )
-            total_loss = loss_dict["recon_loss"] + rate_info["weighted_rate_loss"]
+            rate_info = None
         else:
-            total_loss = loss_dict["total_loss"]
+            loss_cfg = SmolLossConfig(
+                lambda_ssim=sched_cfg.lambda_ssim,
+                enable_opacity_reg=decision.enable_opacity_reg,
+                opacity_reg=effective_opa_cfg,
+            )
+            loss_dict = compute_smol_training_loss(
+                rendered_image=render_pkg["render"],
+                gt_image=gt_img,
+                model=self.model,
+                viewpoint_camera=cam,
+                render_pkg=render_pkg,
+                config=loss_cfg,
+            )
 
-        # F. Backward pass.
-        total_loss.backward()
+            rate_info = None
+            if decision.enable_coordinate_compression:
+                rate_info = self.scheduler.compression_hooks.compute_coordinate_rate_loss(
+                    model=self.model,
+                    render_pkg=render_pkg,
+                    global_step=step_idx,
+                    lambda_q=decision.lambda_q,
+                    compression_batch=comp_batch,
+                )
+                total_loss = loss_dict["recon_loss"] + rate_info["weighted_rate_loss"]
+            elif decision.enable_feature_compression:
+                rate_info = self.scheduler.compression_hooks.compute_feature_rate_loss(
+                    model=self.model,
+                    render_pkg=render_pkg,
+                    global_step=step_idx,
+                    lambda_q=decision.lambda_q,
+                    compression_batch=comp_batch,
+                )
+                total_loss = loss_dict["recon_loss"] + rate_info["weighted_rate_loss"]
+            else:
+                total_loss = loss_dict["total_loss"]
+
+            # F. Backward pass.
+            total_loss.backward()
 
         hash_grad_norm: Optional[float] = None
         mlp_h_grad_norm: Optional[float] = None
@@ -876,18 +932,55 @@ class SmolStageTrainer:
             hash_grad_norm = self._module_grad_norm(ctx.hash_grid if ctx is not None else None)
             mlp_h_grad_norm = self._module_grad_norm(ctx.mlp_h if ctx is not None else None)
 
-        # G. Collect ADC statistics before optimizer step & zero_grad.
-        if decision.collect_grad or decision.collect_opacity:
-            self.model.update_gaussian_statistics(
-                render_pkg,
-                iteration=step_idx,
-                collect_grad=decision.collect_grad,
-                collect_opacity=decision.collect_opacity,
-                grad_space=cfg.grad_space,
-            )
+        # G-H. Guard against non-finite grads / extreme spikes, then update ADC stats & Adam.
+        skipped_nonfinite_grad = False
+        grad_clipped_groups = 0
+        if bool(cfg.skip_nonfinite_grad):
+            offending_groups: List[str] = []
+            for group in self.model.optimizer.param_groups:
+                gname = str(group.get("name", "unknown"))
+                for param in group["params"]:
+                    if param.grad is not None and not bool(torch.isfinite(param.grad).all().item()):
+                        offending_groups.append(gname)
+                        break
+            if decision.collect_grad:
+                vs_pts = render_pkg.get("viewspace_points")
+                if (
+                    vs_pts is not None
+                    and torch.is_tensor(vs_pts)
+                    and vs_pts.grad is not None
+                    and not bool(torch.isfinite(vs_pts.grad).all().item())
+                ):
+                    offending_groups.append("viewspace_points")
+            if offending_groups:
+                skipped_nonfinite_grad = True
+                warnings.warn(
+                    f"[NONFINITE_GRAD_SKIP] Skipping optimizer.step & ADC stats at global_step={step_idx} "
+                    f"due to non-finite gradients in groups={sorted(set(offending_groups))}.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
 
-        # H. Optimizer step.
-        self.model.optimizer.step()
+        if not skipped_nonfinite_grad:
+            clip_max = float(cfg.grad_clip_norm)
+            if clip_max > 0.0:
+                for group in self.model.optimizer.param_groups:
+                    g_params = [p for p in group["params"] if p.grad is not None]
+                    if g_params:
+                        total_norm = torch.nn.utils.clip_grad_norm_(g_params, max_norm=clip_max)
+                        if float(total_norm) > clip_max:
+                            grad_clipped_groups += 1
+
+            if decision.collect_grad or decision.collect_opacity:
+                self.model.update_gaussian_statistics(
+                    render_pkg,
+                    iteration=step_idx,
+                    collect_grad=decision.collect_grad,
+                    collect_opacity=decision.collect_opacity,
+                    grad_space=cfg.grad_space,
+                )
+
+            self.model.optimizer.step()
 
         # I. Clear grads & drop autograd graph references BEFORE structural mutations.
         self.model.optimizer.zero_grad(set_to_none=True)
@@ -1072,6 +1165,17 @@ class SmolStageTrainer:
 
         # K. Geometry cache version & metadata snapshot.
         geom_version = int(self.model.geometry_cache_version)
+        full_iter_time_ms = float((time.perf_counter() - t_iter0) * 1000.0)
+        if collect_compression_metrics and torch.cuda.is_available():
+            log_mem_alloc_mb: Optional[float] = float(
+                torch.cuda.memory_allocated() / (1024.0 * 1024.0)
+            )
+            log_mem_peak_mb: Optional[float] = float(
+                torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
+            )
+        else:
+            log_mem_alloc_mb = None
+            log_mem_peak_mb = None
 
         # L. Advance global_step and construct structured stage log.
         self.global_step = completed_step
@@ -1104,8 +1208,13 @@ class SmolStageTrainer:
             "adc_event": adc_event_summary,
             "camera_index": int(cam_idx),
             "clamped_log_scales": int(n_clamped_scales),
+            "skipped_nonfinite_grad": bool(skipped_nonfinite_grad),
+            "grad_clipped_groups": int(grad_clipped_groups),
             "losses": loss_scalars,
             "compression_metrics": compression_metrics,
+            "iter_time_ms": full_iter_time_ms,
+            "gpu_memory_allocated_mb": log_mem_alloc_mb,
+            "gpu_memory_peak_mb": log_mem_peak_mb,
             "geometry_cache_version": geom_version,
         }
         self.history.append(log_entry)

@@ -587,6 +587,8 @@ if __name__ == "__main__":
                         help="Stop Smol-GS training at this completed step (1..35000). <=20000 stops at Stage 1-3; 35000 runs full Stage 1-5.")
     parser.add_argument("--smol_checkpoint_interval", type=int, default=1000)
     parser.add_argument("--smol_log_interval", type=int, default=50)
+    parser.add_argument("--smol_eval_interval", type=int, default=0,
+                        help="Optional periodic test-set PSNR evaluation interval during Smol training (0 disables).")
     parser.add_argument("--smol_seed", type=int, default=0)
     parser.add_argument("--smol_lambda_opacity", type=float, default=3e-7,
                         help="Opacity regularization weight lambda_o for Smol-GS Stage 3 Compaction (paper: large=1e-7, base=3e-7, small=4e-7).")
@@ -602,6 +604,37 @@ if __name__ == "__main__":
                         help="Metric protocol for isolated .zip test evaluation.")
     parser.add_argument("--smol_opacity_chunk_size", type=int, default=262144)
     parser.add_argument("--smol_opacity_use_checkpoint", action="store_true", default=False)
+    parser.add_argument(
+        "--smol_opacity_reg_mode",
+        type=str,
+        choices=["full", "visible_only"],
+        default="full",
+        help="Coverage mode for Stage 3 opacity regularization ('full' = Eq. 8 all N points; 'visible_only' = prefiltered active subset approximation).",
+    )
+    parser.add_argument(
+        "--smol_opacity_reg_detach_shared_mlps",
+        action="store_true",
+        default=False,
+        help="Freeze mlp_opacity and mlp_oct during Stage 3 L_o backward so Eq. (8) updates only per-Gaussian leaf parameters.",
+    )
+    parser.add_argument(
+        "--smol_grad_clip_norm",
+        type=float,
+        default=0.0,
+        help="Optional per-param-group gradient L2 norm clip threshold (0 disables).",
+    )
+    parser.add_argument(
+        "--smol_skip_nonfinite_grad",
+        action="store_true",
+        default=False,
+        help="Skip optimizer.step() and ADC stat accumulation whenever any gradient contains NaN or Inf.",
+    )
+    parser.add_argument(
+        "--smol_log_scale_max",
+        type=float,
+        default=None,
+        help="Optional upper clamp override for log-space _scaling_controller (default keeps 5.0).",
+    )
     parser.add_argument("--smol_disable_prefilter", action="store_true", default=False,
                         help="Disable conservative frustum prefiltering during Smol training.")
     args = parser.parse_args(sys.argv[1:])

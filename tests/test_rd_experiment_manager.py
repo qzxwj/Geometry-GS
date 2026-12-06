@@ -82,6 +82,10 @@ class TestRDExperimentManager(unittest.TestCase):
         self.assertEqual(cmd_small[cmd_small.index("--representation") + 1], "smol")
         self.assertEqual(float(cmd_small[cmd_small.index("--smol_lambda_opacity") + 1]), 4e-7)
         self.assertEqual(float(cmd_small[cmd_small.index("--smol_lambda_q") + 1]), 5e-4)
+        self.assertEqual(cmd_small[cmd_small.index("--smol_opacity_reg_mode") + 1], "visible_only")
+        self.assertEqual(float(cmd_small[cmd_small.index("--smol_grad_clip_norm") + 1]), 2.0)
+        self.assertIn("--smol_skip_nonfinite_grad", cmd_small)
+        self.assertEqual(float(cmd_small[cmd_small.index("--smol_log_scale_max") + 1]), 3.0)
 
         rcfg_branch = resolve_experiment_config(
             self.bundle,
@@ -189,6 +193,59 @@ class TestRDExperimentManager(unittest.TestCase):
             self.assertEqual(len(rows), 2)
             self.assertTrue(os.path.isfile(out_csv))
             self.assertTrue(os.path.isfile(out_json))
+
+    def test_mipnerf360_default_outdoor_indoor_resolution_modes(self) -> None:
+        outdoor_scenes = ("bicycle", "garden", "stump", "flowers", "treehill")
+        indoor_scenes = ("room", "counter", "kitchen", "bonsai")
+
+        for method, rate_point in (("smol_gs", "smol_base"), ("hac_plus", "lmbda_0.004")):
+            for scene in outdoor_scenes:
+                rcfg_def = resolve_experiment_config(self.bundle, method, "mipnerf360", scene, rate_point)
+                self.assertEqual(rcfg_def["scene_config"]["images"], "images_4")
+                self.assertEqual(rcfg_def["scene_config"]["resolution"], 1)
+                cmd_def = build_train_command(rcfg_def, exp_dir=f"/tmp/exp_{method}_{scene}")
+                self.assertEqual(cmd_def[cmd_def.index("--images") + 1], "images_4")
+                self.assertEqual(cmd_def[cmd_def.index("-r") + 1], "1")
+
+                rcfg_std = resolve_experiment_config(
+                    self.bundle, method, "mipnerf360", scene, rate_point, resolution_mode="standard_3dgs"
+                )
+                self.assertEqual(rcfg_std["scene_config"]["images"], "images_4")
+                self.assertEqual(rcfg_std["scene_config"]["resolution"], 1)
+
+                rcfg_cap = resolve_experiment_config(
+                    self.bundle, method, "mipnerf360", scene, rate_point, resolution_mode="hac_1600cap"
+                )
+                self.assertEqual(rcfg_cap["scene_config"]["images"], "images")
+                self.assertEqual(rcfg_cap["scene_config"]["resolution"], -1)
+
+            for scene in indoor_scenes:
+                rcfg_def = resolve_experiment_config(self.bundle, method, "mipnerf360", scene, rate_point)
+                self.assertEqual(rcfg_def["scene_config"]["images"], "images_2")
+                self.assertEqual(rcfg_def["scene_config"]["resolution"], 1)
+                cmd_def = build_train_command(rcfg_def, exp_dir=f"/tmp/exp_{method}_{scene}")
+                self.assertEqual(cmd_def[cmd_def.index("--images") + 1], "images_2")
+                self.assertEqual(cmd_def[cmd_def.index("-r") + 1], "1")
+
+                rcfg_std = resolve_experiment_config(
+                    self.bundle, method, "mipnerf360", scene, rate_point, resolution_mode="standard_3dgs"
+                )
+                self.assertEqual(rcfg_std["scene_config"]["images"], "images_2")
+                self.assertEqual(rcfg_std["scene_config"]["resolution"], 1)
+
+                rcfg_cap = resolve_experiment_config(
+                    self.bundle, method, "mipnerf360", scene, rate_point, resolution_mode="hac_1600cap"
+                )
+                self.assertEqual(rcfg_cap["scene_config"]["images"], "images")
+                self.assertEqual(rcfg_cap["scene_config"]["resolution"], -1)
+
+        # Non-mipnerf360 datasets remain unaffected.
+        rcfg_tnt = resolve_experiment_config(self.bundle, "smol_gs", "tandt", "truck", "smol_base")
+        self.assertEqual(rcfg_tnt["scene_config"]["images"], "images")
+        self.assertEqual(rcfg_tnt["scene_config"]["resolution"], 1)
+        rcfg_db = resolve_experiment_config(self.bundle, "hac_plus", "deep_blending", "drjohnson", "lmbda_0.004")
+        self.assertEqual(rcfg_db["scene_config"]["images"], "images")
+        self.assertEqual(rcfg_db["scene_config"]["resolution"], 1)
 
 
 if __name__ == "__main__":

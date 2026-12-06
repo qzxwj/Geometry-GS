@@ -33,6 +33,7 @@ datasets:
     type: "colmap"
     source_root: "data/mipnerf360"
     scenes: ["bicycle", "garden", "stump", "flowers", "treehill", "room", "counter", "kitchen", "bonsai"]
+    # Dataset-level fallback (used when resolution_mode="hac_1600cap"); per-scene defaults live in scene_overrides.
     images: "images"
     resolution: -1
     white_background: false
@@ -41,38 +42,56 @@ datasets:
     split_rule: "Sorted image_name, idx % 8 == 0 as test (llffhold=8)"
     scene_overrides:
       bicycle:
+        images: "images_4"
+        resolution: 1
         standard_3dgs_images: "images_4"
         standard_3dgs_resolution: 1
       garden:
+        images: "images_4"
+        resolution: 1
         standard_3dgs_images: "images_4"
         standard_3dgs_resolution: 1
       stump:
+        images: "images_4"
+        resolution: 1
         standard_3dgs_images: "images_4"
         standard_3dgs_resolution: 1
       flowers:
+        images: "images_4"
+        resolution: 1
         standard_3dgs_images: "images_4"
         standard_3dgs_resolution: 1
       treehill:
+        images: "images_4"
+        resolution: 1
         standard_3dgs_images: "images_4"
         standard_3dgs_resolution: 1
       room:
+        images: "images_2"
+        resolution: 1
         standard_3dgs_images: "images_2"
         standard_3dgs_resolution: 1
       counter:
+        images: "images_2"
+        resolution: 1
         standard_3dgs_images: "images_2"
         standard_3dgs_resolution: 1
       kitchen:
+        images: "images_2"
+        resolution: 1
         standard_3dgs_images: "images_2"
         standard_3dgs_resolution: 1
       bonsai:
+        images: "images_2"
+        resolution: 1
         standard_3dgs_images: "images_2"
         standard_3dgs_resolution: 1
     provenance_notes: >
-      Paper/code difference: run_shell_mip360.py uses images='images' with default resolution=-1
-      (which caps width at 1600px in utils/camera_utils.py:loadCam), whereas standard 3DGS/Mip-NeRF 360
-      literature often evaluates outdoor scenes at images_4 (1/4) and indoor scenes at images_2 (1/2).
-      Protocol defaults to resolution=-1 + images='images' to match HAC++ run_shell_mip360.py, while
-      recording standard_3dgs_images overrides and requiring both compared methods to use identical resolution settings.
+      Protocol now defaults to standard Mip-NeRF 360 / 3DGS resolution via scene_overrides
+      (outdoor scenes at images_4 with resolution=1; indoor scenes at images_2 with resolution=1).
+      The legacy HAC++ run_shell_mip360.py 1600px-cap setting (images='images', resolution=-1)
+      remains selectable via --resolution-mode hac_1600cap. All compared methods must use
+      identical resolution settings.
 
   nerf_synthetic:
     tier: 2

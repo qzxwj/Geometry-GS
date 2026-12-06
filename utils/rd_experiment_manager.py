@@ -112,17 +112,27 @@ def resolve_scene_settings(
     ds = datasets[dataset_name]
     if scene_name not in ds["scenes"]:
         raise KeyError(f"Unknown scene {scene_name!r} in dataset {dataset_name!r}. Valid: {ds['scenes']}")
-    if resolution_mode not in ("protocol_default", "standard_3dgs"):
+    if resolution_mode not in ("protocol_default", "standard_3dgs", "hac_1600cap"):
         raise ValueError(f"Unsupported resolution_mode {resolution_mode!r}.")
 
     images_dir = str(ds["images"])
     resolution = int(ds["resolution"])
-    if resolution_mode == "standard_3dgs":
-        ov = (ds.get("scene_overrides") or {}).get(scene_name, {})
+    ov = (ds.get("scene_overrides") or {}).get(scene_name, {})
+    if resolution_mode == "protocol_default":
+        if "images" in ov:
+            images_dir = str(ov["images"])
+        if "resolution" in ov:
+            resolution = int(ov["resolution"])
+    elif resolution_mode == "standard_3dgs":
         if "standard_3dgs_images" in ov:
             images_dir = str(ov["standard_3dgs_images"])
+        elif "images" in ov:
+            images_dir = str(ov["images"])
         if "standard_3dgs_resolution" in ov:
             resolution = int(ov["standard_3dgs_resolution"])
+        elif "resolution" in ov:
+            resolution = int(ov["resolution"])
+    # For resolution_mode == "hac_1600cap", keep dataset-level ds["images"] and ds["resolution"].
 
     if images_override is not None:
         images_dir = str(images_override)
@@ -316,6 +326,14 @@ def build_train_command(
                 str(fixed["smol_eval_protocol"]),
             ]
         )
+        if fixed.get("smol_opacity_reg_mode") is not None:
+            cmd.extend(["--smol_opacity_reg_mode", str(fixed["smol_opacity_reg_mode"])])
+        if fixed.get("smol_grad_clip_norm") is not None and float(fixed["smol_grad_clip_norm"]) > 0.0:
+            cmd.extend(["--smol_grad_clip_norm", str(float(fixed["smol_grad_clip_norm"]))])
+        if fixed.get("smol_skip_nonfinite_grad"):
+            cmd.append("--smol_skip_nonfinite_grad")
+        if fixed.get("smol_log_scale_max") is not None:
+            cmd.extend(["--smol_log_scale_max", str(float(fixed["smol_log_scale_max"]))])
         if mc.get("start_checkpoint"):
             cmd.extend(["--start_checkpoint", str(mc["start_checkpoint"])])
 
@@ -829,7 +847,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_plan.add_argument("--rate-points", nargs="+", default=None)
     p_plan.add_argument("--seed", type=int, default=None)
     p_plan.add_argument("--start-checkpoint", default=None)
-    p_plan.add_argument("--resolution-mode", choices=["protocol_default", "standard_3dgs"], default="protocol_default")
+    p_plan.add_argument("--resolution-mode", choices=["protocol_default", "standard_3dgs", "hac_1600cap"], default="protocol_default")
 
     p_run = sub.add_parser("run", help="Prepare and optionally execute a single RD experiment.")
     p_run.add_argument("--method", choices=list(SUPPORTED_METHODS), required=True)
@@ -840,7 +858,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_run.add_argument("--output-root", default=None)
     p_run.add_argument("--start-checkpoint", default=None)
     p_run.add_argument("--target-steps", type=int, default=None)
-    p_run.add_argument("--resolution-mode", choices=["protocol_default", "standard_3dgs"], default="protocol_default")
+    p_run.add_argument("--resolution-mode", choices=["protocol_default", "standard_3dgs", "hac_1600cap"], default="protocol_default")
     p_run.add_argument("--dry-run", action="store_true", default=False)
 
     p_sum = sub.add_parser("summarize", help="Aggregate normalized RD metrics into CSV/JSON.")

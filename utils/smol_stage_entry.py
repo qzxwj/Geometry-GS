@@ -190,7 +190,10 @@ def _git_head() -> Optional[str]:
         return None
 
 
-def _json_ready_log(entry: Dict[str, Any]) -> Dict[str, Any]:
+def _json_ready_log(
+    entry: Dict[str, Any],
+    test_psnr: Optional[float] = None,
+) -> Dict[str, Any]:
     adc = entry["adc_event"]
     losses = entry.get("losses", {})
     return {
@@ -210,12 +213,21 @@ def _json_ready_log(entry: Dict[str, Any]) -> Dict[str, Any]:
         "lambda_q": float(entry["lambda_q"]),
         "total_loss": float(losses["total_loss"]) if "total_loss" in losses else None,
         "recon_loss": float(losses["recon_loss"]) if "recon_loss" in losses else None,
+        "l1_loss": losses.get("l1_loss"),
+        "ssim_loss": losses.get("ssim_loss"),
         "opacity_loss": losses.get("opacity_loss"),
+        "weighted_opacity_loss": losses.get("weighted_opacity_loss"),
         "rate_loss": losses.get("rate_loss"),
         "rate_f": losses.get("rate_f"),
         "rate_s": losses.get("rate_s"),
         "weighted_rate_loss": losses.get("weighted_rate_loss"),
+        "train_psnr": losses.get("train_psnr"),
+        "test_psnr": test_psnr,
         "learning_rate_xyz": float(entry["learning_rates"]["xyz"]),
+        "learning_rates": {k: float(v) for k, v in entry.get("learning_rates", {}).items()},
+        "iter_time_ms": entry.get("iter_time_ms"),
+        "gpu_memory_allocated_mb": entry.get("gpu_memory_allocated_mb"),
+        "gpu_memory_peak_mb": entry.get("gpu_memory_peak_mb"),
         "camera_index": int(entry["camera_index"]),
         "adc_triggered": bool(adc["triggered"]),
         "did_densify": bool(adc["did_densify"]),
@@ -223,9 +235,81 @@ def _json_ready_log(entry: Dict[str, Any]) -> Dict[str, Any]:
         "num_added": int(adc.get("num_added", 0)),
         "num_pruned": int(adc.get("num_pruned", 0)),
         "clamped_log_scales": int(entry.get("clamped_log_scales", 0)),
+        "skipped_nonfinite_grad": bool(entry.get("skipped_nonfinite_grad", False)),
+        "grad_clipped_groups": int(entry.get("grad_clipped_groups", 0)),
         "out_of_bounds_pruned": int(adc.get("prune_stats", {}).get("out_of_bounds_count", 0)),
         "geometry_cache_version": int(entry["geometry_cache_version"]),
     }
+
+
+@torch.no_grad()
+def _evaluate_test_psnr_preserving_rng(
+    trainer: SmolStageTrainer,
+    test_cams: Sequence[Any],
+    pipe: Any,
+    use_prefilter: bool,
+) -> Optional[float]:
+    """Evaluate average test PSNR without altering training RNG states or module modes."""
+    if not test_cams:
+        return None
+    from gaussian_renderer.smol_renderer import render_smol
+    from utils.image_utils import psnr
+    from utils.smol_quantization import prepare_compression_batch
+
+    py_state = random.getstate()
+    np_state = np.random.get_state()
+    torch_cpu_state = torch.get_rng_state()
+    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else []
+
+    was_dec_train = trainer.model.attribute_decoder.training
+    ctx = trainer.model.entropy_context
+    was_ctx_train = ctx.training if ctx is not None else None
+
+    try:
+        trainer.model.attribute_decoder.eval()
+        override_f = None
+        override_s = None
+        if (
+            trainer.global_step > int(trainer.config.schedule.compaction_end)
+            and ctx is not None
+        ):
+            ctx.eval()
+            batch = prepare_compression_batch(
+                model=trainer.model,
+                mode="eval_hard",
+                detach_coords=True,
+                include_eq7_diagnostic=False,
+                compute_stats=False,
+                return_stats=False,
+            )
+            override_f = batch.quantized_feature
+            override_s = batch.effective_scaling_controller
+
+        psnr_vals: List[float] = []
+        for cam in test_cams:
+            pkg = render_smol(
+                viewpoint_camera=cam,
+                pc=trainer.model,
+                pipe=pipe,
+                bg_color=trainer.bg_color,
+                use_prefilter=bool(use_prefilter),
+                override_feature=override_f,
+                override_scaling_controller=override_s,
+                retain_grad=False,
+            )
+            rendered = torch.clamp(pkg["render"], 0.0, 1.0)
+            gt = torch.clamp(cam.original_image.to(rendered.device), 0.0, 1.0)
+            psnr_vals.append(float(psnr(rendered.unsqueeze(0), gt.unsqueeze(0)).mean().item()))
+        return float(sum(psnr_vals) / len(psnr_vals))
+    finally:
+        trainer.model.attribute_decoder.train(was_dec_train)
+        if ctx is not None and was_ctx_train is not None:
+            ctx.train(was_ctx_train)
+        random.setstate(py_state)
+        np.random.set_state(np_state)
+        torch.set_rng_state(torch_cpu_state)
+        if cuda_states:
+            torch.cuda.set_rng_state_all(cuda_states)
 
 
 def build_stage123_model(
@@ -277,6 +361,11 @@ def _trainer_config(
     use_prefilter: bool = True,
     lambda_q: float = 5e-4,
     lambda_opacity: float = 3e-7,
+    opacity_detach_shared_mlps: bool = False,
+    opacity_reg_mode: str = "full",
+    grad_clip_norm: float = 0.0,
+    skip_nonfinite_grad: bool = False,
+    log_scale_max: float = 5.0,
 ) -> SmolTrainerConfig:
     radius = float(scene_radius)
     if not math.isfinite(radius) or radius <= 0.0:
@@ -307,7 +396,8 @@ def _trainer_config(
             lambda_opacity=schedule.lambda_opacity,
             chunk_size=int(opacity_chunk_size),
             use_checkpoint=bool(opacity_use_checkpoint),
-            mode="full",
+            mode=str(opacity_reg_mode),
+            detach_shared_mlps=bool(opacity_detach_shared_mlps),
         ),
         use_prefilter=bool(use_prefilter),
         grad_space="viewspace",
@@ -315,7 +405,9 @@ def _trainer_config(
         seed=int(seed),
         require_octree_pe=True,
         log_scale_min=-12.0,
-        log_scale_max=5.0,
+        log_scale_max=float(log_scale_max),
+        grad_clip_norm=float(grad_clip_norm),
+        skip_nonfinite_grad=bool(skip_nonfinite_grad),
     )
 
 
@@ -418,9 +510,18 @@ def run_smol_stage_training(
     seed = int(cli_args.smol_seed)
     target_steps = int(cli_args.smol_target_steps)
     log_interval = int(cli_args.smol_log_interval)
+    eval_interval = int(getattr(cli_args, "smol_eval_interval", 0))
     ckpt_interval = int(cli_args.smol_checkpoint_interval)
     opacity_chunk = int(cli_args.smol_opacity_chunk_size)
     opacity_ckpt = bool(cli_args.smol_opacity_use_checkpoint)
+    opacity_reg_mode = str(getattr(cli_args, "smol_opacity_reg_mode", "full"))
+    opacity_detach_shared = bool(getattr(cli_args, "smol_opacity_reg_detach_shared_mlps", False))
+    grad_clip_norm = float(getattr(cli_args, "smol_grad_clip_norm", 0.0))
+    skip_nonfinite_grad = bool(getattr(cli_args, "smol_skip_nonfinite_grad", False))
+    explicit_log_scale_max = getattr(cli_args, "smol_log_scale_max", None)
+    effective_log_scale_max = (
+        5.0 if explicit_log_scale_max is None else float(explicit_log_scale_max)
+    )
     use_prefilter = not bool(getattr(cli_args, "smol_disable_prefilter", False))
     lambda_opacity = float(getattr(cli_args, "smol_lambda_opacity", 3e-7))
     lambda_q = float(getattr(cli_args, "smol_lambda_q", 5e-4))
@@ -468,6 +569,11 @@ def run_smol_stage_training(
         use_prefilter=use_prefilter,
         lambda_q=lambda_q,
         lambda_opacity=lambda_opacity,
+        opacity_detach_shared_mlps=opacity_detach_shared,
+        opacity_reg_mode=opacity_reg_mode,
+        grad_clip_norm=grad_clip_norm,
+        skip_nonfinite_grad=skip_nonfinite_grad,
+        log_scale_max=effective_log_scale_max,
     )
     assert_smol_target_steps(target_steps, config.schedule)
     enable_full_compression = target_steps > int(config.schedule.compaction_end)
@@ -488,7 +594,9 @@ def run_smol_stage_training(
 
     logger.info(
         "Smol training entry: target_steps=%d, compaction_end=%d, coord_end=%d, seed=%d, "
-        "lambda_opacity=%.6g, lambda_q=%.6g, mlp_dtype=%s, dedup_policy=%s, prefilter=%s",
+        "lambda_opacity=%.6g, lambda_q=%.6g, mlp_dtype=%s, dedup_policy=%s, prefilter=%s, "
+        "opacity_reg_mode=%s, opacity_detach_shared_mlps=%s, grad_clip_norm=%.4g, "
+        "skip_nonfinite_grad=%s, log_scale_max=%.3f",
         target_steps,
         config.schedule.compaction_end,
         config.schedule.coordinate_compression_end,
@@ -498,6 +606,11 @@ def run_smol_stage_training(
         mlp_dtype,
         dedup_policy,
         use_prefilter,
+        opacity_reg_mode,
+        opacity_detach_shared,
+        grad_clip_norm,
+        skip_nonfinite_grad,
+        effective_log_scale_max,
     )
     logger.info(
         "Cameras: train=%d test=%d, resolution=%s, white_background=%s, scene_radius=%.6f, scene_center=%s",
@@ -556,13 +669,31 @@ def run_smol_stage_training(
         if os.path.isfile(prior_manifest_path):
             with open(prior_manifest_path, "r", encoding="utf-8") as handle:
                 prior_manifest = json.load(handle)
-            _check_resume_manifest(prior_manifest, dataset, seed, positional_encoding, config)
+            _check_resume_manifest(
+                prior_manifest,
+                dataset,
+                seed,
+                positional_encoding,
+                config,
+                allow_log_scale_max_override=(explicit_log_scale_max is not None),
+            )
             if os.path.abspath(prior_manifest.get("model_path", "")) == os.path.abspath(model_path):
                 prior_elapsed = float(prior_manifest.get("elapsed_sec", 0.0))
         restored = trainer.load_checkpoint(
             resumed_from,
             override_lambda_q=(lambda_q if enable_full_compression else None),
         )
+        if explicit_log_scale_max is not None:
+            trainer.config.log_scale_max = float(effective_log_scale_max)
+            n_clamped_resume = trainer.model.project_log_scaling_controller(
+                min_log=float(trainer.config.log_scale_min),
+                max_log=float(trainer.config.log_scale_max),
+            )
+            logger.info(
+                "Applied log_scale_max override %.3f after resume (clamped %d elements).",
+                float(trainer.config.log_scale_max),
+                n_clamped_resume,
+            )
         logger.info(
             "Restored Smol checkpoint %s at global_step=%d (lambda_q=%.6g)",
             resumed_from,
@@ -643,6 +774,7 @@ def run_smol_stage_training(
         _write_json(progress_path, payload)
 
     json_manifest_start = int(trainer.global_step)
+    skipped_nonfinite_steps = 0
     last_entry: Optional[Dict[str, Any]] = None
     last_logged_entry: Optional[Dict[str, Any]] = None
     try:
@@ -673,6 +805,8 @@ def run_smol_stage_training(
                 )
             )
             entry = trainer.run_single_iteration(collect_compression_metrics=collect_comp)
+            if entry.get("skipped_nonfinite_grad"):
+                skipped_nonfinite_steps += 1
             last_entry = entry
             losses = entry["losses"]
             step = int(entry["global_step"])
@@ -682,8 +816,27 @@ def run_smol_stage_training(
                     raise RuntimeError(
                         f"Non-finite total_loss at global_step={step}: {loss_value}"
                     )
+                test_psnr_val: Optional[float] = None
+                if (
+                    eval_interval > 0
+                    and len(test_cams) > 0
+                    and (step % eval_interval == 0 or step in milestones)
+                ):
+                    test_psnr_val = _evaluate_test_psnr_preserving_rng(
+                        trainer=trainer,
+                        test_cams=test_cams,
+                        pipe=pipe,
+                        use_prefilter=bool(config.use_prefilter),
+                    )
+                    logger.info(
+                        "step %d/%d [EVAL] test_psnr=%.4f dB (%d views)",
+                        step,
+                        target_steps,
+                        test_psnr_val,
+                        len(test_cams),
+                    )
                 last_logged_entry = entry
-                record = _json_ready_log(entry)
+                record = _json_ready_log(entry, test_psnr=test_psnr_val)
                 assert log_handle is not None
                 log_handle.write(json.dumps(record, sort_keys=True) + "\n")
             should_log = (
@@ -756,9 +909,14 @@ def run_smol_stage_training(
             "use_prefilter": bool(config.use_prefilter),
             "opacity_use_checkpoint": bool(opacity_ckpt),
             "opacity_chunk_size": int(opacity_chunk),
+            "opacity_reg_mode": opacity_reg_mode,
+            "opacity_reg_detach_shared_mlps": bool(opacity_detach_shared),
             "invisible_steps_threshold": int(config.prune.invisible_steps_threshold),
             "log_scale_min": float(config.log_scale_min),
-            "log_scale_max": float(config.log_scale_max),
+            "log_scale_max": float(trainer.config.log_scale_max),
+            "grad_clip_norm": float(grad_clip_norm),
+            "skip_nonfinite_grad": bool(skip_nonfinite_grad),
+            "skipped_nonfinite_grad_steps": int(skipped_nonfinite_steps),
             "max_sampling_scale": (
                 None
                 if config.densify.max_sampling_scale is None
@@ -869,6 +1027,7 @@ def _check_resume_manifest(
     seed: int,
     positional_encoding: str,
     config: Optional[SmolTrainerConfig] = None,
+    allow_log_scale_max_override: bool = False,
 ) -> None:
     scene = os.path.abspath(manifest["scene"])
     if scene != os.path.abspath(dataset.source_path):
@@ -901,6 +1060,8 @@ def _check_resume_manifest(
             ("max_sampling_scale", config.densify.max_sampling_scale),
             ("max_distance_from_center", config.prune.max_distance_from_center),
         ):
+            if key == "log_scale_max" and allow_log_scale_max_override:
+                continue
             if key not in manifest:
                 continue
             saved_val = manifest[key]

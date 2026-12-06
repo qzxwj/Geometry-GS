@@ -864,6 +864,7 @@ class SmolOpacityRegularizationConfig:
     chunk_size: Optional[int] = 262144
     use_checkpoint: bool = False
     mode: str = "full"
+    detach_shared_mlps: bool = False
 
     def __post_init__(self) -> None:
         if self.lambda_opacity < 0.0:

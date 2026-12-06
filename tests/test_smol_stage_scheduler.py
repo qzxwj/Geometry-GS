@@ -215,6 +215,118 @@ class TestSmolStageSchedulerBoundaries(unittest.TestCase):
         self.assertTrue(math.isclose(lrs_restored["xyz"], lrs_after_append["xyz"], rel_tol=1e-7))
         self.assertTrue(math.isclose(lrs_restored["mlp_opacity"], lrs_after_append["mlp_opacity"], rel_tol=1e-7))
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for SmolStageTrainer guard test")
+    def test_skip_nonfinite_grad_and_grad_clip_norm(self) -> None:
+        import warnings
+        from unittest.mock import patch
+        from arguments import PipelineParams
+        from scene.cameras import Camera
+        from utils.smol_scheduler import SmolStageTrainer, SmolTrainerConfig
+
+        parser = argparse.ArgumentParser()
+        pipe = PipelineParams(parser).extract(argparse.Namespace())
+        cam = Camera(
+            colmap_id=0,
+            R=np.eye(3, dtype=np.float32),
+            T=np.array([0.0, 0.0, 4.0], dtype=np.float32),
+            FoVx=0.9,
+            FoVy=0.9,
+            image=torch.full((3, 32, 32), 0.3, dtype=torch.float32),
+            gt_alpha_mask=None,
+            image_name="guard_cam",
+            uid=0,
+            data_device="cuda",
+        )
+        points = np.array(
+            [[-0.2, -0.2, 0.0], [0.2, -0.2, 0.1], [0.0, 0.2, -0.1]],
+            dtype=np.float32,
+        )
+        pcd = BasicPointCloud(
+            points=points,
+            colors=np.full((3, 3), 0.5, dtype=np.float32),
+            normals=np.zeros((3, 3), dtype=np.float32),
+        )
+
+        # 1. skip_nonfinite_grad=True skips optimizer.step() on NaN grad without polluting exp_avg_sq.
+        model1 = SmolGaussianModel(feat_dim=8, positional_encoding="octree", device="cuda")
+        model1.create_from_pcd(pcd, spatial_lr_scale=4.0)
+        model1.training_setup(_make_opt_args())
+        trainer1 = SmolStageTrainer(
+            model1,
+            [cam],
+            pipe,
+            SmolTrainerConfig(skip_nonfinite_grad=True),
+        )
+        trainer1.run_single_iteration(collect_compression_metrics=False)
+        pre_feat = model1._feature.detach().clone()
+
+        orig_compute_loss = None
+        import utils.smol_scheduler as smol_sched_mod
+
+        orig_compute_loss = smol_sched_mod.compute_smol_training_loss
+
+        def _nan_loss(*args, **kwargs):
+            out = orig_compute_loss(*args, **kwargs)
+            # Inject a NaN gradient via a zero-value leaf hook after backward starts.
+            def _inject_nan(grad):
+                bad = grad.clone()
+                bad[0, 0] = float("nan")
+                return bad
+
+            model1._feature.register_hook(_inject_nan)
+            return out
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with patch.object(smol_sched_mod, "compute_smol_training_loss", side_effect=_nan_loss):
+                entry = trainer1.run_single_iteration(collect_compression_metrics=False)
+
+        self.assertTrue(entry["skipped_nonfinite_grad"])
+        self.assertTrue(any("NONFINITE_GRAD_SKIP" in str(w.message) for w in caught))
+        self.assertTrue(torch.equal(model1._feature.detach(), pre_feat))
+        model1.validate_dynamic_state(check_optimizer=True)
+
+        # 2. grad_clip_norm=2.0 clips large spikes per group to <= 2.0 while sparing small groups.
+        model2 = SmolGaussianModel(feat_dim=8, positional_encoding="octree", device="cuda")
+        model2.create_from_pcd(pcd, spatial_lr_scale=4.0)
+        model2.training_setup(_make_opt_args())
+        trainer2 = SmolStageTrainer(
+            model2,
+            [cam],
+            pipe,
+            SmolTrainerConfig(grad_clip_norm=2.0, skip_nonfinite_grad=True),
+        )
+        captured_norms = {}
+        orig_step = model2.optimizer.step
+
+        def _spy_step(*args, **kwargs):
+            for g in model2.optimizer.param_groups:
+                sq = 0.0
+                for p in g["params"]:
+                    if p.grad is not None:
+                        sq += float(p.grad.detach().float().norm().item()) ** 2
+                captured_norms[g["name"]] = math.sqrt(sq)
+            return orig_step(*args, **kwargs)
+
+        model2.optimizer.step = _spy_step
+
+        def _spike_loss(*args, **kwargs):
+            out = orig_compute_loss(*args, **kwargs)
+
+            def _inject_spike(grad):
+                return grad + 1e4
+
+            model2._scaling_controller.register_hook(_inject_spike)
+            return out
+
+        with patch.object(smol_sched_mod, "compute_smol_training_loss", side_effect=_spike_loss):
+            entry2 = trainer2.run_single_iteration(collect_compression_metrics=False)
+
+        self.assertFalse(entry2["skipped_nonfinite_grad"])
+        self.assertGreaterEqual(entry2["grad_clipped_groups"], 1)
+        self.assertLessEqual(captured_norms["scaling_controller"], 2.0 + 1e-4)
+        self.assertLess(captured_norms["mlp_color"], 2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

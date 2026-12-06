@@ -356,6 +356,140 @@ class TestSmolOpacityRegularization(unittest.TestCase):
             self.assertTrue(torch.allclose(p.grad, gr, atol=1e-3, rtol=1e-4))
         self.assertLessEqual(mem_ckpt, mem_full)
 
+    def test_f_trainer_detach_shared_mlps_for_opacity_reg(self) -> None:
+        from unittest.mock import patch
+        from utils.smol_adc import SmolDensificationConfig, SmolPruningConfig
+        from utils.smol_scheduler import (
+            SmolStageScheduleConfig,
+            SmolStageTrainer,
+            SmolTrainerConfig,
+        )
+        import utils.smol_scheduler as smol_sched_mod
+
+        points = np.array(
+            [
+                [-0.2, -0.2, 0.0],
+                [0.2, -0.2, 0.1],
+                [-0.1, 0.2, -0.1],
+                [0.2, 0.2, 0.0],
+                [-1.0, 0.0, -30.0],
+                [1.0, 0.5, -32.0],
+            ],
+            dtype=np.float32,
+        )
+        cam = _make_camera()
+        pipe = _make_pipe()
+        sched = SmolStageScheduleConfig(
+            warmup_end=1,
+            densification_end=2,
+            compaction_end=10,
+            feature_compression_end=12,
+            coordinate_compression_end=14,
+            densify_interval=5,
+            prune_interval=5,
+            lambda_ssim=0.2,
+            lambda_opacity=3e-7,
+            lambda_q=5e-4,
+            lr_decay_max_steps=100,
+        )
+
+        torch.manual_seed(123)
+        torch.cuda.manual_seed_all(123)
+        model = _build_model(points, positional_encoding="octree")
+        cfg = SmolTrainerConfig(
+            schedule=sched,
+            densify=SmolDensificationConfig(min_grad_observations=1),
+            prune=SmolPruningConfig(invisible_steps_threshold=10),
+            opacity_reg=SmolOpacityRegularizationConfig(
+                lambda_opacity=3e-7,
+                chunk_size=4,
+                use_checkpoint=True,
+                mode="full",
+                detach_shared_mlps=True,
+            ),
+            use_prefilter=True,
+            require_octree_pe=True,
+        )
+        trainer = SmolStageTrainer(model, [cam], pipe, cfg)
+        # Advance step 0 (WARMUP) and step 1 (DENSIFICATION) without triggering ADC (interval=5).
+        trainer.run_single_iteration(collect_compression_metrics=False)
+        trainer.run_single_iteration(collect_compression_metrics=False)
+
+        # Snapshot state right before COMPACTION step 2 for standalone reference check.
+        ref_xyz_snap = model._xyz.detach().clone()
+        ref_feature_snap = model._feature.detach().clone()
+        ref_s_snap = model._scaling_controller.detach().clone()
+        ref_dec_state = {k: v.detach().clone() for k, v in model.attribute_decoder.state_dict().items()}
+
+        pre_grads = {}
+        post_grads = {}
+        orig_compute_opa = smol_sched_mod.compute_opacity_regularization
+        orig_step = model.optimizer.step
+
+        def _spy_compute_opa(*args, **kwargs):
+            # Runs strictly after recon_loss.backward() and before L_o.backward().
+            pre_grads["mlp_opacity"] = [
+                p.grad.detach().clone() for p in model.mlp_opacity.parameters()
+            ]
+            pre_grads["mlp_oct"] = [
+                p.grad.detach().clone() for p in model.mlp_oct.parameters()
+            ]
+            pre_grads["feature"] = model._feature.grad.detach().clone()
+            for p in model.mlp_opacity.parameters():
+                self.assertFalse(p.requires_grad)
+            for p in model.mlp_oct.parameters():
+                self.assertFalse(p.requires_grad)
+            return orig_compute_opa(*args, **kwargs)
+
+        def _wrapped_step(*args, **kwargs):
+            # Runs strictly after L_o.backward().
+            post_grads["mlp_opacity"] = [
+                p.grad.detach().clone() for p in model.mlp_opacity.parameters()
+            ]
+            post_grads["mlp_oct"] = [
+                p.grad.detach().clone() for p in model.mlp_oct.parameters()
+            ]
+            post_grads["feature"] = model._feature.grad.detach().clone()
+            return orig_step(*args, **kwargs)
+
+        model.optimizer.step = _wrapped_step
+        with patch.object(smol_sched_mod, "compute_opacity_regularization", side_effect=_spy_compute_opa):
+            entry = trainer.run_single_iteration(collect_compression_metrics=True)
+
+        for mod in (model.mlp_opacity, model.mlp_oct):
+            for p in mod.parameters():
+                self.assertTrue(p.requires_grad)
+
+        self.assertEqual(entry["current_stage"], "COMPACTION")
+        self.assertGreater(float(entry["losses"]["weighted_opacity_loss"]), 0.0)
+
+        for g_post, g_pre in zip(post_grads["mlp_opacity"], pre_grads["mlp_opacity"]):
+            self.assertEqual(float((g_post - g_pre).abs().max().item()), 0.0)
+        for g_post, g_pre in zip(post_grads["mlp_oct"], pre_grads["mlp_oct"]):
+            self.assertEqual(float((g_post - g_pre).abs().max().item()), 0.0)
+
+        # Standalone full Eq. (8) opacity loss on identical step-2 pre-step state must equal feature delta.
+        ref_model = _build_model(points, positional_encoding="octree")
+        with torch.no_grad():
+            ref_model._xyz.copy_(ref_xyz_snap)
+            ref_model._feature.copy_(ref_feature_snap)
+            ref_model._scaling_controller.copy_(ref_s_snap)
+        ref_model.attribute_decoder.load_state_dict(ref_dec_state)
+        ref_model.update_aabb()
+        ref_model.optimizer.zero_grad(set_to_none=True)
+        opa_out = compute_opacity_regularization(
+            ref_model,
+            cam,
+            render_pkg=None,
+            config=SmolOpacityRegularizationConfig(
+                lambda_opacity=3e-7, chunk_size=4, use_checkpoint=True, mode="full"
+            ),
+        )
+        opa_out["weighted_opacity_loss"].backward()
+        feat_delta = post_grads["feature"] - pre_grads["feature"]
+        self.assertTrue(torch.allclose(feat_delta, ref_model._feature.grad, atol=1e-7, rtol=1e-5))
+        self.assertGreater(float(feat_delta.abs().max().item()), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
