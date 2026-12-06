@@ -583,6 +583,15 @@ if __name__ == "__main__":
     parser.add_argument("--log2_2D", type=int, default = 15)
     parser.add_argument("--n_features", type=int, default = 4)
     parser.add_argument("--lmbda", type=float, default = 0.001)
+    parser.add_argument("--smol_target_steps", type=int, default=20_000,
+                        help="Stop Smol Stage 1-3 at this completed step. Values above 20000 are rejected.")
+    parser.add_argument("--smol_checkpoint_interval", type=int, default=1000)
+    parser.add_argument("--smol_log_interval", type=int, default=50)
+    parser.add_argument("--smol_seed", type=int, default=0)
+    parser.add_argument("--smol_opacity_chunk_size", type=int, default=262144)
+    parser.add_argument("--smol_opacity_use_checkpoint", action="store_true", default=False)
+    parser.add_argument("--smol_disable_prefilter", action="store_true", default=False,
+                        help="Disable conservative frustum prefiltering during Smol Stage 1-3.")
     args = parser.parse_args(sys.argv[1:])
     args.save_iterations.append(args.iterations)
 
@@ -600,6 +609,32 @@ if __name__ == "__main__":
         os.environ['CUDA_VISIBLE_DEVICES'] = str(args.gpu)
         os.system("echo $CUDA_VISIBLE_DEVICES")
         logger.info(f'using GPU {args.gpu}')
+
+    representation = str(getattr(args, "representation", "hac")).lower()
+    if representation not in ("hac", "smol"):
+        raise ValueError(f"Unsupported representation {args.representation!r}. Expected 'hac' or 'smol'.")
+    if representation == "smol":
+        safe_state(args.quiet)
+        torch.autograd.set_detect_anomaly(args.detect_anomaly)
+        if int(args.iterations) != 30_000:
+            logger.warning(
+                "--iterations=%d is ignored by Smol Stage 1-3; --smol_target_steps=%d controls stopping.",
+                int(args.iterations),
+                int(args.smol_target_steps),
+            )
+        from utils.smol_stage_entry import run_smol_stage_training
+        final_ckpt = run_smol_stage_training(
+            cli_args=args,
+            dataset=lp.extract(args),
+            opt=op.extract(args),
+            pipe=pp.extract(args),
+            logger=logger,
+        )
+        logger.info("Smol Stage 1-3 training complete: %s", final_ckpt)
+        logger.info("Feature compression was not started.")
+        for handler in logger.handlers:
+            handler.flush()
+        sys.exit(0)
 
     '''try:
         saveRuntimeCode(os.path.join(args.model_path, 'backup'))

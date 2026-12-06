@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import random
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -14,6 +15,7 @@ import torch
 
 from gaussian_renderer.smol_renderer import render_smol
 from scene.smol_gaussian_model import SmolGaussianModel, normalize_pos_encoding_mode
+from utils.image_utils import psnr
 from utils.smol_adc import (
     SmolDensificationConfig,
     SmolLossConfig,
@@ -162,17 +164,43 @@ class SmolCompressionHooks:
     def supports_coordinate_compression(self) -> bool:
         return False
 
+    def on_enter_feature_compression(
+        self,
+        model: SmolGaussianModel,
+        global_step: int,
+    ) -> Dict[str, Any]:
+        return {}
+
+    def prepare_feature_compression_step(
+        self,
+        model: SmolGaussianModel,
+        global_step: int,
+        generator: Optional[torch.Generator] = None,
+        compute_stats: bool = True,
+    ) -> Any:
+        raise NotImplementedError(
+            "Stage 4 (FEATURE_COMPRESSION) attribute quantization and NLL loss "
+            "are reserved for Step 6 and not yet implemented."
+        )
+
     def compute_feature_rate_loss(
         self,
         model: SmolGaussianModel,
         render_pkg: Dict[str, Any],
         global_step: int,
         lambda_q: float,
+        compression_batch: Any = None,
     ) -> Dict[str, Any]:
         raise NotImplementedError(
             "Stage 4 (FEATURE_COMPRESSION) attribute quantization and NLL loss "
             "are reserved for Step 6 and not yet implemented."
         )
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {}
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        return None
 
     def prepare_coordinate_compression(
         self,
@@ -184,12 +212,32 @@ class SmolCompressionHooks:
             "is reserved for Step 6 and not yet implemented."
         )
 
+    def on_enter_coordinate_compression(
+        self,
+        model: SmolGaussianModel,
+        global_step: int,
+    ) -> Dict[str, Any]:
+        return {}
+
+    def prepare_coordinate_compression_step(
+        self,
+        model: SmolGaussianModel,
+        global_step: int,
+        generator: Optional[torch.Generator] = None,
+        compute_stats: bool = True,
+    ) -> Any:
+        raise NotImplementedError(
+            "Stage 5 (COORDINATE_COMPRESSION) Step 4 Octree Codec training integration "
+            "is reserved for Step 6 and not yet implemented."
+        )
+
     def compute_coordinate_rate_loss(
         self,
         model: SmolGaussianModel,
         render_pkg: Dict[str, Any],
         global_step: int,
         lambda_q: float,
+        compression_batch: Any = None,
     ) -> Dict[str, Any]:
         raise NotImplementedError(
             "Stage 5 (COORDINATE_COMPRESSION) joint geometry & NLL rate loss "
@@ -574,6 +622,11 @@ class SmolTrainerConfig:
     bg_color: Tuple[float, float, float] = (0.0, 0.0, 0.0)
     seed: int = 0
     require_octree_pe: bool = True
+    # Project log-space scaling controllers after each step. Generous FP32 exp() tail
+    # guard: exp(5.0) ~= 148.4 preserves >99.98% of unbounded outdoor splats while
+    # preventing runaway overflow.
+    log_scale_min: float = -12.0
+    log_scale_max: float = 5.0
 
 
 class SmolStageTrainer:
@@ -619,16 +672,51 @@ class SmolStageTrainer:
         self.densify_generator = torch.Generator(device=model.device).manual_seed(
             self.config.seed + 2026
         )
+        self.quant_generator = torch.Generator(device=model.device).manual_seed(
+            self.config.seed + 6067
+        )
         self.bg_color = torch.tensor(
             self.config.bg_color, dtype=torch.float32, device=model.device
         )
         self.global_step: int = 0
         self.history: List[Dict[str, Any]] = []
 
+    def ensure_feature_compression_initialized(self) -> Dict[str, Any]:
+        """Validate Stage 4 hook availability and ensure Hash Grid + MLP_h are attached."""
+        decision = self.scheduler.validate_step_runnable(self.global_step)
+        if decision.stage != SmolTrainingStage.FEATURE_COMPRESSION:
+            raise RuntimeError(
+                f"Expected FEATURE_COMPRESSION stage at global_step={self.global_step}, "
+                f"got {decision.stage_name}."
+            )
+        return self.scheduler.compression_hooks.on_enter_feature_compression(
+            self.model, self.global_step
+        )
+
+    def ensure_coordinate_compression_initialized(self) -> Dict[str, Any]:
+        """Validate Stage 5 hook availability and commit coordinate quantization idempotently."""
+        decision = self.scheduler.validate_step_runnable(self.global_step)
+        if decision.stage != SmolTrainingStage.COORDINATE_COMPRESSION:
+            raise RuntimeError(
+                f"Expected COORDINATE_COMPRESSION stage at global_step={self.global_step}, "
+                f"got {decision.stage_name}."
+            )
+        return self.scheduler.compression_hooks.on_enter_coordinate_compression(
+            self.model, self.global_step
+        )
+
     def _handle_stage_transition(self, decision: SmolStageDecision) -> bool:
         """Perform clean stage-entry initialization once per stage boundary."""
         is_new_entry = self.scheduler.record_stage_entry_if_new(decision)
         if not is_new_entry:
+            if decision.stage == SmolTrainingStage.FEATURE_COMPRESSION:
+                self.scheduler.compression_hooks.on_enter_feature_compression(
+                    self.model, decision.global_step
+                )
+            elif decision.stage == SmolTrainingStage.COORDINATE_COMPRESSION:
+                self.scheduler.compression_hooks.on_enter_coordinate_compression(
+                    self.model, decision.global_step
+                )
             return False
 
         if decision.stage == SmolTrainingStage.WARMUP:
@@ -649,10 +737,34 @@ class SmolStageTrainer:
                 reset_visibility_window=False,
             )
             self.scheduler.window_start_step = int(decision.global_step)
+        elif decision.stage == SmolTrainingStage.FEATURE_COMPRESSION:
+            self.scheduler.compression_hooks.on_enter_feature_compression(
+                self.model, decision.global_step
+            )
+            self.scheduler.window_start_step = int(decision.global_step)
+        elif decision.stage == SmolTrainingStage.COORDINATE_COMPRESSION:
+            self.scheduler.compression_hooks.on_enter_coordinate_compression(
+                self.model, decision.global_step
+            )
+            self.scheduler.window_start_step = int(decision.global_step)
         return True
 
-    def run_single_iteration(self) -> Dict[str, Any]:
+    @staticmethod
+    def _module_grad_norm(module: Optional[torch.nn.Module]) -> Optional[float]:
+        if module is None:
+            return None
+        total_sq = 0.0
+        found = False
+        for param in module.parameters():
+            if param.grad is not None:
+                found = True
+                g = float(param.grad.detach().float().norm().item())
+                total_sq += g * g
+        return float(math.sqrt(total_sq)) if found else 0.0
+
+    def run_single_iteration(self, collect_compression_metrics: bool = True) -> Dict[str, Any]:
         """Execute one iteration strictly following safe ordering A -> L."""
+        t_iter0 = time.perf_counter()
         cfg = self.config
         sched_cfg = cfg.schedule
 
@@ -661,14 +773,40 @@ class SmolStageTrainer:
         decision = self.scheduler.validate_step_runnable(step_idx)
         entered_new_stage = self._handle_stage_transition(decision)
 
-        # B. Update learning rates via global Eq. (9) over 30k horizon (never per-stage reset).
+        # B. Update learning rates via global Eq. (9) over 30k horizon (local clock for hash/mlp_h).
         lrs = self.model.update_learning_rate(step_idx)
 
         # C. Sample next training camera.
         cam_idx = self.camera_sampler.next_index()
         cam = self.train_cameras[cam_idx]
 
-        # D. Forward render with stage-appropriate retain_grad / octree_code reuse.
+        # D. Forward render (using quantized feature & log-scale proxies when in Stage 4 or Stage 5).
+        compression_active = (
+            decision.enable_feature_compression or decision.enable_coordinate_compression
+        )
+        comp_batch = None
+        if decision.enable_coordinate_compression:
+            comp_batch = self.scheduler.compression_hooks.prepare_coordinate_compression_step(
+                self.model,
+                step_idx,
+                generator=self.quant_generator,
+                compute_stats=collect_compression_metrics,
+            )
+            override_feature = comp_batch.quantized_feature
+            override_scaling = comp_batch.effective_scaling_controller
+        elif decision.enable_feature_compression:
+            comp_batch = self.scheduler.compression_hooks.prepare_feature_compression_step(
+                self.model,
+                step_idx,
+                generator=self.quant_generator,
+                compute_stats=collect_compression_metrics,
+            )
+            override_feature = comp_batch.quantized_feature
+            override_scaling = comp_batch.effective_scaling_controller
+        else:
+            override_feature = None
+            override_scaling = None
+
         need_octree_reuse = decision.enable_opacity_reg and (
             normalize_pos_encoding_mode(self.model.pos_encoding_mode) == "octree_code"
         )
@@ -680,9 +818,11 @@ class SmolStageTrainer:
             use_prefilter=cfg.use_prefilter,
             retain_grad=decision.retain_grad,
             return_octree_code=need_octree_reuse,
+            override_feature=override_feature,
+            override_scaling_controller=override_scaling,
         )
 
-        # E. Compute stage-specific loss (never feed empty/fake NLL loss).
+        # E. Compute stage-specific loss.
         effective_opa_cfg = SmolOpacityRegularizationConfig(
             lambda_opacity=decision.lambda_opacity,
             chunk_size=cfg.opacity_reg.chunk_size,
@@ -704,8 +844,37 @@ class SmolStageTrainer:
             config=loss_cfg,
         )
 
+        rate_info: Optional[Dict[str, Any]] = None
+        if decision.enable_coordinate_compression:
+            rate_info = self.scheduler.compression_hooks.compute_coordinate_rate_loss(
+                model=self.model,
+                render_pkg=render_pkg,
+                global_step=step_idx,
+                lambda_q=decision.lambda_q,
+                compression_batch=comp_batch,
+            )
+            total_loss = loss_dict["recon_loss"] + rate_info["weighted_rate_loss"]
+        elif decision.enable_feature_compression:
+            rate_info = self.scheduler.compression_hooks.compute_feature_rate_loss(
+                model=self.model,
+                render_pkg=render_pkg,
+                global_step=step_idx,
+                lambda_q=decision.lambda_q,
+                compression_batch=comp_batch,
+            )
+            total_loss = loss_dict["recon_loss"] + rate_info["weighted_rate_loss"]
+        else:
+            total_loss = loss_dict["total_loss"]
+
         # F. Backward pass.
-        loss_dict["total_loss"].backward()
+        total_loss.backward()
+
+        hash_grad_norm: Optional[float] = None
+        mlp_h_grad_norm: Optional[float] = None
+        if compression_active and collect_compression_metrics:
+            ctx = self.model.entropy_context
+            hash_grad_norm = self._module_grad_norm(ctx.hash_grid if ctx is not None else None)
+            mlp_h_grad_norm = self._module_grad_norm(ctx.mlp_h if ctx is not None else None)
 
         # G. Collect ADC statistics before optimizer step & zero_grad.
         if decision.collect_grad or decision.collect_opacity:
@@ -722,24 +891,88 @@ class SmolStageTrainer:
 
         # I. Clear grads & drop autograd graph references BEFORE structural mutations.
         self.model.optimizer.zero_grad(set_to_none=True)
-        loss_scalars = {
-            "total_loss": float(loss_dict["total_loss"].item()),
-            "recon_loss": float(loss_dict["recon_loss"].item()),
-            "l1_loss": float(loss_dict["l1_loss"].item()),
-            "ssim": float(loss_dict["ssim"].item()),
-            "ssim_loss": float(loss_dict["ssim_loss"].item()),
-            "opacity_loss": (
-                float(loss_dict["opacity_loss"].item())
-                if loss_dict["opacity_loss"] is not None
-                else None
-            ),
-            "weighted_opacity_loss": (
-                float(loss_dict["weighted_opacity_loss"].item())
-                if loss_dict["weighted_opacity_loss"] is not None
-                else None
-            ),
-        }
-        del loss_dict, render_pkg
+        n_clamped_scales = self.model.project_log_scaling_controller(
+            min_log=float(cfg.log_scale_min),
+            max_log=float(cfg.log_scale_max),
+        )
+
+        train_psnr_val: Optional[float] = None
+        if collect_compression_metrics:
+            with torch.no_grad():
+                r_clamped = torch.clamp(render_pkg["render"], 0.0, 1.0)
+                g_clamped = torch.clamp(gt_img, 0.0, 1.0)
+                train_psnr_val = float(
+                    psnr(r_clamped.unsqueeze(0), g_clamped.unsqueeze(0)).mean().item()
+                )
+
+        if compression_active and not collect_compression_metrics:
+            loss_scalars: Dict[str, Any] = {
+                "rate_unit": "bits/splat",
+            }
+        else:
+            loss_scalars = {
+                "total_loss": float(total_loss.detach().item()),
+                "recon_loss": float(loss_dict["recon_loss"].detach().item()),
+                "l1_loss": float(loss_dict["l1_loss"].detach().item()),
+                "ssim": float(loss_dict["ssim"].detach().item()),
+                "ssim_loss": float(loss_dict["ssim_loss"].detach().item()),
+                "train_psnr": train_psnr_val,
+                "opacity_loss": (
+                    float(loss_dict["opacity_loss"].detach().item())
+                    if loss_dict["opacity_loss"] is not None
+                    else None
+                ),
+                "weighted_opacity_loss": (
+                    float(loss_dict["weighted_opacity_loss"].detach().item())
+                    if loss_dict["weighted_opacity_loss"] is not None
+                    else None
+                ),
+                "rate_f": (
+                    float(rate_info["rate_f"].detach().item())
+                    if rate_info is not None
+                    else None
+                ),
+                "rate_s": (
+                    float(rate_info["rate_s"].detach().item())
+                    if rate_info is not None
+                    else None
+                ),
+                "rate_loss": (
+                    float(rate_info["rate_loss"].detach().item())
+                    if rate_info is not None
+                    else None
+                ),
+                "weighted_rate_loss": (
+                    float(rate_info["weighted_rate_loss"].detach().item())
+                    if rate_info is not None
+                    else None
+                ),
+                "rate_unit": "bits/splat",
+            }
+
+        compression_metrics: Optional[Dict[str, Any]] = None
+        if compression_active and collect_compression_metrics and rate_info is not None:
+            iter_time_ms = (time.perf_counter() - t_iter0) * 1000.0
+            mem_alloc_mb = (
+                float(torch.cuda.memory_allocated() / (1024.0 * 1024.0))
+                if torch.cuda.is_available()
+                else 0.0
+            )
+            mem_peak_mb = (
+                float(torch.cuda.max_memory_allocated() / (1024.0 * 1024.0))
+                if torch.cuda.is_available()
+                else 0.0
+            )
+            compression_metrics = {
+                "lower_bound_stats": dict(rate_info.get("lower_bound_stats", {})),
+                "hash_grad_norm": hash_grad_norm,
+                "mlp_h_grad_norm": mlp_h_grad_norm,
+                "iter_time_ms": float(iter_time_ms),
+                "gpu_memory_allocated_mb": mem_alloc_mb,
+                "gpu_memory_peak_mb": mem_peak_mb,
+            }
+
+        del loss_dict, render_pkg, comp_batch, rate_info, total_loss
 
         # J. Execute ADC densification / pruning events strictly after step & zero_grad.
         completed_step = step_idx + 1
@@ -778,6 +1011,7 @@ class SmolStageTrainer:
                         "low_opacity_only_count": res["prune_stats"]["low_opacity_only_count"],
                         "invisible_only_count": res["prune_stats"]["invisible_only_count"],
                         "both_conditions_count": res["prune_stats"]["both_conditions_count"],
+                        "out_of_bounds_count": int(res["prune_stats"]["out_of_bounds_count"]),
                     },
                     "aabb_changed": bool(res["aabb_changed"]),
                 }
@@ -824,6 +1058,7 @@ class SmolStageTrainer:
                         "low_opacity_only_count": res["low_opacity_only_count"],
                         "invisible_only_count": res["invisible_only_count"],
                         "both_conditions_count": res["both_conditions_count"],
+                        "out_of_bounds_count": int(res["out_of_bounds_count"]),
                     },
                     "aabb_changed": bool(res["aabb_changed"]),
                 }
@@ -848,6 +1083,8 @@ class SmolStageTrainer:
             "next_stage": next_decision.stage_name,
             "entered_new_stage": bool(entered_new_stage),
             "num_gaussians": int(self.model.num_gaussians),
+            "geometry_committed": bool(getattr(self.model, "geometry_committed", False)),
+            "xyz_frozen": bool(getattr(self.model, "xyz_frozen", False)),
             "densification_enabled": bool(decision.enable_densification),
             "pruning_enabled": bool(decision.enable_pruning),
             "opacity_reg_enabled": bool(decision.enable_opacity_reg),
@@ -866,7 +1103,9 @@ class SmolStageTrainer:
             },
             "adc_event": adc_event_summary,
             "camera_index": int(cam_idx),
+            "clamped_log_scales": int(n_clamped_scales),
             "losses": loss_scalars,
+            "compression_metrics": compression_metrics,
             "geometry_cache_version": geom_version,
         }
         self.history.append(log_entry)
@@ -911,13 +1150,30 @@ class SmolStageTrainer:
             "model_state": self.model.capture(iteration=self.global_step),
             "scheduler_state": self.scheduler.state_dict(),
             "camera_sampler_state": self.camera_sampler.state_dict(),
+            "trainer_guards": {
+                "log_scale_min": float(self.config.log_scale_min),
+                "log_scale_max": float(self.config.log_scale_max),
+                "max_sampling_scale": (
+                    None
+                    if self.config.densify.max_sampling_scale is None
+                    else float(self.config.densify.max_sampling_scale)
+                ),
+                "max_distance_from_center": (
+                    None
+                    if self.config.prune.max_distance_from_center is None
+                    else float(self.config.prune.max_distance_from_center)
+                ),
+                "scene_center": [float(v) for v in self.config.prune.scene_center],
+            },
             "rng_state": {
                 "python_random": random.getstate(),
                 "numpy_random": np.random.get_state(),
                 "torch_cpu": torch.get_rng_state().cpu().clone(),
                 "torch_cuda_all": cuda_rng_states,
                 "densify_generator": self.densify_generator.get_state().cpu().clone(),
+                "quant_generator": self.quant_generator.get_state().cpu().clone(),
             },
+            "compression_state": self.scheduler.compression_hooks.state_dict(),
         }
 
     def save_checkpoint(self, path: str) -> None:
@@ -949,6 +1205,23 @@ class SmolStageTrainer:
         self.scheduler.load_state_dict(payload["scheduler_state"])
         self.config.schedule = self.scheduler.config
         self.camera_sampler.load_state_dict(payload["camera_sampler_state"])
+        guards = payload.get("trainer_guards")
+        if isinstance(guards, dict):
+            if "log_scale_min" in guards:
+                self.config.log_scale_min = float(guards["log_scale_min"])
+            if "log_scale_max" in guards:
+                self.config.log_scale_max = float(guards["log_scale_max"])
+            if "max_sampling_scale" in guards:
+                raw_ms = guards["max_sampling_scale"]
+                self.config.densify.max_sampling_scale = None if raw_ms is None else float(raw_ms)
+            if "max_distance_from_center" in guards:
+                raw_md = guards["max_distance_from_center"]
+                self.config.prune.max_distance_from_center = None if raw_md is None else float(raw_md)
+            if "scene_center" in guards:
+                sc = tuple(float(v) for v in guards["scene_center"])
+                if len(sc) != 3:
+                    raise ValueError(f"Expected 3-element scene_center in trainer_guards, got {sc!r}")
+                self.config.prune.scene_center = sc
 
         rng_state = payload["rng_state"]
         random.setstate(rng_state["python_random"])
@@ -959,6 +1232,12 @@ class SmolStageTrainer:
             if len(cuda_states) == torch.cuda.device_count():
                 torch.cuda.set_rng_state_all(cuda_states)
         self.densify_generator.set_state(rng_state["densify_generator"].cpu())
+        if "quant_generator" in rng_state:
+            self.quant_generator.set_state(rng_state["quant_generator"].cpu())
+
+        comp_state = payload.get("compression_state")
+        if isinstance(comp_state, dict) and comp_state:
+            self.scheduler.compression_hooks.load_state_dict(comp_state)
 
         self.model.validate_dynamic_state(check_optimizer=True)
         return self.global_step

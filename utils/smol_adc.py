@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Tuple
@@ -25,6 +26,7 @@ class SmolDensificationConfig:
     gradient_threshold: float = 2e-4
     min_grad_observations: int = 1
     max_new_gaussians_per_step: Optional[int] = None
+    max_sampling_scale: Optional[float] = None
 
     def __post_init__(self) -> None:
         if self.gradient_threshold < 0.0:
@@ -39,6 +41,12 @@ class SmolDensificationConfig:
             raise ValueError(
                 "max_new_gaussians_per_step must be >= 1 when set, "
                 f"got {self.max_new_gaussians_per_step}"
+            )
+        if self.max_sampling_scale is not None and (
+            not math.isfinite(float(self.max_sampling_scale)) or float(self.max_sampling_scale) <= 0.0
+        ):
+            raise ValueError(
+                f"max_sampling_scale must be finite and > 0 when set, got {self.max_sampling_scale}"
             )
 
 
@@ -120,7 +128,16 @@ def sample_new_centers_from_covariance(
     if not torch.isfinite(xyz_parent).all():
         raise ValueError("xyz_parent contains non-finite values.")
     if not torch.isfinite(predicted_scale).all() or (predicted_scale <= 0.0).any():
-        raise ValueError("predicted_scale must be finite and strictly positive.")
+        finite = torch.isfinite(predicted_scale)
+        finite_vals = predicted_scale[finite]
+        scale_min = float(finite_vals.min().item()) if finite_vals.numel() else float("nan")
+        scale_max = float(finite_vals.max().item()) if finite_vals.numel() else float("nan")
+        raise ValueError(
+            "predicted_scale must be finite and strictly positive. "
+            f"min={scale_min} max={scale_max} "
+            f"nonfinite={int((~finite).sum().item())} "
+            f"nonpositive={int((finite & (predicted_scale <= 0)).sum().item())} K={k}."
+        )
     if not torch.isfinite(predicted_rotation).all():
         raise ValueError("predicted_rotation contains non-finite values.")
 
@@ -139,6 +156,55 @@ def sample_new_centers_from_covariance(
         raise RuntimeError("Sampled xyz_new contains non-finite values.")
 
     return xyz_new, offset_world.detach()
+
+
+def _require_finite_gaussian_params(model: SmolGaussianModel) -> None:
+    for name in ("_xyz", "_feature", "_scaling_controller"):
+        tensor = getattr(model, name)
+        if tensor.numel() > 0 and not bool(torch.isfinite(tensor).all().item()):
+            raise RuntimeError(f"{name} contains non-finite values before densification.")
+
+
+def _drop_unsampleable_parents(
+    parent_attrs: Dict[str, Any],
+    parent_gaussian_ids: torch.Tensor,
+    selected_indices: torch.Tensor,
+) -> Tuple[Optional[Dict[str, Any]], torch.Tensor, torch.Tensor, int]:
+    """Drop parents whose decoded scale cannot be sampled, without aborting the run.
+
+    `sample_new_centers_from_covariance` still rejects invalid tensors. This filter
+    removes only the bad rows so one underflowed or overflowed parent does not stop
+    a long Stage 1-3 run. The parent parameters themselves are left unchanged.
+    """
+    scale = parent_attrs["predicted_scale"]
+    rotation = parent_attrs["predicted_rotation"]
+    xyz = parent_attrs["xyz_parent"]
+    valid = (
+        torch.isfinite(xyz).all(dim=-1)
+        & torch.isfinite(scale).all(dim=-1)
+        & (scale > 0).all(dim=-1)
+        & torch.isfinite(rotation).all(dim=-1)
+    )
+    n_drop = int((~valid).sum().item())
+    if n_drop == 0:
+        return parent_attrs, parent_gaussian_ids, selected_indices, 0
+    warnings.warn(
+        f"Skipping {n_drop} densification parents with non-finite or non-positive decoded scale.",
+        RuntimeWarning,
+        stacklevel=3,
+    )
+    if int(valid.sum().item()) == 0:
+        empty_ids = parent_gaussian_ids[:0]
+        empty_idx = selected_indices[:0]
+        return None, empty_ids, empty_idx, n_drop
+    n_rows = valid.shape[0]
+    sliced: Dict[str, Any] = {}
+    for key, value in parent_attrs.items():
+        if torch.is_tensor(value) and value.ndim >= 1 and value.shape[0] == n_rows:
+            sliced[key] = value[valid]
+        else:
+            sliced[key] = value
+    return sliced, parent_gaussian_ids[valid], selected_indices[valid], n_drop
 
 
 @torch.no_grad()
@@ -320,6 +386,7 @@ def densify_gaussians(
     cfg = config if config is not None else SmolDensificationConfig()
     num_before = model.num_gaussians
     aabb_before = _snapshot_aabb(model)
+    _require_finite_gaussian_params(model)
 
     selection = select_densification_parents(
         model=model,
@@ -364,10 +431,44 @@ def densify_gaussians(
         parent_indices=selected_indices,
         viewpoint_camera=viewpoint_camera,
     )
+    parent_attrs, parent_gaussian_ids, selected_indices, _n_drop = _drop_unsampleable_parents(
+        parent_attrs, parent_gaussian_ids, selected_indices
+    )
+    if parent_attrs is None:
+        if reset_grad_stats:
+            model.reset_adc_window_statistics(
+                reset_grad=True,
+                reset_opacity=False,
+                reset_visibility_window=False,
+            )
+        return {
+            "num_before": num_before,
+            "num_after": num_before,
+            "num_added": 0,
+            "raw_candidate_count": selection["raw_candidate_count"],
+            "selected_count": 0,
+            "safety_cap_triggered": selection["safety_cap_triggered"],
+            "parent_indices": selected_indices,
+            "parent_gaussian_ids": parent_gaussian_ids,
+            "new_gaussian_ids": torch.empty((0,), device=model.device, dtype=torch.long),
+            "offset_norm_mean": 0.0,
+            "offset_norm_max": 0.0,
+            "predicted_scale_mean": 0.0,
+            "predicted_scale_max": 0.0,
+            "aabb_changed": False,
+            "aabb_min_delta": 0.0,
+            "aabb_max_delta": 0.0,
+            "dropped_unsampleable_parents": int(_n_drop),
+            "is_noop": True,
+        }
+
+    sampling_scale = parent_attrs["predicted_scale"]
+    if cfg.max_sampling_scale is not None:
+        sampling_scale = sampling_scale.clamp(max=float(cfg.max_sampling_scale))
 
     xyz_new, offset_world = sample_new_centers_from_covariance(
         xyz_parent=parent_attrs["xyz_parent"],
-        predicted_scale=parent_attrs["predicted_scale"],
+        predicted_scale=sampling_scale,
         predicted_rotation=parent_attrs["predicted_rotation"],
         generator=generator,
     )
@@ -403,7 +504,8 @@ def densify_gaussians(
         "num_after": int(append_out["num_gaussians"]),
         "num_added": int(append_out["num_added"]),
         "raw_candidate_count": selection["raw_candidate_count"],
-        "selected_count": selected_count,
+        "selected_count": int(selected_indices.numel()),
+        "dropped_unsampleable_parents": int(_n_drop),
         "safety_cap_triggered": selection["safety_cap_triggered"],
         "parent_indices": selected_indices,
         "parent_gaussian_ids": parent_gaussian_ids,
@@ -444,6 +546,8 @@ class SmolPruningConfig:
     invisible_steps_threshold: int = 500
     min_num_gaussians: int = 1
     allow_empty_fallback: bool = True
+    max_distance_from_center: Optional[float] = None
+    scene_center: Tuple[float, float, float] = (0.0, 0.0, 0.0)
 
     def __post_init__(self) -> None:
         if self.opacity_threshold < 0.0:
@@ -466,6 +570,20 @@ class SmolPruningConfig:
         if self.min_num_gaussians < 1:
             raise ValueError(
                 f"min_num_gaussians must be >= 1, got {self.min_num_gaussians}"
+            )
+        if self.max_distance_from_center is not None and (
+            not math.isfinite(float(self.max_distance_from_center))
+            or float(self.max_distance_from_center) <= 0.0
+        ):
+            raise ValueError(
+                "max_distance_from_center must be finite and > 0 when set, "
+                f"got {self.max_distance_from_center}"
+            )
+        if len(self.scene_center) != 3 or not all(
+            math.isfinite(float(v)) for v in self.scene_center
+        ):
+            raise ValueError(
+                f"scene_center must be a 3-tuple of finite floats, got {self.scene_center!r}"
             )
 
 
@@ -495,8 +613,17 @@ def select_pruning_candidates(
         (observation_steps >= int(cfg.invisible_steps_threshold))
         & (consecutive_invisible_steps >= int(cfg.invisible_steps_threshold))
     )
+    if cfg.max_distance_from_center is not None:
+        center = torch.tensor(cfg.scene_center, device=model.device, dtype=model._xyz.dtype)
+        xyz = model._xyz.detach()
+        dists = torch.linalg.norm(xyz - center, dim=-1)
+        out_of_bounds_mask = (~torch.isfinite(xyz).all(dim=-1)) | (
+            dists > float(cfg.max_distance_from_center)
+        )
+    else:
+        out_of_bounds_mask = torch.zeros((model.num_gaussians,), dtype=torch.bool, device=model.device)
 
-    prune_mask = low_opacity_mask | consistently_invisible_mask
+    prune_mask = low_opacity_mask | consistently_invisible_mask | out_of_bounds_mask
     keep_mask = ~prune_mask
 
     low_opacity_only_mask = low_opacity_mask & (~consistently_invisible_mask)
@@ -508,6 +635,8 @@ def select_pruning_candidates(
         "keep_mask": keep_mask,
         "low_opacity_mask": low_opacity_mask,
         "consistently_invisible_mask": consistently_invisible_mask,
+        "out_of_bounds_mask": out_of_bounds_mask,
+        "out_of_bounds_count": int(out_of_bounds_mask.sum().item()),
         "low_opacity_only_mask": low_opacity_only_mask,
         "invisible_only_mask": invisible_only_mask,
         "both_conditions_mask": both_conditions_mask,
@@ -567,6 +696,7 @@ def prune_gaussians_by_criteria(
         "both_conditions_count": selection["both_conditions_count"],
         "low_opacity_total_count": selection["low_opacity_total_count"],
         "consistently_invisible_total_count": selection["consistently_invisible_total_count"],
+        "out_of_bounds_count": selection["out_of_bounds_count"],
         "unique_prune_count": selection["unique_prune_count"],
         "fallback_triggered": bool(prune_out["fallback_triggered"]),
         "kept_gaussian_ids": prune_out["kept_gaussian_ids"],
@@ -604,6 +734,7 @@ def densify_and_prune_gaussians(
 
     num_before = model.num_gaussians
     aabb_before = _snapshot_aabb(model)
+    _require_finite_gaussian_params(model)
 
     prune_sel = select_pruning_candidates(model=model, config=p_cfg)
     raw_grad_sel = select_densification_parents(
@@ -632,6 +763,7 @@ def densify_and_prune_gaussians(
     parent_gaussian_ids = torch.empty((0,), device=model.device, dtype=torch.long)
     offset_norms = torch.empty((0,), device=model.device, dtype=torch.float32)
     predicted_scales = torch.empty((0, 3), device=model.device, dtype=torch.float32)
+    _n_drop = 0
 
     if densify_sel["selected_count"] > 0:
         parent_gaussian_ids = model.gaussian_id[selected_indices].detach().clone()
@@ -640,16 +772,23 @@ def densify_and_prune_gaussians(
             parent_indices=selected_indices,
             viewpoint_camera=viewpoint_camera,
         )
-        xyz_new, offset_world = sample_new_centers_from_covariance(
-            xyz_parent=parent_attrs["xyz_parent"],
-            predicted_scale=parent_attrs["predicted_scale"],
-            predicted_rotation=parent_attrs["predicted_rotation"],
-            generator=generator,
+        parent_attrs, parent_gaussian_ids, selected_indices, _n_drop = _drop_unsampleable_parents(
+            parent_attrs, parent_gaussian_ids, selected_indices
         )
-        new_feature = parent_attrs["feature_parent"].detach().clone()
-        new_scaling_controller = parent_attrs["scaling_controller_log_parent"].detach().clone()
-        offset_norms = torch.linalg.norm(offset_world, dim=-1)
-        predicted_scales = parent_attrs["predicted_scale"]
+        if parent_attrs is not None:
+            sampling_scale = parent_attrs["predicted_scale"]
+            if d_cfg.max_sampling_scale is not None:
+                sampling_scale = sampling_scale.clamp(max=float(d_cfg.max_sampling_scale))
+            xyz_new, offset_world = sample_new_centers_from_covariance(
+                xyz_parent=parent_attrs["xyz_parent"],
+                predicted_scale=sampling_scale,
+                predicted_rotation=parent_attrs["predicted_rotation"],
+                generator=generator,
+            )
+            new_feature = parent_attrs["feature_parent"].detach().clone()
+            new_scaling_controller = parent_attrs["scaling_controller_log_parent"].detach().clone()
+            offset_norms = torch.linalg.norm(offset_world, dim=-1)
+            predicted_scales = parent_attrs["predicted_scale"]
 
     prune_out = model.prune_gaussians(
         keep_mask=prune_sel["keep_mask"],
@@ -693,13 +832,15 @@ def densify_and_prune_gaussians(
             "low_opacity_only_count": prune_sel["low_opacity_only_count"],
             "invisible_only_count": prune_sel["invisible_only_count"],
             "both_conditions_count": prune_sel["both_conditions_count"],
+            "out_of_bounds_count": prune_sel["out_of_bounds_count"],
             "unique_prune_count": prune_sel["unique_prune_count"],
             "fallback_triggered": bool(prune_out["fallback_triggered"]),
             "removed_gaussian_ids": prune_out["removed_gaussian_ids"],
         },
         "densify_stats": {
             "raw_candidate_count": densify_sel["raw_candidate_count"],
-            "selected_count": densify_sel["selected_count"],
+            "selected_count": int(selected_indices.numel()),
+            "dropped_unsampleable_parents": int(_n_drop),
             "safety_cap_triggered": densify_sel["safety_cap_triggered"],
             "parent_indices": selected_indices,
             "parent_gaussian_ids": parent_gaussian_ids,

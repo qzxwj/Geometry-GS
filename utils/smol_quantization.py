@@ -1,0 +1,667 @@
+"""Smol-GS Adaptive Quantization and Gaussian NLL Rate Loss (Step 6.5).
+
+Implements the finalized Step 6.2 compression math contract over the
+Step 6.3 Binary Hash Grid (utils/smol_hash_grid.py) and Step 6.4 MLP_h
+probability predictor (utils/smol_entropy_model.py):
+
+1. Unified Quantization Interface:
+   - training_quantization: additive uniform noise z = a + U(-0.5, 0.5) * Q
+   - symbol_generation: deterministic ties-to-even int32 symbols k = round(a / Q)
+   - dequantization: exact reconstruction z_hat = k * Q
+   - hard_quantization: unified (z_hat, k) helper for eval/encode
+
+2. Scaling Controller Domain:
+   - _scaling_controller is quantized in log-space (log(s)).
+   - Quantized log-space scaling is activated once via exp(z_hat_log_s) before
+     entering SmolAttributeDecoder / GaussianRasterizer (scaling_controller_is_log=False).
+
+3. Gaussian Likelihood & NLL Rate Loss:
+   - Pure-GPU ProbabilityLowerBound preventing log2(0) while preserving upward
+     gradient (inputs >= p_min) | (grad_output < 0).
+   - Symmetric left-tail erfc probability over non-overlapping [-0.5*Q, +0.5*Q] bins.
+   - Rate loss aggregated in bits/splat: sum(-log2(p)) / N (no channel averaging,
+     no lambda_q multiplication inside rate_loss).
+   - Paper Eq. (7) (+-Q bin) strictly isolated to read-only @torch.no_grad() diagnostics.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+
+import torch
+
+from utils.smol_entropy_model import EntropyParameters
+
+if TYPE_CHECKING:
+    from scene.smol_gaussian_model import SmolGaussianModel
+
+
+_INV_SQRT2 = 1.0 / math.sqrt(2.0)
+_INT_SYMBOL_DTYPES = (torch.int8, torch.int16, torch.int32, torch.int64)
+
+
+@dataclass
+class SmolQuantizationConfig:
+    """Configuration for Smol-GS adaptive quantization and NLL calculation."""
+
+    p_min: float = 1e-6
+    max_abs_symbol: int = (1 << 23) - 1
+    step_min: float = 1e-6
+    std_min: float = 1e-6
+    log_base: float = 2.0
+
+    def __post_init__(self) -> None:
+        if self.p_min <= 0.0 or not math.isfinite(self.p_min):
+            raise ValueError(f"p_min must be positive and finite, got {self.p_min}.")
+        if self.max_abs_symbol < 1:
+            raise ValueError(f"max_abs_symbol must be >= 1, got {self.max_abs_symbol}.")
+        if self.step_min <= 0.0 or not math.isfinite(self.step_min):
+            raise ValueError(f"step_min must be positive and finite, got {self.step_min}.")
+        if self.std_min <= 0.0 or not math.isfinite(self.std_min):
+            raise ValueError(f"std_min must be positive and finite, got {self.std_min}.")
+        if self.log_base != 2.0:
+            raise ValueError(f"log_base must be 2.0 for bits/splat NLL, got {self.log_base}.")
+
+
+class ProbabilityLowerBound(torch.autograd.Function):
+    """Pure-GPU lower bound clamp preserving upward gradients on clamped values.
+
+    Forward:
+        y = clamp(x, min=bound)
+    Backward:
+        dy/dx = 1 where (x >= bound) or (grad_output < 0), else 0.
+
+    For NLL = -log2(y), grad_output = -1/(y * ln 2) < 0 whenever probability is
+    below p_min, so gradients pass through and push likelihood above p_min.
+    """
+
+    @staticmethod
+    def forward(ctx: Any, inputs: torch.Tensor, bound: float) -> torch.Tensor:
+        bound_val = float(bound)
+        ctx.save_for_backward(inputs)
+        ctx.bound = bound_val
+        return inputs.clamp(min=bound_val)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor) -> Tuple[torch.Tensor, None]:
+        (inputs,) = ctx.saved_tensors
+        pass_through = (inputs >= ctx.bound) | (grad_output < 0)
+        grad_inputs = torch.where(pass_through, grad_output, torch.zeros_like(grad_output))
+        return grad_inputs, None
+
+
+def probability_lower_bound(p: torch.Tensor, p_min: float = 1e-6) -> torch.Tensor:
+    """Clamp probability values cleanly to >= p_min on the active device."""
+    p_min_val = float(p_min)
+    if p_min_val <= 0.0 or not math.isfinite(p_min_val):
+        raise ValueError(f"p_min must be positive and finite, got {p_min}.")
+    return ProbabilityLowerBound.apply(p, p_min_val)
+
+
+def _validate_2d_pair(
+    first: torch.Tensor,
+    second: torch.Tensor,
+    first_name: str,
+    second_name: str,
+    allow_second_col_broadcast: bool = True,
+) -> None:
+    if first.ndim != 2:
+        raise ValueError(f"{first_name} must be 2D, got shape {tuple(first.shape)}.")
+    if second.ndim != 2:
+        raise ValueError(f"{second_name} must be 2D, got shape {tuple(second.shape)}.")
+    if first.device != second.device:
+        raise ValueError(
+            f"Device mismatch: {first_name} is on {first.device}, "
+            f"{second_name} is on {second.device}."
+        )
+    if first.shape[0] != second.shape[0]:
+        raise ValueError(
+            f"Batch size mismatch: {first_name} has {first.shape[0]}, "
+            f"{second_name} has {second.shape[0]}."
+        )
+    if allow_second_col_broadcast:
+        if second.shape[1] not in (1, first.shape[1]):
+            raise ValueError(
+                f"Channel mismatch: {second_name} must have 1 or {first.shape[1]} columns, "
+                f"got {second.shape[1]}."
+            )
+    else:
+        if second.shape[1] != first.shape[1]:
+            raise ValueError(
+                f"Channel mismatch: {second_name} must have {first.shape[1]} columns, "
+                f"got {second.shape[1]}."
+            )
+
+
+def _expand_step(step: torch.Tensor, target_shape: Tuple[int, int]) -> torch.Tensor:
+    if step.shape == target_shape:
+        return step
+    if step.shape == (target_shape[0], 1):
+        return step.expand(target_shape)
+    raise ValueError(f"Cannot broadcast step shape {tuple(step.shape)} to {target_shape}.")
+
+
+def training_quantization(
+    raw: torch.Tensor,
+    step: torch.Tensor,
+    generator: Optional[torch.Generator] = None,
+) -> torch.Tensor:
+    """Simulate quantization during training via additive uniform noise.
+
+        z = raw + u * step,  where u ~ Uniform(-0.5, 0.5)
+
+    Gradients:
+        dz/draw  = 1
+        dz/dstep = u
+    """
+    _validate_2d_pair(raw, step, "raw", "step", allow_second_col_broadcast=True)
+    if raw.shape[0] == 0:
+        return raw + step * 0.0
+
+    if generator is not None:
+        noise = (
+            torch.rand(raw.shape, dtype=raw.dtype, device=raw.device, generator=generator) - 0.5
+        )
+    else:
+        noise = torch.rand_like(raw) - 0.5
+    return raw + noise * step
+
+
+@torch.no_grad()
+def symbol_generation(
+    raw: torch.Tensor,
+    step: torch.Tensor,
+    max_abs_symbol: int = (1 << 23) - 1,
+    check_bounds: bool = True,
+) -> torch.Tensor:
+    """Convert raw continuous attributes into deterministic int32 symbols.
+
+        k = round(raw / step)   (PyTorch ties-to-even rounding)
+    """
+    _validate_2d_pair(raw, step, "raw", "step", allow_second_col_broadcast=True)
+    if max_abs_symbol < 1:
+        raise ValueError(f"max_abs_symbol must be >= 1, got {max_abs_symbol}.")
+
+    if raw.shape[0] == 0:
+        return torch.empty(raw.shape, dtype=torch.int32, device=raw.device)
+
+    raw_detached = raw.detach()
+    step_detached = step.detach()
+    if check_bounds:
+        if not bool(torch.isfinite(raw_detached).all().item()):
+            raise ValueError("raw contains non-finite values before symbol_generation.")
+        if not bool(torch.isfinite(step_detached).all().item()):
+            raise ValueError("step contains non-finite values before symbol_generation.")
+        if not bool((step_detached > 0.0).all().item()):
+            raise ValueError("quantization step must be strictly positive (> 0).")
+
+    scaled = raw_detached / step_detached
+    if check_bounds:
+        if not bool(torch.isfinite(scaled).all().item()):
+            raise ValueError("raw / step produced non-finite values during symbol_generation.")
+
+    rounded = torch.round(scaled)
+    if check_bounds:
+        max_abs_val = float(rounded.abs().max().item())
+        if max_abs_val > float(max_abs_symbol):
+            raise ValueError(
+                f"Quantized symbol magnitude {max_abs_val:.0f} exceeds max_abs_symbol={max_abs_symbol}."
+            )
+    return rounded.to(torch.int32)
+
+
+def dequantization(
+    symbols: torch.Tensor,
+    step: torch.Tensor,
+    check_bounds: bool = True,
+) -> torch.Tensor:
+    """Reconstruct quantized float values from integer symbols and step sizes.
+
+        z_hat = symbols.to(step.dtype) * step
+    """
+    if symbols.dtype not in _INT_SYMBOL_DTYPES:
+        raise TypeError(
+            f"symbols must have an integer dtype in {_INT_SYMBOL_DTYPES}, got {symbols.dtype}."
+        )
+    _validate_2d_pair(symbols, step, "symbols", "step", allow_second_col_broadcast=True)
+    if symbols.shape[0] == 0:
+        return torch.empty(symbols.shape, dtype=step.dtype, device=step.device)
+
+    if check_bounds:
+        step_detached = step.detach()
+        if not bool(torch.isfinite(step_detached).all().item()):
+            raise ValueError("step contains non-finite values in dequantization.")
+        if not bool((step_detached > 0.0).all().item()):
+            raise ValueError("quantization step must be strictly positive in dequantization.")
+
+    return symbols.to(dtype=step.dtype) * step
+
+
+def hard_quantization(
+    raw: torch.Tensor,
+    step: torch.Tensor,
+    max_abs_symbol: int = (1 << 23) - 1,
+    check_bounds: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Perform deterministic hard rounding and reconstruction for eval/encode.
+
+    Returns:
+        (quantized_hat, int32_symbols)
+    """
+    symbols = symbol_generation(
+        raw=raw,
+        step=step,
+        max_abs_symbol=max_abs_symbol,
+        check_bounds=check_bounds,
+    )
+    quantized = dequantization(symbols=symbols, step=step, check_bounds=False)
+    return quantized, symbols
+
+
+def activate_quantized_scaling_controller(
+    quantized_log_scaling: torch.Tensor,
+    check_finite: bool = True,
+) -> torch.Tensor:
+    """Activate quantized log-space scaling_controller once via torch.exp().
+
+    No silent clamp is applied: overflow to inf or underflow to 0 raises an error
+    when check_finite=True.
+    """
+    if quantized_log_scaling.ndim != 2 or quantized_log_scaling.shape[1] != 3:
+        raise ValueError(
+            "quantized_log_scaling must have shape [N, 3], "
+            f"got {tuple(quantized_log_scaling.shape)}."
+        )
+    if quantized_log_scaling.shape[0] == 0:
+        return torch.empty_like(quantized_log_scaling)
+
+    activated = torch.exp(quantized_log_scaling)
+    if check_finite:
+        if not bool((torch.isfinite(activated) & (activated > 0.0)).all().item()):
+            raise ValueError(
+                "exp(quantized_log_scaling) produced non-finite or non-positive values."
+            )
+    return activated
+
+
+def compute_gaussian_likelihood(
+    values: torch.Tensor,
+    mean: torch.Tensor,
+    std: torch.Tensor,
+    step: torch.Tensor,
+    p_min: float = 1e-6,
+    interval_half_width_scale: float = 0.5,
+    check_inputs: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Compute interval-integrated Gaussian likelihood using symmetric left-tail erfc.
+
+    For centered = values - mean and h = interval_half_width_scale * step:
+        upper = (-|centered| + h) / std
+        lower = (-|centered| - h) / std
+        p_raw = 0.5 * erfc(-upper / sqrt(2)) - 0.5 * erfc(-lower / sqrt(2))
+        p     = ProbabilityLowerBound(p_raw, p_min)
+
+    By symmetry around 0, folding centered to -|centered| avoids right-tail
+    floating-point cancellation while preserving exact Gaussian mass and gradients.
+    Default interval_half_width_scale=0.5 integrates non-overlapping bins [+-0.5*Q].
+    """
+    _validate_2d_pair(values, mean, "values", "mean", allow_second_col_broadcast=False)
+    _validate_2d_pair(values, std, "values", "std", allow_second_col_broadcast=False)
+    _validate_2d_pair(values, step, "values", "step", allow_second_col_broadcast=True)
+
+    p_min_val = float(p_min)
+    half_scale = float(interval_half_width_scale)
+    if p_min_val <= 0.0 or not math.isfinite(p_min_val):
+        raise ValueError(f"p_min must be positive and finite, got {p_min}.")
+    if half_scale <= 0.0 or not math.isfinite(half_scale):
+        raise ValueError(
+            f"interval_half_width_scale must be positive and finite, got {interval_half_width_scale}."
+        )
+
+    if values.shape[0] == 0:
+        empty = torch.empty_like(values)
+        return empty, empty
+
+    step_full = _expand_step(step, (values.shape[0], values.shape[1]))
+    if check_inputs:
+        for name, tensor in (
+            ("values", values),
+            ("mean", mean),
+            ("std", std),
+            ("step", step_full),
+        ):
+            if not bool(torch.isfinite(tensor.detach()).all().item()):
+                raise ValueError(f"{name} contains non-finite values in compute_gaussian_likelihood.")
+        if not bool((std.detach() > 0.0).all().item()):
+            raise ValueError("std must be strictly positive in compute_gaussian_likelihood.")
+        if not bool((step_full.detach() > 0.0).all().item()):
+            raise ValueError("step must be strictly positive in compute_gaussian_likelihood.")
+
+    centered = values - mean
+    neg_abs_centered = -torch.abs(centered)
+    half_width = half_scale * step_full
+
+    upper = (neg_abs_centered + half_width) / std
+    lower = (neg_abs_centered - half_width) / std
+
+    cdf_upper = 0.5 * torch.erfc(-upper * _INV_SQRT2)
+    cdf_lower = 0.5 * torch.erfc(-lower * _INV_SQRT2)
+    likelihood_raw = cdf_upper - cdf_lower
+    likelihood = probability_lower_bound(likelihood_raw, p_min=p_min_val)
+    return likelihood, likelihood_raw
+
+
+def compute_gaussian_nll_rate_loss(
+    feature_values: torch.Tensor,
+    scaling_values: torch.Tensor,
+    entropy_params: EntropyParameters,
+    p_min: float = 1e-6,
+    include_eq7_diagnostic: bool = False,
+    compute_stats: bool = True,
+) -> Dict[str, Any]:
+    """Compute Gaussian NLL rate loss aggregated in bits/splat.
+
+    Definitions:
+        bits_f = -log2(p_f),  rate_f = sum(bits_f) / N
+        bits_s = -log2(p_s),  rate_s = sum(bits_s) / N
+        rate_loss = rate_f + rate_s
+
+    Notes:
+        - Summed across attribute channels and divided once by N (active splat count),
+          NOT divided by (C + 3) and NOT scaled by lambda_q.
+        - Paper Eq. (7) (+-Q interval) is strictly computed under @torch.no_grad()
+          only when include_eq7_diagnostic=True.
+    """
+    if entropy_params.scale_domain != "log":
+        raise ValueError(
+            f"Expected entropy_params.scale_domain='log', got {entropy_params.scale_domain!r}."
+        )
+    if feature_values.ndim != 2:
+        raise ValueError(
+            f"feature_values must be 2D [N, C], got shape {tuple(feature_values.shape)}."
+        )
+    if scaling_values.ndim != 2 or scaling_values.shape[1] != 3:
+        raise ValueError(
+            f"scaling_values must be 2D [N, 3], got shape {tuple(scaling_values.shape)}."
+        )
+    if feature_values.shape != entropy_params.feature_mean.shape:
+        raise ValueError(
+            f"feature_values shape {tuple(feature_values.shape)} does not match "
+            f"entropy_params.feature_mean {tuple(entropy_params.feature_mean.shape)}."
+        )
+    if scaling_values.shape != entropy_params.scaling_mean.shape:
+        raise ValueError(
+            f"scaling_values shape {tuple(scaling_values.shape)} does not match "
+            f"entropy_params.scaling_mean {tuple(entropy_params.scaling_mean.shape)}."
+        )
+
+    num_gaussians = feature_values.shape[0]
+    feature_step = entropy_params.broadcast_feature_step()
+    scaling_step = entropy_params.broadcast_scaling_step()
+
+    if num_gaussians == 0:
+        zero = feature_values.sum() * 0.0
+        return {
+            "rate_loss": zero,
+            "rate_f": zero,
+            "rate_s": zero,
+            "bits_f": torch.empty_like(feature_values),
+            "bits_s": torch.empty_like(scaling_values),
+            "likelihood_f": torch.empty_like(feature_values),
+            "likelihood_s": torch.empty_like(scaling_values),
+            "num_gaussians": 0,
+            "unit": "bits/splat",
+            "lower_bound_stats": {
+                "p_min": float(p_min),
+                "feature_clamped_fraction": 0.0,
+                "scaling_clamped_fraction": 0.0,
+            },
+            "eq7_diagnostic": None,
+        }
+
+    likelihood_f, raw_likelihood_f = compute_gaussian_likelihood(
+        values=feature_values,
+        mean=entropy_params.feature_mean,
+        std=entropy_params.feature_std,
+        step=feature_step,
+        p_min=p_min,
+        interval_half_width_scale=0.5,
+    )
+    likelihood_s, raw_likelihood_s = compute_gaussian_likelihood(
+        values=scaling_values,
+        mean=entropy_params.scaling_mean,
+        std=entropy_params.scaling_std,
+        step=scaling_step,
+        p_min=p_min,
+        interval_half_width_scale=0.5,
+    )
+
+    bits_f = -torch.log2(likelihood_f)
+    bits_s = -torch.log2(likelihood_s)
+
+    denom = float(num_gaussians)
+    rate_f = bits_f.sum() / denom
+    rate_s = bits_s.sum() / denom
+    rate_loss = rate_f + rate_s
+
+    lower_bound_stats: Dict[str, float] = {"p_min": float(p_min)}
+    if compute_stats:
+        with torch.no_grad():
+            f_clamped = (raw_likelihood_f < float(p_min)).float().mean().item()
+            s_clamped = (raw_likelihood_s < float(p_min)).float().mean().item()
+            lower_bound_stats.update(
+                {
+                    "feature_clamped_fraction": float(f_clamped),
+                    "scaling_clamped_fraction": float(s_clamped),
+                    "feature_raw_min": float(raw_likelihood_f.min().item()),
+                    "scaling_raw_min": float(raw_likelihood_s.min().item()),
+                    "feature_p_mean": float(likelihood_f.mean().item()),
+                    "scaling_p_mean": float(likelihood_s.mean().item()),
+                    "feature_bits_per_channel": float(bits_f.mean().item()),
+                    "scaling_bits_per_channel": float(bits_s.mean().item()),
+                }
+            )
+
+    eq7_diagnostic: Optional[Dict[str, Any]] = None
+    if include_eq7_diagnostic:
+        with torch.no_grad():
+            p_f_eq7, _ = compute_gaussian_likelihood(
+                values=feature_values.detach(),
+                mean=entropy_params.feature_mean.detach(),
+                std=entropy_params.feature_std.detach(),
+                step=feature_step.detach(),
+                p_min=p_min,
+                interval_half_width_scale=1.0,
+            )
+            p_s_eq7, _ = compute_gaussian_likelihood(
+                values=scaling_values.detach(),
+                mean=entropy_params.scaling_mean.detach(),
+                std=entropy_params.scaling_std.detach(),
+                step=scaling_step.detach(),
+                p_min=p_min,
+                interval_half_width_scale=1.0,
+            )
+            eq7_rate_f = float((-torch.log2(p_f_eq7)).sum().item() / denom)
+            eq7_rate_s = float((-torch.log2(p_s_eq7)).sum().item() / denom)
+            eq7_rate_total = eq7_rate_f + eq7_rate_s
+            exact_total = float(rate_loss.detach().item())
+            eq7_diagnostic = {
+                "rate_f_bits_per_splat": eq7_rate_f,
+                "rate_s_bits_per_splat": eq7_rate_s,
+                "rate_total_bits_per_splat": eq7_rate_total,
+                "exact_rate_total_bits_per_splat": exact_total,
+                "ratio_eq7_to_exact": (eq7_rate_total / exact_total) if exact_total > 0.0 else None,
+                "note": "Read-only diagnostic using unnormalized +-Q interval (Paper Eq. 7); never used for training loss or arithmetic coding.",
+            }
+
+    return {
+        "rate_loss": rate_loss,
+        "rate_f": rate_f,
+        "rate_s": rate_s,
+        "bits_f": bits_f,
+        "bits_s": bits_s,
+        "likelihood_f": likelihood_f,
+        "likelihood_s": likelihood_s,
+        "num_gaussians": int(num_gaussians),
+        "unit": "bits/splat",
+        "lower_bound_stats": lower_bound_stats,
+        "eq7_diagnostic": eq7_diagnostic,
+    }
+
+
+@dataclass
+class CompressionForwardBatch:
+    """Self-contained quantized forward pass outputs for rendering and rate loss.
+
+    Never mutates underlying nn.Parameter tensors inside SmolGaussianModel.
+    """
+
+    mode: str
+    xyz: torch.Tensor
+    entropy_params: EntropyParameters
+    quantized_feature: torch.Tensor
+    quantized_log_scaling: torch.Tensor
+    effective_scaling_controller: torch.Tensor
+    feature_symbols: Optional[torch.Tensor]
+    scaling_symbols: Optional[torch.Tensor]
+    rate_loss: torch.Tensor
+    rate_f: torch.Tensor
+    rate_s: torch.Tensor
+    likelihood_f: torch.Tensor
+    likelihood_s: torch.Tensor
+    lower_bound_stats: Dict[str, float]
+    eq7_diagnostic: Optional[Dict[str, Any]]
+    unit: str = "bits/splat"
+
+
+_MODE_ALIASES = {
+    "train": "train",
+    "eval": "eval_hard",
+    "eval_hard": "eval_hard",
+    "encode": "encode",
+    "decode": "decode",
+}
+
+
+def prepare_compression_batch(
+    model: "SmolGaussianModel",
+    mode: str = "train",
+    generator: Optional[torch.Generator] = None,
+    chunk_size: Optional[int] = None,
+    detach_coords: bool = True,
+    p_min: float = 1e-6,
+    max_abs_symbol: int = (1 << 23) - 1,
+    include_eq7_diagnostic: bool = False,
+    check_finite_scaling: bool = True,
+    check_symbol_bounds: bool = True,
+    compute_stats: bool = True,
+    return_stats: bool = False,
+    feature_symbols: Optional[torch.Tensor] = None,
+    scaling_symbols: Optional[torch.Tensor] = None,
+    override_xyz: Optional[torch.Tensor] = None,
+) -> CompressionForwardBatch:
+    """Run Binary Hash Grid -> MLP_h -> Quantization -> Gaussian NLL without mutating parameters.
+
+    Modes:
+        - 'train': additive uniform noise on _feature and _scaling_controller (log-space)
+        - 'eval' / 'eval_hard': deterministic hard rounding & dequantization
+        - 'encode': deterministic hard rounding + int32 symbols for arithmetic coding
+        - 'decode': dequantizes caller-supplied integer symbols without reading raw attributes
+    """
+    if mode not in _MODE_ALIASES:
+        raise ValueError(f"Unsupported mode {mode!r}; expected one of {tuple(_MODE_ALIASES.keys())}.")
+    norm_mode = _MODE_ALIASES[mode]
+
+    xyz = model.get_xyz if override_xyz is None else override_xyz
+    entropy_mode = "train" if norm_mode == "train" else ("eval" if norm_mode == "eval_hard" else norm_mode)
+    entropy_params = model.predict_entropy_parameters(
+        xyz=xyz,
+        mode=entropy_mode,
+        detach_coords=detach_coords,
+        chunk_size=chunk_size,
+        return_stats=return_stats,
+    )
+
+    feature_step = entropy_params.feature_step
+    scaling_step = entropy_params.scaling_step
+
+    if norm_mode == "train":
+        if feature_symbols is not None or scaling_symbols is not None:
+            raise ValueError("feature_symbols and scaling_symbols cannot be passed in mode='train'.")
+        raw_feature = model.get_feature
+        raw_log_scaling = model.get_scaling_controller_raw
+        quantized_feature = training_quantization(raw_feature, feature_step, generator=generator)
+        quantized_log_scaling = training_quantization(
+            raw_log_scaling, scaling_step, generator=generator
+        )
+        out_feature_symbols: Optional[torch.Tensor] = None
+        out_scaling_symbols: Optional[torch.Tensor] = None
+    elif norm_mode in ("eval_hard", "encode"):
+        if feature_symbols is not None or scaling_symbols is not None:
+            raise ValueError(
+                f"feature_symbols and scaling_symbols cannot be passed in mode={mode!r}."
+            )
+        raw_feature = model.get_feature
+        raw_log_scaling = model.get_scaling_controller_raw
+        quantized_feature, out_feature_symbols = hard_quantization(
+            raw=raw_feature,
+            step=feature_step,
+            max_abs_symbol=max_abs_symbol,
+            check_bounds=check_symbol_bounds,
+        )
+        quantized_log_scaling, out_scaling_symbols = hard_quantization(
+            raw=raw_log_scaling,
+            step=scaling_step,
+            max_abs_symbol=max_abs_symbol,
+            check_bounds=check_symbol_bounds,
+        )
+    else:  # norm_mode == "decode"
+        if feature_symbols is None or scaling_symbols is None:
+            raise ValueError("feature_symbols and scaling_symbols must be provided in mode='decode'.")
+        quantized_feature = dequantization(
+            symbols=feature_symbols,
+            step=feature_step,
+            check_bounds=check_symbol_bounds,
+        )
+        quantized_log_scaling = dequantization(
+            symbols=scaling_symbols,
+            step=scaling_step,
+            check_bounds=check_symbol_bounds,
+        )
+        out_feature_symbols = feature_symbols
+        out_scaling_symbols = scaling_symbols
+
+    effective_scaling_controller = activate_quantized_scaling_controller(
+        quantized_log_scaling,
+        check_finite=check_finite_scaling,
+    )
+
+    nll = compute_gaussian_nll_rate_loss(
+        feature_values=quantized_feature,
+        scaling_values=quantized_log_scaling,
+        entropy_params=entropy_params,
+        p_min=p_min,
+        include_eq7_diagnostic=include_eq7_diagnostic,
+        compute_stats=compute_stats,
+    )
+
+    return CompressionForwardBatch(
+        mode=norm_mode,
+        xyz=xyz,
+        entropy_params=entropy_params,
+        quantized_feature=quantized_feature,
+        quantized_log_scaling=quantized_log_scaling,
+        effective_scaling_controller=effective_scaling_controller,
+        feature_symbols=out_feature_symbols,
+        scaling_symbols=out_scaling_symbols,
+        rate_loss=nll["rate_loss"],
+        rate_f=nll["rate_f"],
+        rate_s=nll["rate_s"],
+        likelihood_f=nll["likelihood_f"],
+        likelihood_s=nll["likelihood_s"],
+        lower_bound_stats=nll["lower_bound_stats"],
+        eq7_diagnostic=nll["eq7_diagnostic"],
+        unit=nll["unit"],
+    )

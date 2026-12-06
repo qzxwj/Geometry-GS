@@ -7,6 +7,7 @@
 # and manages parameters, optimizer registration (8 groups), and serialization.
 #
 
+import math
 import os
 import warnings
 from typing import Any, Dict, List, Optional, Tuple
@@ -20,10 +21,18 @@ from torch import nn
 from scene.smol_attribute_decoder import SmolAttributeDecoder
 from utils.general_utils import get_expon_lr_func
 from utils.graphics_utils import BasicPointCloud
-from utils.smol_dedup import SmolGeometrySnapshot, build_geometry_compression_snapshot
+from utils.smol_dedup import SmolGeometrySnapshot, build_geometry_compression_snapshot, deduplicate_voxels
+from utils.smol_entropy_model import (
+    EntropyParameters,
+    SmolEntropyContextConfig,
+    SmolEntropyContextModel,
+    SmolProbabilityMLPConfig,
+)
 from utils.smol_geometry import (
     SmolAABB,
     compute_aabb,
+    dequantize_xyz,
+    morton_to_binary,
     validate_geometry_metadata,
     xyz_to_octree_binary_code,
 )
@@ -81,6 +90,7 @@ class SmolGaussianModel(nn.Module):
         "scaling_controller": "_scaling_controller",
     }
     MLP_ATTR_NAMES = SmolAttributeDecoder.MLP_NAMES
+    ENTROPY_GROUP_NAMES = ("hash", "mlp_h")
     ADC_BUFFER_SPECS: Tuple[Tuple[str, int, torch.dtype], ...] = (
         ("grad_accum", 1, torch.float32),
         ("grad_count", 1, torch.int64),
@@ -181,6 +191,7 @@ class SmolGaussianModel(nn.Module):
         self.rotation_activation = torch.nn.functional.normalize
 
         self._init_decoder_mlps()
+        self.entropy_context: Optional[SmolEntropyContextModel] = None
 
         self.optimizer: Optional[torch.optim.Adam] = None
         self._lr_schedulers: Dict[str, Any] = {}
@@ -193,6 +204,12 @@ class SmolGaussianModel(nn.Module):
         self._geometry_cache_version: int = 0
         self._cached_morton_codes: Optional[torch.Tensor] = None
         self._cached_octree_code: Optional[torch.Tensor] = None
+        self.geometry_committed: bool = False
+        self.xyz_frozen: bool = False
+        self._committed_voxel_indices: Optional[torch.Tensor] = None
+        self._committed_morton_codes: Optional[torch.Tensor] = None
+        self._committed_octree_code: Optional[torch.Tensor] = None
+        self._geometry_commit_metadata: Optional[Dict[str, Any]] = None
         self._id_to_row_cache: Optional[Dict[int, int]] = None
         self._next_gaussian_id: int = 0
         self.init_adc_state(0)
@@ -243,6 +260,18 @@ class SmolGaussianModel(nn.Module):
     @property
     def mlp_oct(self) -> nn.Module:
         return self.attribute_decoder.mlp_oct
+
+    @property
+    def has_entropy_context(self) -> bool:
+        return self.entropy_context is not None
+
+    @property
+    def hash_grid(self) -> Optional[nn.Module]:
+        return None if self.entropy_context is None else self.entropy_context.hash_grid
+
+    @property
+    def mlp_h(self) -> Optional[nn.Module]:
+        return None if self.entropy_context is None else self.entropy_context.mlp_h
 
     @property
     def num_gaussians(self) -> int:
@@ -312,6 +341,21 @@ class SmolGaussianModel(nn.Module):
                 "octree_code": empty_code,
                 "voxel_indices": torch.empty((0, 3), dtype=torch.int64, device=self.device),
                 "morton_codes": torch.empty((0,), dtype=torch.int64, device=self.device),
+                "aabb": self._aabb,
+            }
+
+        if (
+            self.geometry_committed
+            and aabb is None
+            and self._committed_octree_code is not None
+        ):
+            self._geometry_cache_valid = True
+            if not return_details:
+                return self._committed_octree_code
+            return {
+                "octree_code": self._committed_octree_code,
+                "voxel_indices": self._committed_voxel_indices,
+                "morton_codes": self._committed_morton_codes,
                 "aabb": self._aabb,
             }
 
@@ -513,6 +557,20 @@ class SmolGaussianModel(nn.Module):
             },
         }
 
+    @staticmethod
+    def _build_lr_scheduler(cfg: Dict[str, Any]):
+        base_fn = get_expon_lr_func(
+            lr_init=float(cfg["lr_init"]),
+            lr_final=float(cfg["lr_final"]),
+            lr_delay_steps=0,
+            lr_delay_mult=1.0,
+            max_steps=int(cfg["max_steps"]),
+        )
+        if cfg.get("clock") == "local":
+            start_step = int(cfg.get("start_step", 0))
+            return lambda step, _fn=base_fn, _start=start_step: _fn(max(0, int(step) - _start))
+        return base_fn
+
     def training_setup(self, training_args: Any = None) -> None:
         """Register Abstract Gaussian parameters and 5 decoder MLPs with Table A5 LR schedulers."""
         if self.num_gaussians == 0:
@@ -558,20 +616,82 @@ class SmolGaussianModel(nn.Module):
             },
         ]
 
+        if self.entropy_context is not None:
+            ec_groups, ec_lr_configs = self.entropy_context.build_optimizer_param_groups_and_lr_configs()
+            param_groups.extend(ec_groups)
+            lr_configs.update(ec_lr_configs)
+
         self.optimizer = torch.optim.Adam(param_groups, lr=0.0, eps=1e-15)
         self._lr_configs = {name: dict(cfg) for name, cfg in lr_configs.items()}
         self.current_iteration = 0
         self._lr_schedulers = {
-            name: get_expon_lr_func(
-                lr_init=cfg["lr_init"],
-                lr_final=cfg["lr_final"],
-                lr_delay_steps=0,
-                lr_delay_mult=1.0,
-                max_steps=cfg["max_steps"],
-            )
+            name: self._build_lr_scheduler(cfg)
             for name, cfg in lr_configs.items()
         }
         self.verify_optimizer_registration()
+
+    def attach_entropy_context(
+        self,
+        config: Optional[SmolEntropyContextConfig] = None,
+        init_hash_bound: bool = True,
+        register_in_optimizer: bool = True,
+        hash_bound: Optional[Any] = None,
+    ) -> SmolEntropyContextModel:
+        """Attach SmolEntropyContextModel (Hash Grid + MLP_h) and optionally register in optimizer."""
+        if self.entropy_context is not None:
+            raise RuntimeError("entropy_context is already attached to SmolGaussianModel.")
+
+        resolved_cfg = (
+            config
+            if config is not None
+            else SmolEntropyContextConfig(
+                mlp_config=SmolProbabilityMLPConfig(feat_dim=self.feat_dim)
+            )
+        )
+        if resolved_cfg.mlp_config.feat_dim != self.feat_dim:
+            raise ValueError(
+                f"Entropy context feat_dim ({resolved_cfg.mlp_config.feat_dim}) does not match "
+                f"model feat_dim ({self.feat_dim})."
+            )
+
+        ctx = SmolEntropyContextModel(
+            config=resolved_cfg,
+            hash_bound=hash_bound,
+            device=self.device,
+        )
+        if hash_bound is None and init_hash_bound and self.num_gaussians > 0:
+            ctx.init_hash_bound_from_xyz(self._xyz.detach())
+
+        self.entropy_context = ctx
+
+        if register_in_optimizer and self.optimizer is not None:
+            existing_names = {g.get("name") for g in self.optimizer.param_groups}
+            ec_groups, ec_lr_configs = ctx.build_optimizer_param_groups_and_lr_configs()
+            for pg in ec_groups:
+                gname = pg["name"]
+                if gname in existing_names:
+                    raise RuntimeError(f"Optimizer already contains param group {gname!r}.")
+                self.optimizer.add_param_group(pg)
+            for name, cfg in ec_lr_configs.items():
+                self._lr_configs[name] = dict(cfg)
+                self._lr_schedulers[name] = self._build_lr_scheduler(cfg)
+            self.update_learning_rate(self.current_iteration)
+            self.verify_optimizer_registration()
+
+        return ctx
+
+    def predict_entropy_parameters(
+        self,
+        xyz: Optional[torch.Tensor] = None,
+        **kwargs: Any,
+    ) -> EntropyParameters:
+        """Predict feature and log-scale probability parameters + shared steps."""
+        if self.entropy_context is None:
+            raise RuntimeError(
+                "entropy_context is not attached. Call attach_entropy_context() first."
+            )
+        target_xyz = self._xyz if xyz is None else xyz
+        return self.entropy_context.predict_entropy_parameters(target_xyz, **kwargs)
 
     def verify_optimizer_registration(self) -> None:
         """Verify 1-to-1 optimizer registration with no duplicates, unmanaged params, or legacy groups."""
@@ -592,6 +712,9 @@ class SmolGaussianModel(nn.Module):
             elif name in self.MLP_ATTR_NAMES:
                 if len(group["params"]) < 1:
                     raise AssertionError(f"Decoder group '{name}' must hold at least 1 tensor.")
+            elif self.entropy_context is not None and name in self.ENTROPY_GROUP_NAMES:
+                if len(group["params"]) < 1:
+                    raise AssertionError(f"Entropy context group '{name}' must hold at least 1 tensor.")
             else:
                 raise AssertionError(f"Unexpected optimizer param group: {name}")
             group_names.append(name)
@@ -600,12 +723,40 @@ class SmolGaussianModel(nn.Module):
         if len(set(registered_ids)) != len(registered_ids):
             raise AssertionError("Duplicate parameter detected in optimizer param_groups.")
 
-        model_param_ids = [id(p) for p in self.parameters() if p.requires_grad]
+        model_param_ids = [
+            id(p)
+            for p in self.parameters()
+            if p.requires_grad or (self.xyz_frozen and p is self._xyz)
+        ]
         if set(model_param_ids) != set(registered_ids):
             raise AssertionError("Mismatch between trainable nn.Parameters and optimizer param_groups.")
+        if self.xyz_frozen:
+            if isinstance(self._xyz, nn.Parameter) and self._xyz.requires_grad:
+                raise AssertionError("_xyz must have requires_grad=False when xyz_frozen=True.")
+            if self._xyz.grad is not None:
+                raise AssertionError("_xyz.grad must be None when xyz_frozen=True.")
 
         if set(group_names) != set(self._lr_schedulers.keys()):
             raise AssertionError("Mismatch between optimizer group names and LR schedulers.")
+
+    @torch.no_grad()
+    def project_log_scaling_controller(self, min_log: float = -12.0, max_log: float = 5.0) -> int:
+        """Project log-space scaling controllers into a finite range. Returns clamped elements."""
+        min_val = float(min_log)
+        max_val = float(max_log)
+        if not (math.isfinite(min_val) and math.isfinite(max_val)):
+            raise ValueError(f"Expected finite bounds, got {min_log}, {max_log}.")
+        if not (min_val < max_val):
+            raise ValueError(f"Expected min_log < max_log, got {min_log}, {max_log}.")
+        values = self._scaling_controller.data
+        if values.numel() == 0:
+            return 0
+        projected = values.clamp(min_val, max_val)
+        changed = projected != values
+        n_changed = int(changed.sum().item())
+        if n_changed:
+            values.copy_(projected)
+        return n_changed
 
     def update_learning_rate(self, iteration: int) -> Dict[str, float]:
         """Update learning rate per step following Smol-GS v3 Appendix A.2 Eq. (9)."""
@@ -616,7 +767,10 @@ class SmolGaussianModel(nn.Module):
         updated: Dict[str, float] = {}
         for param_group in self.optimizer.param_groups:
             name = param_group["name"]
-            lr = float(self._lr_schedulers[name](self.current_iteration))
+            if name == "xyz" and self.xyz_frozen:
+                lr = 0.0
+            else:
+                lr = float(self._lr_schedulers[name](self.current_iteration))
             param_group["lr"] = lr
             updated[name] = lr
         return updated
@@ -636,6 +790,9 @@ class SmolGaussianModel(nn.Module):
             if name == "mlp_oct" and self.pos_encoding_mode == "zero_placeholder":
                 active = False
                 status = "registered_bypassed_zero_placeholder"
+            elif name in self.ENTROPY_GROUP_NAMES:
+                active = False
+                status = "registered_idle_no_nll_yet"
             else:
                 active = True
                 status = "active"
@@ -649,6 +806,8 @@ class SmolGaussianModel(nn.Module):
                     "lr_init": float(cfg.get("lr_init", group["lr"])),
                     "lr_final": float(cfg.get("lr_final", group["lr"])),
                     "max_steps": int(cfg.get("max_steps", 30_000)),
+                    "clock": str(cfg.get("clock", "global")),
+                    "start_step": int(cfg.get("start_step", 0)),
                     "current_lr": float(group["lr"]),
                     "has_adam_state": has_state,
                     "device": str(params[0].device),
@@ -1105,6 +1264,7 @@ class SmolGaussianModel(nn.Module):
         param_shape_before: Tuple[int, ...],
         ext_tensor: Optional[torch.Tensor] = None,
         keep_mask: Optional[torch.Tensor] = None,
+        gather_indices: Optional[torch.Tensor] = None,
     ) -> Optional[Dict[str, Any]]:
         """Safely migrate an Adam state dict across cat/prune/replace without mutating stored_state."""
         if stored_state is None:
@@ -1148,6 +1308,10 @@ class SmolGaussianModel(nn.Module):
                     assert keep_mask is not None
                     mask_on_state_dev = keep_mask.to(device=state_val.device, dtype=torch.bool)
                     new_state[state_key] = state_val.detach()[mask_on_state_dev].clone()
+                elif mode == "gather":
+                    assert gather_indices is not None
+                    idx_on_state_dev = gather_indices.to(device=state_val.device, dtype=torch.long)
+                    new_state[state_key] = state_val.detach()[idx_on_state_dev].clone()
                 else:
                     raise ValueError(f"Unknown optimizer state migration mode: {mode!r}.")
             else:
@@ -1267,6 +1431,13 @@ class SmolGaussianModel(nn.Module):
                             )
                     if sv.is_floating_point() and not bool(torch.isfinite(sv).all().item()):
                         raise AssertionError(f"Optimizer state '{sk}' contains NaN or Inf.")
+
+        if self.optimizer is not None and self.xyz_frozen:
+            xyz_group = next((g for g in self.optimizer.param_groups if g.get("name") == "xyz"), None)
+            if xyz_group is None:
+                raise AssertionError("Expected 'xyz' group in optimizer even when xyz_frozen=True.")
+            if float(xyz_group["lr"]) != 0.0:
+                raise AssertionError(f"Frozen 'xyz' group lr must be 0.0, got {xyz_group['lr']}.")
 
         return {
             "num_gaussians": n_pts,
@@ -1607,6 +1778,161 @@ class SmolGaussianModel(nn.Module):
             "is_noop": False,
         }
 
+    @torch.no_grad()
+    def commit_coordinate_quantization(
+        self,
+        depth: Optional[int] = None,
+        policy: str = "first",
+        aabb: Optional[SmolAABB] = None,
+        freeze_xyz: bool = True,
+        out_of_bounds: str = "raise",
+    ) -> Dict[str, Any]:
+        """Atomically quantize coordinates, deduplicate voxel collisions, reorder by Morton, and commit Stage 5 geometry."""
+        if self.geometry_committed:
+            raise RuntimeError("Coordinate quantization has already been committed on this model.")
+        num_total = self.num_gaussians
+        if num_total == 0:
+            raise ValueError("Cannot commit coordinate quantization on empty model (N=0).")
+
+        self.validate_dynamic_state(check_optimizer=(self.optimizer is not None))
+        resolved_depth = int(self.octree_depth if depth is None else depth)
+        if resolved_depth != self.octree_depth:
+            raise ValueError(
+                f"commit_coordinate_quantization depth {resolved_depth} != model.octree_depth {self.octree_depth}."
+            )
+
+        xyz_src = self._xyz.detach()
+        if aabb is None:
+            frozen_aabb = compute_aabb(xyz_src, depth=resolved_depth, is_frozen=True)
+        else:
+            validate_geometry_metadata(
+                aabb,
+                depth=resolved_depth,
+                expected_mlp_oct_in_dim=self.octree_code_dim,
+            )
+            frozen_aabb = aabb.to(device=self.device, dtype=torch.float32).freeze()
+
+        dedup = deduplicate_voxels(
+            xyz=xyz_src,
+            aabb=frozen_aabb,
+            depth=resolved_depth,
+            policy=policy,
+            out_of_bounds=out_of_bounds,
+            validate_inputs=True,
+        )
+        idx = dedup.sorted_keep_indices.to(device=self.device, dtype=torch.long)
+        quantized_xyz = dequantize_xyz(
+            dedup.unique_voxel_indices,
+            frozen_aabb,
+            depth=resolved_depth,
+            output_dtype=torch.float32,
+            validate_inputs=False,
+        )
+        octree_code = morton_to_binary(
+            dedup.unique_morton_codes,
+            depth=resolved_depth,
+            dtype=self._feature.dtype,
+            validate_inputs=False,
+        )
+
+        # Stage all replacements BEFORE committing so any validation error leaves state intact.
+        staged_params: Dict[str, nn.Parameter] = {
+            "xyz": nn.Parameter(quantized_xyz.clone(), requires_grad=not bool(freeze_xyz)),
+            "feature": nn.Parameter(self._feature.detach()[idx].clone().requires_grad_(True)),
+            "scaling_controller": nn.Parameter(
+                self._scaling_controller.detach()[idx].clone().requires_grad_(True)
+            ),
+        }
+
+        staged_opt_updates: List[Tuple[Dict[str, Any], nn.Parameter, nn.Parameter, Optional[Dict[str, Any]]]] = []
+        if self.optimizer is not None:
+            for group in self.optimizer.param_groups:
+                gname = group["name"]
+                if gname not in self.PARAM_ATTR_MAP:
+                    continue
+                old_param = group["params"][0]
+                stored_state = self.optimizer.state.get(old_param, None)
+                if gname == "xyz" and freeze_xyz:
+                    new_state = None
+                else:
+                    new_state = self._migrate_adam_state_entry(
+                        stored_state=stored_state,
+                        mode="gather",
+                        param_shape_before=tuple(old_param.shape),
+                        gather_indices=idx,
+                    )
+                staged_opt_updates.append((group, old_param, staged_params[gname], new_state))
+
+        staged_buffers: Dict[str, torch.Tensor] = {
+            buf_name: getattr(self, buf_name).detach()[idx].clone()
+            for buf_name, _, _ in self.ADC_BUFFER_SPECS
+        }
+        kept_ids = self.gaussian_id.detach()[idx].clone()
+
+        hash_bound_meta = (
+            self.entropy_context.get_hash_bound().to_dict()
+            if (self.entropy_context is not None and self.entropy_context.has_hash_bound)
+            else None
+        )
+        commit_meta: Dict[str, Any] = {
+            "xyz_min": [float(v) for v in frozen_aabb.xyz_min.detach().cpu().tolist()],
+            "xyz_max": [float(v) for v in frozen_aabb.xyz_max.detach().cpu().tolist()],
+            "voxel_size": [float(v) for v in frozen_aabb.voxel_size.detach().cpu().tolist()],
+            "octree_depth": int(resolved_depth),
+            "morton_bit_convention": "x_msb_y_mid_z_lsb_per_level",
+            "canonical_order": "morton_ascending",
+            "dedup_policy": str(policy),
+            "freeze_xyz": bool(freeze_xyz),
+            "num_before": int(dedup.stats.num_original),
+            "num_unique": int(dedup.stats.num_unique_voxels),
+            "num_removed": int(dedup.stats.num_duplicate_gaussians),
+            "collision_ratio": float(dedup.stats.collision_ratio),
+            "hash_bound": hash_bound_meta,
+        }
+
+        # Atomic commit phase
+        for group, old_param, new_param, new_state in staged_opt_updates:
+            if old_param in self.optimizer.state:
+                del self.optimizer.state[old_param]
+            if new_state is not None:
+                self.optimizer.state[new_param] = new_state
+            group["params"][0] = new_param
+            if group["name"] == "xyz" and freeze_xyz:
+                group["lr"] = 0.0
+
+        for name, attr_name in self.PARAM_ATTR_MAP.items():
+            setattr(self, attr_name, staged_params[name])
+        for buf_name, buf_val in staged_buffers.items():
+            setattr(self, buf_name, buf_val)
+        self.gaussian_id = kept_ids
+        self._id_to_row_cache = None
+
+        self._aabb = frozen_aabb
+        self.aabb_update_mode = "frozen"
+        self.geometry_committed = True
+        self.xyz_frozen = bool(freeze_xyz)
+        self._committed_voxel_indices = dedup.unique_voxel_indices.detach().clone()
+        self._committed_morton_codes = dedup.unique_morton_codes.detach().clone()
+        self._committed_octree_code = octree_code.detach().clone()
+        self._geometry_commit_metadata = commit_meta
+
+        self.invalidate_geometry_cache(refresh_aabb=False)
+        self._geometry_cache_valid = True
+        self.validate_dynamic_state(check_optimizer=(self.optimizer is not None))
+
+        return {
+            "num_before": int(dedup.stats.num_original),
+            "num_unique": int(dedup.stats.num_unique_voxels),
+            "num_removed": int(dedup.stats.num_duplicate_gaussians),
+            "collision_ratio": float(dedup.stats.collision_ratio),
+            "sorted_keep_indices": idx.clone(),
+            "aabb": frozen_aabb,
+            "voxel_indices": self._committed_voxel_indices.clone(),
+            "morton_codes": self._committed_morton_codes.clone(),
+            "octree_code": self._committed_octree_code.clone(),
+            "metadata": dict(commit_meta),
+        }
+
     def _update_optimizer_tensor(
         self,
         group: Dict[str, Any],
@@ -1731,7 +2057,7 @@ class SmolGaussianModel(nn.Module):
                 },
                 "param_groups": [dict(g) for g in raw_opt["param_groups"]],
             }
-        return {
+        payload = {
             "format_name": self.FORMAT_NAME,
             "format_version": self.FORMAT_VERSION,
             "decoder_version": self.DECODER_VERSION,
@@ -1766,6 +2092,25 @@ class SmolGaussianModel(nn.Module):
                 "next_gaussian_id": int(self._next_gaussian_id),
             },
         }
+        if self.entropy_context is not None:
+            payload["entropy_context"] = self.entropy_context.capture_state()
+        if self.geometry_committed:
+            payload["committed_geometry"] = {
+                "geometry_committed": True,
+                "xyz_frozen": bool(self.xyz_frozen),
+                "voxel_indices": (
+                    self._committed_voxel_indices.detach().cpu().clone()
+                    if self._committed_voxel_indices is not None
+                    else None
+                ),
+                "morton_codes": (
+                    self._committed_morton_codes.detach().cpu().clone()
+                    if self._committed_morton_codes is not None
+                    else None
+                ),
+                "metadata": dict(self._geometry_commit_metadata or {}),
+            }
+        return payload
 
     def restore(
         self,
@@ -1851,7 +2196,54 @@ class SmolGaussianModel(nn.Module):
         for name in self.MLP_ATTR_NAMES:
             getattr(self, name).load_state_dict(mlp_states[name], strict=True)
 
-        self._xyz = nn.Parameter(params["xyz"].to(device=self.device, dtype=torch.float32).requires_grad_(True))
+        ec_payload = model_state.get("entropy_context")
+        if ec_payload is not None:
+            ec_cfg = SmolEntropyContextConfig.from_dict(ec_payload["config"])
+            ctx = SmolEntropyContextModel(config=ec_cfg, device=self.device)
+            ctx.restore_state(ec_payload)
+            self.entropy_context = ctx
+        else:
+            self.entropy_context = None
+
+        committed_geo = model_state.get("committed_geometry")
+        if isinstance(committed_geo, dict) and committed_geo.get("geometry_committed", False):
+            self.geometry_committed = True
+            self.xyz_frozen = bool(committed_geo.get("xyz_frozen", True))
+            v_idx = committed_geo.get("voxel_indices")
+            m_codes = committed_geo.get("morton_codes")
+            self._committed_voxel_indices = (
+                v_idx.to(device=self.device, dtype=torch.int64).clone()
+                if v_idx is not None
+                else None
+            )
+            self._committed_morton_codes = (
+                m_codes.to(device=self.device, dtype=torch.int64).clone()
+                if m_codes is not None
+                else None
+            )
+            self._committed_octree_code = (
+                morton_to_binary(
+                    self._committed_morton_codes,
+                    depth=self.octree_depth,
+                    dtype=torch.float32,
+                    validate_inputs=False,
+                )
+                if self._committed_morton_codes is not None
+                else None
+            )
+            self._geometry_commit_metadata = dict(committed_geo.get("metadata") or {})
+        else:
+            self.geometry_committed = False
+            self.xyz_frozen = False
+            self._committed_voxel_indices = None
+            self._committed_morton_codes = None
+            self._committed_octree_code = None
+            self._geometry_commit_metadata = None
+
+        self._xyz = nn.Parameter(
+            params["xyz"].to(device=self.device, dtype=torch.float32),
+            requires_grad=not self.xyz_frozen,
+        )
         self._feature = nn.Parameter(
             params["feature"].to(device=self.device, dtype=torch.float32).requires_grad_(True)
         )
@@ -1886,13 +2278,7 @@ class SmolGaussianModel(nn.Module):
             if training_args is None and isinstance(saved_lr_configs, dict) and set(saved_lr_configs.keys()) == set(self._lr_configs.keys()):
                 self._lr_configs = {k: dict(v) for k, v in saved_lr_configs.items()}
                 self._lr_schedulers = {
-                    name: get_expon_lr_func(
-                        lr_init=cfg_item["lr_init"],
-                        lr_final=cfg_item["lr_final"],
-                        lr_delay_steps=0,
-                        lr_delay_mult=1.0,
-                        max_steps=cfg_item["max_steps"],
-                    )
+                    name: self._build_lr_scheduler(cfg_item)
                     for name, cfg_item in self._lr_configs.items()
                 }
             if opt_dict is not None:

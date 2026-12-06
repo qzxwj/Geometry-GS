@@ -1,0 +1,508 @@
+"""Smol-GS Stage 4 (20k-30k) Feature Compression Training Hooks & Evaluators (Step 6.7).
+
+Connects Step 6.3 Binary Hash Grid, Step 6.4 MLP_h, Step 6.5 Adaptive Quantization +
+Gaussian NLL Rate Loss, and Step 6.6 Arithmetic Codec into SmolStageTrainer without
+mutating Stage 1-3 behavior or prematurely triggering Stage 5 coordinate compression.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Any, Dict, List, Optional, Sequence
+
+import numpy as np
+import torch
+
+from gaussian_renderer.smol_renderer import render_smol
+from scene.smol_gaussian_model import SmolGaussianModel
+from utils.image_utils import psnr
+from utils.loss_utils import ssim
+from utils.smol_attribute_codec import (
+    DEFAULT_CONTEXT_BATCH_SIZE,
+    DEFAULT_CUDA_CHUNK_SIZE,
+    canonicalize_continuous_attributes,
+    decode_model_attributes_bundle,
+    encode_model_attributes_bundle,
+)
+from utils.smol_entropy_model import SmolEntropyContextConfig, SmolProbabilityMLPConfig
+from utils.smol_quantization import (
+    CompressionForwardBatch,
+    SmolQuantizationConfig,
+    prepare_compression_batch,
+)
+from utils.smol_scheduler import SmolCompressionHooks
+
+
+def _tensor_dist_stats(tensor: torch.Tensor) -> Dict[str, Any]:
+    arr = tensor.detach().float().reshape(-1).cpu().numpy()
+    if arr.size == 0:
+        return {"count": 0}
+    q = np.quantile(arr, [0.0, 0.05, 0.5, 0.95, 1.0]).tolist()
+    return {
+        "shape": list(tensor.shape),
+        "count": int(arr.size),
+        "min": float(q[0]),
+        "p05": float(q[1]),
+        "median": float(q[2]),
+        "p95": float(q[3]),
+        "max": float(q[4]),
+        "mean": float(np.mean(arr)),
+        "std": float(np.std(arr)),
+    }
+
+
+def _quant_error_stats(raw: torch.Tensor, quantized: torch.Tensor) -> Dict[str, float]:
+    diff = (quantized.detach() - raw.detach()).float()
+    abs_diff = diff.abs()
+    return {
+        "mae": float(abs_diff.mean().item()) if diff.numel() > 0 else 0.0,
+        "rmse": float(torch.sqrt((diff * diff).mean()).item()) if diff.numel() > 0 else 0.0,
+        "max_abs": float(abs_diff.max().item()) if diff.numel() > 0 else 0.0,
+    }
+
+
+@dataclass
+class SmolFeatureCompressionConfig:
+    """Persisted Stage 4 probability, quantization, and context forward configuration."""
+
+    quant_config: SmolQuantizationConfig = field(default_factory=SmolQuantizationConfig)
+    entropy_context_config: SmolEntropyContextConfig = field(
+        default_factory=SmolEntropyContextConfig
+    )
+    chunk_size: Optional[int] = None
+    detach_coords: bool = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "quant_config": asdict(self.quant_config),
+            "entropy_context_config": self.entropy_context_config.to_dict(),
+            "chunk_size": None if self.chunk_size is None else int(self.chunk_size),
+            "detach_coords": bool(self.detach_coords),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "SmolFeatureCompressionConfig":
+        q_raw = data.get("quant_config", {})
+        quant_cfg = SmolQuantizationConfig(
+            p_min=float(q_raw.get("p_min", 1e-6)),
+            max_abs_symbol=int(q_raw.get("max_abs_symbol", (1 << 23) - 1)),
+            step_min=float(q_raw.get("step_min", 1e-6)),
+            std_min=float(q_raw.get("std_min", 1e-6)),
+            log_base=float(q_raw.get("log_base", 2.0)),
+        )
+        ec_cfg = SmolEntropyContextConfig.from_dict(data["entropy_context_config"])
+        raw_cs = data.get("chunk_size", None)
+        return cls(
+            quant_config=quant_cfg,
+            entropy_context_config=ec_cfg,
+            chunk_size=None if raw_cs is None else int(raw_cs),
+            detach_coords=bool(data.get("detach_coords", True)),
+        )
+
+
+class SmolFeatureCompressionHooks(SmolCompressionHooks):
+    """Stage 4 compression hooks connecting Hash Grid, MLP_h, Quantizer, and Gaussian NLL."""
+
+    def __init__(self, config: Optional[SmolFeatureCompressionConfig] = None) -> None:
+        self.config = config if config is not None else SmolFeatureCompressionConfig()
+        self._entered_info: Optional[Dict[str, Any]] = None
+
+    def supports_feature_compression(self) -> bool:
+        return True
+
+    def supports_coordinate_compression(self) -> bool:
+        return False
+
+    def on_enter_feature_compression(
+        self,
+        model: SmolGaussianModel,
+        global_step: int,
+    ) -> Dict[str, Any]:
+        """Attach Hash Grid + MLP_h if missing, without resetting existing 8-group Adam states."""
+        if model.entropy_context is None:
+            ec_cfg = self.config.entropy_context_config
+            if ec_cfg.mlp_config.feat_dim != model.feat_dim:
+                ec_cfg = SmolEntropyContextConfig(
+                    hash_config=ec_cfg.hash_config,
+                    mlp_config=SmolProbabilityMLPConfig(
+                        input_dim=ec_cfg.mlp_config.input_dim,
+                        hidden_dim=ec_cfg.mlp_config.hidden_dim,
+                        num_layers=ec_cfg.mlp_config.num_layers,
+                        feat_dim=model.feat_dim,
+                        q_base_feature=ec_cfg.mlp_config.q_base_feature,
+                        q_base_scaling=ec_cfg.mlp_config.q_base_scaling,
+                        sigma_min=ec_cfg.mlp_config.sigma_min,
+                        q_min=ec_cfg.mlp_config.q_min,
+                    ),
+                    hash_lr_init=ec_cfg.hash_lr_init,
+                    hash_lr_final=ec_cfg.hash_lr_final,
+                    mlp_h_lr_init=ec_cfg.mlp_h_lr_init,
+                    mlp_h_lr_final=ec_cfg.mlp_h_lr_final,
+                    lr_horizon=ec_cfg.lr_horizon,
+                    lr_start_step=ec_cfg.lr_start_step,
+                )
+                self.config.entropy_context_config = ec_cfg
+            model.attach_entropy_context(
+                config=ec_cfg,
+                init_hash_bound=True,
+                register_in_optimizer=True,
+            )
+            newly_attached = True
+        else:
+            if not model.entropy_context.has_hash_bound and model.num_gaussians > 0:
+                model.entropy_context.init_hash_bound_from_xyz(model._xyz.detach())
+            model.verify_optimizer_registration()
+            newly_attached = False
+
+        model.entropy_context.train()
+        info = {
+            "global_step": int(global_step),
+            "newly_attached": bool(newly_attached),
+            "num_gaussians": int(model.num_gaussians),
+            "hash_bound": model.entropy_context.get_hash_bound().to_dict(),
+        }
+        self._entered_info = info
+        return info
+
+    def prepare_feature_compression_step(
+        self,
+        model: SmolGaussianModel,
+        global_step: int,
+        generator: Optional[torch.Generator] = None,
+        compute_stats: bool = True,
+    ) -> CompressionForwardBatch:
+        if model.entropy_context is None:
+            raise RuntimeError(
+                "entropy_context is not attached. Call on_enter_feature_compression() first."
+            )
+        if not model.entropy_context.training:
+            model.entropy_context.train()
+
+        return prepare_compression_batch(
+            model=model,
+            mode="train",
+            generator=generator,
+            chunk_size=self.config.chunk_size,
+            detach_coords=self.config.detach_coords,
+            p_min=self.config.quant_config.p_min,
+            max_abs_symbol=self.config.quant_config.max_abs_symbol,
+            include_eq7_diagnostic=False,
+            check_finite_scaling=bool(compute_stats),
+            check_symbol_bounds=False,
+            compute_stats=bool(compute_stats),
+            return_stats=False,
+        )
+
+    def compute_feature_rate_loss(
+        self,
+        model: SmolGaussianModel,
+        render_pkg: Dict[str, Any],
+        global_step: int,
+        lambda_q: float,
+        compression_batch: Optional[CompressionForwardBatch] = None,
+    ) -> Dict[str, Any]:
+        if compression_batch is None:
+            raise ValueError(
+                "compression_batch must be provided so Renderer and NLL share the exact same quantized proxy."
+            )
+        weighted = float(lambda_q) * compression_batch.rate_loss
+        return {
+            "rate_f": compression_batch.rate_f,
+            "rate_s": compression_batch.rate_s,
+            "rate_loss": compression_batch.rate_loss,
+            "weighted_rate_loss": weighted,
+            "lower_bound_stats": compression_batch.lower_bound_stats,
+            "unit": compression_batch.unit,
+        }
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {
+            "format_name": "smol_feature_compression_hooks",
+            "format_version": 1,
+            "config": self.config.to_dict(),
+        }
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        if not isinstance(state, dict) or state.get("format_name") != "smol_feature_compression_hooks":
+            raise ValueError(
+                f"Invalid feature compression hook state: {state.get('format_name')!r}."
+            )
+        if int(state.get("format_version", -1)) != 1:
+            raise ValueError(
+                f"Unsupported feature compression hook version: {state.get('format_version')!r}."
+            )
+        self.config = SmolFeatureCompressionConfig.from_dict(state["config"])
+
+
+@torch.no_grad()
+def _render_and_score_views(
+    model: SmolGaussianModel,
+    test_cams: Sequence[Any],
+    pipe: Any,
+    bg_color: torch.Tensor,
+    use_prefilter: bool,
+    override_feature: Optional[torch.Tensor] = None,
+    override_scaling_controller: Optional[torch.Tensor] = None,
+    lpips_fn: Optional[Any] = None,
+) -> Dict[str, float]:
+    psnr_vals: List[float] = []
+    ssim_vals: List[float] = []
+    lpips_vals: List[float] = []
+    for cam in test_cams:
+        pkg = render_smol(
+            viewpoint_camera=cam,
+            pc=model,
+            pipe=pipe,
+            bg_color=bg_color,
+            use_prefilter=bool(use_prefilter),
+            override_feature=override_feature,
+            override_scaling_controller=override_scaling_controller,
+            retain_grad=False,
+        )
+        rendered = torch.clamp(pkg["render"], 0.0, 1.0)
+        gt = torch.clamp(cam.original_image.to(rendered.device), 0.0, 1.0)
+        psnr_vals.append(float(psnr(rendered.unsqueeze(0), gt.unsqueeze(0)).mean().item()))
+        ssim_vals.append(float(ssim(rendered, gt).item()))
+        if lpips_fn is not None:
+            lp_val = lpips_fn(rendered.unsqueeze(0) * 2.0 - 1.0, gt.unsqueeze(0) * 2.0 - 1.0)
+            lpips_vals.append(float(lp_val.mean().item()))
+
+    res = {
+        "num_views": int(len(test_cams)),
+        "psnr": float(np.mean(psnr_vals)) if psnr_vals else 0.0,
+        "ssim": float(np.mean(ssim_vals)) if ssim_vals else 0.0,
+    }
+    if lpips_fn is not None:
+        res["lpips"] = float(np.mean(lpips_vals)) if lpips_vals else 0.0
+    return res
+
+
+@torch.no_grad()
+def evaluate_stage4_snapshot(
+    model: SmolGaussianModel,
+    test_cams: Sequence[Any],
+    pipe: Any,
+    bg_color: torch.Tensor,
+    use_prefilter: bool = True,
+    eval_unquantized: bool = False,
+    lpips_fn: Optional[Any] = None,
+    p_min: float = 1e-6,
+) -> Dict[str, Any]:
+    """Evaluate hard-quantized test quality, quantization error, NLL rate, and distributions."""
+    if model.entropy_context is None:
+        raise RuntimeError("entropy_context must be attached for Stage 4 evaluation.")
+
+    was_training = model.entropy_context.training
+    model.entropy_context.eval()
+    try:
+        batch = prepare_compression_batch(
+            model=model,
+            mode="eval_hard",
+            detach_coords=True,
+            p_min=float(p_min),
+            include_eq7_diagnostic=True,
+            check_finite_scaling=True,
+            check_symbol_bounds=True,
+            compute_stats=True,
+            return_stats=True,
+        )
+        hard_metrics = _render_and_score_views(
+            model=model,
+            test_cams=test_cams,
+            pipe=pipe,
+            bg_color=bg_color,
+            use_prefilter=bool(use_prefilter),
+            override_feature=batch.quantized_feature,
+            override_scaling_controller=batch.effective_scaling_controller,
+            lpips_fn=lpips_fn,
+        )
+        unq_metrics = None
+        if eval_unquantized:
+            unq_metrics = _render_and_score_views(
+                model=model,
+                test_cams=test_cams,
+                pipe=pipe,
+                bg_color=bg_color,
+                use_prefilter=bool(use_prefilter),
+                override_feature=None,
+                override_scaling_controller=None,
+                lpips_fn=lpips_fn,
+            )
+
+        feat_err = _quant_error_stats(model.get_feature, batch.quantized_feature)
+        log_s_err = _quant_error_stats(
+            model.get_scaling_controller_raw, batch.quantized_log_scaling
+        )
+        phys_s_err = _quant_error_stats(
+            model.get_scaling_controller, batch.effective_scaling_controller
+        )
+
+        ep = batch.entropy_params
+        return {
+            "num_gaussians": int(model.num_gaussians),
+            "hard_quantized_metrics": hard_metrics,
+            "unquantized_metrics": unq_metrics,
+            "rate_metrics": {
+                "rate_f_bits_per_splat": float(batch.rate_f.item()),
+                "rate_s_bits_per_splat": float(batch.rate_s.item()),
+                "rate_total_bits_per_splat": float(batch.rate_loss.item()),
+                "unit": batch.unit,
+                "lower_bound_stats": dict(batch.lower_bound_stats),
+                "eq7_diagnostic": dict(batch.eq7_diagnostic)
+                if batch.eq7_diagnostic is not None
+                else None,
+            },
+            "quantization_errors": {
+                "feature": feat_err,
+                "scaling_log_space": log_s_err,
+                "scaling_physical_space": phys_s_err,
+            },
+            "distributions": {
+                "feature_step": _tensor_dist_stats(ep.feature_step),
+                "scaling_step": _tensor_dist_stats(ep.scaling_step),
+                "feature_std": _tensor_dist_stats(ep.feature_std),
+                "scaling_std": _tensor_dist_stats(ep.scaling_std),
+                "feature_mean": _tensor_dist_stats(ep.feature_mean),
+                "scaling_mean": _tensor_dist_stats(ep.scaling_mean),
+            },
+            "symbol_ranges": {
+                "feature_min": int(batch.feature_symbols.min().item()),
+                "feature_max": int(batch.feature_symbols.max().item()),
+                "scaling_min": int(batch.scaling_symbols.min().item()),
+                "scaling_max": int(batch.scaling_symbols.max().item()),
+            },
+        }
+    finally:
+        model.entropy_context.train(was_training)
+
+
+@torch.no_grad()
+def run_real_attribute_bitrate_snapshot(
+    model: SmolGaussianModel,
+    context_batch_size: int = DEFAULT_CONTEXT_BATCH_SIZE,
+    cuda_chunk_size: int = DEFAULT_CUDA_CHUNK_SIZE,
+    mlp_dtype: str = "float32",
+    verify_decode: bool = True,
+) -> Dict[str, Any]:
+    """Run non-destructive real arithmetic encoding over current continuous-order attributes.
+
+    Does NOT quantize/deduplicate final geometry and does NOT represent full Smol-GS size.
+    """
+    if model.entropy_context is None:
+        raise RuntimeError("entropy_context must be attached for real bitrate snapshot.")
+
+    was_training = model.entropy_context.training
+    model.entropy_context.eval()
+    try:
+        canon = canonicalize_continuous_attributes(
+            xyz=model._xyz.detach(),
+            feature=model._feature.detach(),
+            scaling_controller_raw=model._scaling_controller.detach(),
+        )
+        enc = encode_model_attributes_bundle(
+            canonical_xyz=canon.xyz,
+            canonical_feature=canon.feature,
+            canonical_log_scaling=canon.scaling_controller_raw,
+            entropy_context=model.entropy_context,
+            order_mode=canon.order_mode,
+            mlp_dtype=mlp_dtype,
+            context_batch_size=int(context_batch_size),
+            cuda_chunk_size=int(cuda_chunk_size),
+            return_int_cdf_hashes=bool(verify_decode),
+        )
+
+        decode_verification: Optional[Dict[str, Any]] = None
+        if verify_decode:
+            dec = decode_model_attributes_bundle(
+                canonical_xyz=canon.xyz,
+                hash_bytes=enc["hash_bytes"],
+                mlp_h_bytes=enc["mlp_h_bytes"],
+                feature_bytes=enc["feature_bytes"],
+                scaling_bytes=enc["scaling_bytes"],
+                codec_meta=enc["meta_bytes"],
+                device=model.device,
+                return_int_cdf_hashes=True,
+            )
+            f_sym_ok = bool(torch.equal(enc["feature_symbols"], dec["feature_symbols"]))
+            s_sym_ok = bool(torch.equal(enc["scaling_symbols"], dec["scaling_symbols"]))
+            f_cdf_ok = (
+                enc["feature_stats"].int_cdf_hashes == dec["feature_decode_stats"].int_cdf_hashes
+            )
+            s_cdf_ok = (
+                enc["scaling_stats"].int_cdf_hashes == dec["scaling_decode_stats"].int_cdf_hashes
+            )
+            if not (f_sym_ok and s_sym_ok and f_cdf_ok and s_cdf_ok):
+                raise RuntimeError("Real attribute arithmetic decode verification failed.")
+            decode_verification = {
+                "feature_symbols_exact_match": f_sym_ok,
+                "scaling_symbols_exact_match": s_sym_ok,
+                "feature_int_cdf_exact_match": f_cdf_ok,
+                "scaling_int_cdf_exact_match": s_cdf_ok,
+                "quantized_feature_max_abs_diff": float(
+                    (enc["quantized_feature"] - dec["quantized_feature"]).abs().max().item()
+                ),
+                "effective_scaling_max_abs_diff": float(
+                    (
+                        enc["effective_scaling_controller"]
+                        - dec["effective_scaling_controller"]
+                    )
+                    .abs()
+                    .max()
+                    .item()
+                ),
+                "total_decode_ms": float(dec["total_decode_time_ms"]),
+            }
+
+        f_stats = enc["feature_stats"]
+        s_stats = enc["scaling_stats"]
+        nll_sum = enc["nll_summary"]
+        num_pts = int(model.num_gaussians)
+        attr_total_bytes = int(f_stats.total_bytes) + int(s_stats.total_bytes)
+        attr_total_bits = attr_total_bytes * 8
+        entropy_meta_bytes = len(enc["mlp_h_bytes"]) + len(enc["meta_bytes"])
+        total_with_hash_meta = attr_total_bytes + len(enc["hash_bytes"]) + entropy_meta_bytes
+
+        return {
+            "scope": "attribute_and_entropy_context_only_continuous_geometry_not_full_model_size",
+            "order_mode": canon.order_mode,
+            "num_gaussians": num_pts,
+            "nll_estimated_bits": {
+                "feature_bits": float(nll_sum["feature_nll_estimated_bits"]),
+                "scaling_bits": float(nll_sum["scaling_nll_estimated_bits"]),
+                "total_bits": float(nll_sum["total_nll_estimated_bits"]),
+                "bits_per_splat": float(nll_sum["rate_loss_bits_per_splat"]),
+            },
+            "actual_bytes": {
+                "feature_smolac_bytes": int(f_stats.total_bytes),
+                "feature_payload_bytes": int(f_stats.raw_payload_bytes),
+                "feature_header_and_chunk_bytes": int(f_stats.metadata_and_header_bytes),
+                "scaling_smolac_bytes": int(s_stats.total_bytes),
+                "scaling_payload_bytes": int(s_stats.raw_payload_bytes),
+                "scaling_header_and_chunk_bytes": int(s_stats.metadata_and_header_bytes),
+                "attributes_only_bytes": attr_total_bytes,
+                "hash_grid_bytes": len(enc["hash_bytes"]),
+                "mlp_h_bytes": len(enc["mlp_h_bytes"]),
+                "codec_meta_bytes": len(enc["meta_bytes"]),
+                "entropy_model_metadata_bytes": entropy_meta_bytes,
+                "total_attr_and_entropy_bytes": total_with_hash_meta,
+            },
+            "actual_bits": {
+                "feature_actual_bits": int(f_stats.total_bytes) * 8,
+                "scaling_actual_bits": int(s_stats.total_bytes) * 8,
+                "attributes_actual_bits": attr_total_bits,
+                "actual_attr_bits_per_splat": float(attr_total_bits) / float(max(1, num_pts)),
+                "actual_to_nll_ratio": (
+                    float(attr_total_bits) / float(nll_sum["total_nll_estimated_bits"])
+                    if nll_sum["total_nll_estimated_bits"] > 0.0
+                    else None
+                ),
+            },
+            "blocks": {
+                "feature_num_blocks": int(f_stats.num_blocks),
+                "scaling_num_blocks": int(s_stats.num_blocks),
+            },
+            "total_encode_ms": float(enc["total_encode_time_ms"]),
+            "decode_verification": decode_verification,
+        }
+    finally:
+        model.entropy_context.train(was_training)

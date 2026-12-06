@@ -1,0 +1,749 @@
+"""Smol-GS Entropy Parameter Network (MLP_h) & Unified Context Interface (Step 6.4).
+
+Implements the probability distribution and quantization step prediction network
+specified in Smol-GS v3 (arXiv:2512.00850v3) Section 3.4 & Appendix A.4 Table A6,
+and reviewed in docs/step6_2_compression_design.md:
+  - MLP_h: 96 -> 128 -> 128 -> 8 + 2*C (ReLU hidden activations, no output activation)
+  - 24-dim split (for default C=8): [mu_f(8), raw_sigma_f(8), mu_log_s(3),
+    raw_sigma_log_s(3), raw_Q_f(1), raw_Q_log_s(1)]
+  - Positive Standard Deviation: sigma = softplus(raw_sigma) + sigma_min (sigma_min=1e-6)
+  - Positive Shared Per-Gaussian Step: Q = Q_min + (Q_base - Q_min) * (1 + tanh(raw_Q))
+  - Unified context predictor: SmolEntropyContextModel.predict_entropy_parameters(xyz)
+
+This module intentionally implements ONLY probability/step prediction and parameter
+management. It does NOT perform attribute quantization, NLL loss computation, or
+arithmetic entropy coding.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from utils.smol_hash_grid import (
+    SmolBinaryHashGrid,
+    SmolHashBound,
+    SmolHashGridConfig,
+)
+from utils.smol_geometry import SmolAABB
+
+
+DEFAULT_PROB_HIDDEN_DIM: int = 128
+DEFAULT_PROB_NUM_LAYERS: int = 3
+DEFAULT_FEAT_DIM: int = 8
+DEFAULT_SIGMA_MIN: float = 1e-6
+DEFAULT_Q_MIN: float = 1e-6
+DEFAULT_Q_BASE_FEATURE: float = 0.5
+DEFAULT_Q_BASE_SCALING: float = 0.1
+DEFAULT_SCALE_DOMAIN: str = "log"
+
+DEFAULT_HASH_LR_INIT: float = 0.005
+DEFAULT_HASH_LR_FINAL: float = 1e-5
+DEFAULT_MLP_H_LR_INIT: float = 0.005
+DEFAULT_MLP_H_LR_FINAL: float = 1e-5
+DEFAULT_LR_START_STEP: int = 20_000
+DEFAULT_LR_HORIZON: int = 30_000
+
+ENTROPY_CTX_FORMAT_NAME: str = "smol_entropy_context_weights"
+ENTROPY_CTX_FORMAT_VERSION: int = 1
+_VALID_PREDICT_MODES = frozenset({"train", "eval", "encode", "decode"})
+
+
+def _validate_positive_float(name: str, value: float, allow_zero: bool = False) -> float:
+    v = float(value)
+    if not math.isfinite(v):
+        raise ValueError(f"{name} must be finite, got {value}.")
+    if allow_zero:
+        if v < 0.0:
+            raise ValueError(f"{name} must be >= 0, got {value}.")
+    else:
+        if v <= 0.0:
+            raise ValueError(f"{name} must be > 0, got {value}.")
+    return v
+
+
+def _validate_positive_int(name: str, value: Any, min_val: int = 1) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}.")
+    if value < min_val:
+        raise ValueError(f"{name} must be >= {min_val}, got {value}.")
+    return int(value)
+
+
+@dataclass(frozen=True)
+class SmolProbabilityMLPConfig:
+    """Architecture and parameterization configuration for Smol-GS MLP_h (Table A6)."""
+
+    input_dim: int = 96
+    hidden_dim: int = DEFAULT_PROB_HIDDEN_DIM
+    num_layers: int = DEFAULT_PROB_NUM_LAYERS
+    feat_dim: int = DEFAULT_FEAT_DIM
+    sigma_min: float = DEFAULT_SIGMA_MIN
+    q_min: float = DEFAULT_Q_MIN
+    q_base_feature: float = DEFAULT_Q_BASE_FEATURE
+    q_base_scaling: float = DEFAULT_Q_BASE_SCALING
+    scale_domain: str = DEFAULT_SCALE_DOMAIN
+
+    def __post_init__(self) -> None:
+        in_dim = _validate_positive_int("input_dim", self.input_dim, min_val=1)
+        h_dim = _validate_positive_int("hidden_dim", self.hidden_dim, min_val=1)
+        n_layers = _validate_positive_int("num_layers", self.num_layers, min_val=3)
+        if n_layers != 3:
+            raise ValueError(
+                f"Smol-GS Table A6 specifies exactly 3 linear layers for MLP_h, got {n_layers}."
+            )
+        f_dim = _validate_positive_int("feat_dim", self.feat_dim, min_val=1)
+        object.__setattr__(self, "input_dim", in_dim)
+        object.__setattr__(self, "hidden_dim", h_dim)
+        object.__setattr__(self, "num_layers", n_layers)
+        object.__setattr__(self, "feat_dim", f_dim)
+
+        s_min = _validate_positive_float("sigma_min", self.sigma_min)
+        q_min = _validate_positive_float("q_min", self.q_min)
+        q_bf = _validate_positive_float("q_base_feature", self.q_base_feature)
+        q_bs = _validate_positive_float("q_base_scaling", self.q_base_scaling)
+        if q_bf <= q_min:
+            raise ValueError(
+                f"q_base_feature ({q_bf}) must be strictly greater than q_min ({q_min})."
+            )
+        if q_bs <= q_min:
+            raise ValueError(
+                f"q_base_scaling ({q_bs}) must be strictly greater than q_min ({q_min})."
+            )
+        object.__setattr__(self, "sigma_min", s_min)
+        object.__setattr__(self, "q_min", q_min)
+        object.__setattr__(self, "q_base_feature", q_bf)
+        object.__setattr__(self, "q_base_scaling", q_bs)
+
+        if self.scale_domain != "log":
+            raise ValueError(
+                f"Unsupported scale_domain {self.scale_domain!r}; Step 6.2 locks scale_domain='log'."
+            )
+
+    @property
+    def output_dim(self) -> int:
+        # 8 + 2 * C = C (mu_f) + C (sigma_f) + 3 (mu_s) + 3 (sigma_s) + 1 (Q_f_adj) + 1 (Q_s_adj)
+        return 8 + 2 * self.feat_dim
+
+    @property
+    def slice_specs(self) -> Dict[str, Tuple[int, int]]:
+        c = self.feat_dim
+        return {
+            "feature_mean": (0, c),
+            "feature_std_raw": (c, 2 * c),
+            "scaling_mean": (2 * c, 2 * c + 3),
+            "scaling_std_raw": (2 * c + 3, 2 * c + 6),
+            "feature_quant_adjustment": (2 * c + 6, 2 * c + 7),
+            "scaling_quant_adjustment": (2 * c + 7, 2 * c + 8),
+        }
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "input_dim": int(self.input_dim),
+            "hidden_dim": int(self.hidden_dim),
+            "num_layers": int(self.num_layers),
+            "feat_dim": int(self.feat_dim),
+            "sigma_min": float(self.sigma_min),
+            "q_min": float(self.q_min),
+            "q_base_feature": float(self.q_base_feature),
+            "q_base_scaling": float(self.q_base_scaling),
+            "scale_domain": str(self.scale_domain),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "SmolProbabilityMLPConfig":
+        return cls(
+            input_dim=int(data.get("input_dim", 96)),
+            hidden_dim=int(data.get("hidden_dim", DEFAULT_PROB_HIDDEN_DIM)),
+            num_layers=int(data.get("num_layers", DEFAULT_PROB_NUM_LAYERS)),
+            feat_dim=int(data.get("feat_dim", DEFAULT_FEAT_DIM)),
+            sigma_min=float(data.get("sigma_min", DEFAULT_SIGMA_MIN)),
+            q_min=float(data.get("q_min", DEFAULT_Q_MIN)),
+            q_base_feature=float(data.get("q_base_feature", DEFAULT_Q_BASE_FEATURE)),
+            q_base_scaling=float(data.get("q_base_scaling", DEFAULT_Q_BASE_SCALING)),
+            scale_domain=str(data.get("scale_domain", DEFAULT_SCALE_DOMAIN)),
+        )
+
+
+@dataclass(frozen=True)
+class SmolEntropyContextConfig:
+    """Combined configuration for Binary Hash Grid, MLP_h, and local LR clocks."""
+
+    hash_config: SmolHashGridConfig = field(default_factory=SmolHashGridConfig)
+    mlp_config: SmolProbabilityMLPConfig = field(default_factory=SmolProbabilityMLPConfig)
+    hash_lr_init: float = DEFAULT_HASH_LR_INIT
+    hash_lr_final: float = DEFAULT_HASH_LR_FINAL
+    mlp_h_lr_init: float = DEFAULT_MLP_H_LR_INIT
+    mlp_h_lr_final: float = DEFAULT_MLP_H_LR_FINAL
+    lr_start_step: int = DEFAULT_LR_START_STEP
+    lr_horizon: int = DEFAULT_LR_HORIZON
+
+    def __post_init__(self) -> None:
+        if self.mlp_config.input_dim != self.hash_config.output_dim:
+            raise ValueError(
+                f"MLP_h input_dim ({self.mlp_config.input_dim}) must equal Hash Grid "
+                f"output_dim ({self.hash_config.output_dim})."
+            )
+        _validate_positive_float("hash_lr_init", self.hash_lr_init)
+        _validate_positive_float("hash_lr_final", self.hash_lr_final)
+        _validate_positive_float("mlp_h_lr_init", self.mlp_h_lr_init)
+        _validate_positive_float("mlp_h_lr_final", self.mlp_h_lr_final)
+        _validate_positive_int("lr_start_step", self.lr_start_step, min_val=0)
+        _validate_positive_int("lr_horizon", self.lr_horizon, min_val=1)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "hash_config": self.hash_config.to_dict(),
+            "mlp_config": self.mlp_config.to_dict(),
+            "hash_lr_init": float(self.hash_lr_init),
+            "hash_lr_final": float(self.hash_lr_final),
+            "mlp_h_lr_init": float(self.mlp_h_lr_init),
+            "mlp_h_lr_final": float(self.mlp_h_lr_final),
+            "lr_start_step": int(self.lr_start_step),
+            "lr_horizon": int(self.lr_horizon),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "SmolEntropyContextConfig":
+        return cls(
+            hash_config=SmolHashGridConfig.from_dict(data["hash_config"]),
+            mlp_config=SmolProbabilityMLPConfig.from_dict(data["mlp_config"]),
+            hash_lr_init=float(data.get("hash_lr_init", DEFAULT_HASH_LR_INIT)),
+            hash_lr_final=float(data.get("hash_lr_final", DEFAULT_HASH_LR_FINAL)),
+            mlp_h_lr_init=float(data.get("mlp_h_lr_init", DEFAULT_MLP_H_LR_INIT)),
+            mlp_h_lr_final=float(data.get("mlp_h_lr_final", DEFAULT_MLP_H_LR_FINAL)),
+            lr_start_step=int(data.get("lr_start_step", DEFAULT_LR_START_STEP)),
+            lr_horizon=int(data.get("lr_horizon", DEFAULT_LR_HORIZON)),
+        )
+
+
+@dataclass
+class EntropyParameters:
+    """Structured output of predict_entropy_parameters(xyz).
+
+    Semantics:
+      - feature_mean: [N, C] unconstrained linear mean of abstract_feature.
+      - feature_std: [N, C] strictly positive STANDARD DEVIATION (diagonal cov = std**2).
+      - scaling_mean: [N, 3] unconstrained linear mean in log-scale domain (log s).
+      - scaling_std: [N, 3] strictly positive STANDARD DEVIATION in log-scale domain.
+      - feature_quant_adjustment: [N, 1] raw step adjustment logit before tanh mapping.
+      - scaling_quant_adjustment: [N, 1] raw step adjustment logit before tanh mapping.
+      - feature_step: [N, 1] positive shared per-Gaussian step size for all C feature dims.
+      - scaling_step: [N, 1] positive shared per-Gaussian step size for all 3 log-scale dims.
+    """
+
+    feature_mean: torch.Tensor
+    feature_std: torch.Tensor
+    scaling_mean: torch.Tensor
+    scaling_std: torch.Tensor
+    feature_quant_adjustment: torch.Tensor
+    scaling_quant_adjustment: torch.Tensor
+    feature_step: torch.Tensor
+    scaling_step: torch.Tensor
+    hash_feature: Optional[torch.Tensor] = None
+    raw_logits: Optional[torch.Tensor] = None
+    norm_stats: Optional[Dict[str, Any]] = None
+    mode: str = "train"
+    scale_domain: str = DEFAULT_SCALE_DOMAIN
+    std_parameterization: str = "standard_deviation"
+
+    @property
+    def num_gaussians(self) -> int:
+        return int(self.feature_mean.shape[0])
+
+    @property
+    def feat_dim(self) -> int:
+        return int(self.feature_mean.shape[1])
+
+    def broadcast_feature_step(self) -> torch.Tensor:
+        """Broadcast shared [N, 1] feature_step across the C feature channels -> [N, C].
+
+        Note: This is a view broadcast of a single per-Gaussian scalar step, NOT C
+        independently predicted per-channel steps.
+        """
+        return self.feature_step.expand(-1, self.feat_dim)
+
+    def broadcast_scaling_step(self) -> torch.Tensor:
+        """Broadcast shared [N, 1] scaling_step across the 3 log-scale channels -> [N, 3].
+
+        Note: This is a view broadcast of a single per-Gaussian scalar step, NOT 3
+        independently predicted per-channel steps.
+        """
+        return self.scaling_step.expand(-1, 3)
+
+
+def _concat_entropy_parameter_chunks(
+    chunks: List[EntropyParameters],
+    mode: str,
+) -> EntropyParameters:
+    if len(chunks) == 1:
+        return chunks[0]
+
+    has_hf = all(c.hash_feature is not None for c in chunks)
+    has_raw = all(c.raw_logits is not None for c in chunks)
+
+    merged_stats: Optional[Dict[str, Any]] = None
+    if all(c.norm_stats is not None for c in chunks):
+        total_pts = sum(int(c.norm_stats["num_points"]) for c in chunks)  # type: ignore[index]
+        oob_pts = sum(int(c.norm_stats["oob_point_count"]) for c in chunks)  # type: ignore[index]
+        oob_below = sum(int(c.norm_stats["oob_below_count"]) for c in chunks)  # type: ignore[index]
+        oob_above = sum(int(c.norm_stats["oob_above_count"]) for c in chunks)  # type: ignore[index]
+        merged_stats = {
+            "num_points": total_pts,
+            "oob_point_count": oob_pts,
+            "oob_ratio": (float(oob_pts) / float(total_pts)) if total_pts > 0 else 0.0,
+            "oob_below_count": oob_below,
+            "oob_above_count": oob_above,
+            "detached": bool(chunks[0].norm_stats["detached"]),  # type: ignore[index]
+            "clamped": bool(chunks[0].norm_stats["clamped"]),  # type: ignore[index]
+        }
+
+    return EntropyParameters(
+        feature_mean=torch.cat([c.feature_mean for c in chunks], dim=0),
+        feature_std=torch.cat([c.feature_std for c in chunks], dim=0),
+        scaling_mean=torch.cat([c.scaling_mean for c in chunks], dim=0),
+        scaling_std=torch.cat([c.scaling_std for c in chunks], dim=0),
+        feature_quant_adjustment=torch.cat([c.feature_quant_adjustment for c in chunks], dim=0),
+        scaling_quant_adjustment=torch.cat([c.scaling_quant_adjustment for c in chunks], dim=0),
+        feature_step=torch.cat([c.feature_step for c in chunks], dim=0),
+        scaling_step=torch.cat([c.scaling_step for c in chunks], dim=0),
+        hash_feature=(torch.cat([c.hash_feature for c in chunks], dim=0) if has_hf else None),  # type: ignore[arg-type]
+        raw_logits=(torch.cat([c.raw_logits for c in chunks], dim=0) if has_raw else None),  # type: ignore[arg-type]
+        norm_stats=merged_stats,
+        mode=mode,
+        scale_domain=chunks[0].scale_domain,
+        std_parameterization=chunks[0].std_parameterization,
+    )
+
+
+class SmolProbabilityMLP(nn.Module):
+    """Smol-GS MLP_h predicting Gaussian distribution parameters and quantization steps.
+
+    Architecture (Smol-GS v3 Appendix A.4 Table A6):
+      Linear(96, 128) -> ReLU -> Linear(128, 128) -> ReLU -> Linear(128, 8 + 2*C)
+    No output-layer activation; positivity constraints are applied post-split.
+    """
+
+    def __init__(self, config: Optional[SmolProbabilityMLPConfig] = None) -> None:
+        super().__init__()
+        self.config = config if config is not None else SmolProbabilityMLPConfig()
+        cfg = self.config
+        self.net = nn.Sequential(
+            nn.Linear(cfg.input_dim, cfg.hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(cfg.hidden_dim, cfg.hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(cfg.hidden_dim, cfg.output_dim),
+        )
+        self._init_step_adjustment_rows_zero()
+
+    @torch.no_grad()
+    def _init_step_adjustment_rows_zero(self) -> None:
+        """Zero-init the final two output rows so initial step equals Q_base."""
+        out_layer = self.net[-1]
+        if not isinstance(out_layer, nn.Linear):
+            raise RuntimeError("Expected final module of MLP_h to be nn.Linear.")
+        q_start = 2 * self.config.feat_dim + 6
+        q_end = q_start + 2
+        out_layer.weight[q_start:q_end].zero_()
+        if out_layer.bias is not None:
+            out_layer.bias[q_start:q_end].zero_()
+
+    @property
+    def input_dim(self) -> int:
+        return self.config.input_dim
+
+    @property
+    def output_dim(self) -> int:
+        return self.config.output_dim
+
+    def parameter_summary(self) -> Dict[str, Any]:
+        layer_stats = []
+        total_params = 0
+        total_tensors = 0
+        for idx, layer in enumerate(self.net):
+            if isinstance(layer, nn.Linear):
+                w_num = int(layer.weight.numel())
+                b_num = int(layer.bias.numel()) if layer.bias is not None else 0
+                layer_params = w_num + b_num
+                total_params += layer_params
+                total_tensors += 2 if layer.bias is not None else 1
+                layer_stats.append(
+                    {
+                        "layer_index": idx,
+                        "in_features": int(layer.in_features),
+                        "out_features": int(layer.out_features),
+                        "params": layer_params,
+                    }
+                )
+        return {
+            "num_linear_layers": len(layer_stats),
+            "num_tensors": total_tensors,
+            "total_params": total_params,
+            "float32_bytes": total_params * 4,
+            "float32_mb": float(total_params * 4) / (1024.0 * 1024.0),
+            "layers": layer_stats,
+        }
+
+    def forward_raw(self, hash_feature: torch.Tensor) -> torch.Tensor:
+        """Compute unconstrained [N, 8 + 2*C] raw logits from [N, 96] hash_feature."""
+        if not isinstance(hash_feature, torch.Tensor):
+            raise TypeError(f"hash_feature must be a torch.Tensor, got {type(hash_feature).__name__}.")
+        if hash_feature.ndim != 2 or hash_feature.shape[1] != self.config.input_dim:
+            raise ValueError(
+                f"hash_feature must have shape [N, {self.config.input_dim}], "
+                f"got {tuple(hash_feature.shape)}."
+            )
+        if hash_feature.dtype != torch.float32:
+            raise ValueError(
+                f"hash_feature must have dtype torch.float32, got {hash_feature.dtype}."
+            )
+        if not torch.isfinite(hash_feature).all():
+            raise ValueError("hash_feature contains NaN or Inf values.")
+
+        net_dev = self.net[0].weight.device
+        if hash_feature.device != net_dev:
+            raise ValueError(
+                f"Device mismatch: hash_feature is on {hash_feature.device}, MLP_h is on {net_dev}."
+            )
+
+        with torch.cuda.amp.autocast(enabled=False):
+            if hash_feature.shape[0] == 0:
+                return torch.empty(
+                    (0, self.config.output_dim),
+                    dtype=torch.float32,
+                    device=hash_feature.device,
+                )
+            return self.net(hash_feature)
+
+    def split_and_parameterize(
+        self,
+        raw_logits: torch.Tensor,
+        hash_feature: Optional[torch.Tensor] = None,
+        norm_stats: Optional[Dict[str, Any]] = None,
+        mode: str = "train",
+        return_raw_logits: bool = False,
+    ) -> EntropyParameters:
+        """Split [N, 8 + 2*C] logits and apply positivity parameterizations."""
+        if not isinstance(raw_logits, torch.Tensor):
+            raise TypeError(f"raw_logits must be a torch.Tensor, got {type(raw_logits).__name__}.")
+        if raw_logits.ndim != 2 or raw_logits.shape[1] != self.config.output_dim:
+            raise ValueError(
+                f"raw_logits must have shape [N, {self.config.output_dim}], "
+                f"got {tuple(raw_logits.shape)}."
+            )
+        if raw_logits.dtype != torch.float32:
+            raise ValueError(f"raw_logits must have dtype torch.float32, got {raw_logits.dtype}.")
+        if not torch.isfinite(raw_logits).all():
+            raise ValueError("raw_logits contains NaN or Inf values.")
+
+        cfg = self.config
+        c = cfg.feat_dim
+        feature_mean, raw_sigma_f, scaling_mean, raw_sigma_s, raw_q_f, raw_q_s = torch.split(
+            raw_logits,
+            split_size_or_sections=[c, c, 3, 3, 1, 1],
+            dim=-1,
+        )
+
+        # Positivity for standard deviation: softplus(raw) + sigma_min
+        feature_std = F.softplus(raw_sigma_f) + cfg.sigma_min
+        scaling_std = F.softplus(raw_sigma_s) + cfg.sigma_min
+
+        # Positivity & bounded adaptation for shared quantization steps:
+        # Q_a = Q_min + (Q_base_a - Q_min) * (1 + tanh(raw_Q_a))
+        feature_step = cfg.q_min + (cfg.q_base_feature - cfg.q_min) * (1.0 + torch.tanh(raw_q_f))
+        scaling_step = cfg.q_min + (cfg.q_base_scaling - cfg.q_min) * (1.0 + torch.tanh(raw_q_s))
+
+        return EntropyParameters(
+            feature_mean=feature_mean,
+            feature_std=feature_std,
+            scaling_mean=scaling_mean,
+            scaling_std=scaling_std,
+            feature_quant_adjustment=raw_q_f,
+            scaling_quant_adjustment=raw_q_s,
+            feature_step=feature_step,
+            scaling_step=scaling_step,
+            hash_feature=hash_feature,
+            raw_logits=(raw_logits if return_raw_logits else None),
+            norm_stats=norm_stats,
+            mode=mode,
+            scale_domain=cfg.scale_domain,
+            std_parameterization="standard_deviation",
+        )
+
+    def forward(
+        self,
+        hash_feature: torch.Tensor,
+        norm_stats: Optional[Dict[str, Any]] = None,
+        mode: str = "train",
+        return_hash_feature: bool = False,
+        return_raw_logits: bool = False,
+    ) -> EntropyParameters:
+        raw_logits = self.forward_raw(hash_feature)
+        return self.split_and_parameterize(
+            raw_logits=raw_logits,
+            hash_feature=(hash_feature if return_hash_feature else None),
+            norm_stats=norm_stats,
+            mode=mode,
+            return_raw_logits=return_raw_logits,
+        )
+
+
+class SmolEntropyContextModel(nn.Module):
+    """Unified spatial context predictor: Binary Hash Grid -> MLP_h -> EntropyParameters."""
+
+    def __init__(
+        self,
+        config: Optional[SmolEntropyContextConfig] = None,
+        hash_bound: Optional[SmolHashBound] = None,
+        device: Union[str, torch.device] = "cuda",
+    ) -> None:
+        super().__init__()
+        self.config = config if config is not None else SmolEntropyContextConfig()
+        target_dev = torch.device(device)
+        self.hash_grid = SmolBinaryHashGrid(
+            config=self.config.hash_config,
+            hash_bound=hash_bound,
+            device=target_dev,
+        )
+        self.mlp_h = SmolProbabilityMLP(config=self.config.mlp_config).to(target_dev)
+
+    @property
+    def has_hash_bound(self) -> bool:
+        return self.hash_grid.has_hash_bound
+
+    def get_hash_bound(self) -> SmolHashBound:
+        return self.hash_grid.get_hash_bound()
+
+    @torch.no_grad()
+    def set_hash_bound(self, hash_bound: SmolHashBound) -> SmolHashBound:
+        return self.hash_grid.set_hash_bound(hash_bound)
+
+    @torch.no_grad()
+    def init_hash_bound_from_xyz(
+        self,
+        xyz_or_aabb: Union[torch.Tensor, SmolAABB],
+        padding_ratio: Optional[float] = None,
+        degenerate_eps: Optional[float] = None,
+    ) -> SmolHashBound:
+        return self.hash_grid.init_hash_bound_from_xyz(
+            xyz_or_aabb,
+            padding_ratio=padding_ratio,
+            degenerate_eps=degenerate_eps,
+        )
+
+    def parameter_summary(self) -> Dict[str, Any]:
+        hash_sum = self.hash_grid.parameter_summary()
+        mlp_sum = self.mlp_h.parameter_summary()
+        return {
+            "hash_grid": hash_sum,
+            "mlp_h": mlp_sum,
+            "total_params": int(hash_sum["total_params"]) + int(mlp_sum["total_params"]),
+            "total_float32_bytes": int(hash_sum["latent_float32_bytes"]) + int(mlp_sum["float32_bytes"]),
+        }
+
+    def _predict_single_chunk(
+        self,
+        xyz_chunk: torch.Tensor,
+        hash_bound: Optional[SmolHashBound],
+        coords_normalized: bool,
+        detach_coords: bool,
+        mode: str,
+        return_hash_feature: bool,
+        return_raw_logits: bool,
+        return_stats: bool,
+    ) -> EntropyParameters:
+        hash_res = self.hash_grid(
+            xyz_chunk,
+            hash_bound=hash_bound,
+            coords_normalized=coords_normalized,
+            detach_coords=detach_coords,
+            chunk_size=None,
+            return_stats=return_stats,
+        )
+        if return_stats:
+            hash_feat, norm_stats = hash_res  # type: ignore[misc]
+        else:
+            hash_feat = hash_res  # type: ignore[assignment]
+            norm_stats = None
+
+        return self.mlp_h(
+            hash_feat,
+            norm_stats=norm_stats,
+            mode=mode,
+            return_hash_feature=return_hash_feature,
+            return_raw_logits=return_raw_logits,
+        )
+
+    def predict_entropy_parameters(
+        self,
+        xyz: torch.Tensor,
+        hash_bound: Optional[SmolHashBound] = None,
+        coords_normalized: bool = False,
+        detach_coords: bool = True,
+        chunk_size: Optional[int] = None,
+        mode: str = "train",
+        return_hash_feature: bool = False,
+        return_raw_logits: bool = False,
+        return_stats: bool = False,
+    ) -> EntropyParameters:
+        """Single unified probability and step predictor shared by train, encode, and decode."""
+        if mode not in _VALID_PREDICT_MODES:
+            raise ValueError(
+                f"Unsupported mode {mode!r}; expected one of {sorted(_VALID_PREDICT_MODES)}."
+            )
+        if chunk_size is not None:
+            _validate_positive_int("chunk_size", chunk_size, min_val=1)
+        if not isinstance(xyz, torch.Tensor):
+            raise TypeError(f"xyz must be a torch.Tensor, got {type(xyz).__name__}.")
+
+        deterministic_matmul = mode in ("eval", "encode", "decode")
+        prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+        prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+        if deterministic_matmul and xyz.is_cuda:
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = False
+
+        try:
+            with torch.cuda.amp.autocast(enabled=False):
+                num_pts = int(xyz.shape[0]) if xyz.ndim >= 1 else 0
+                if chunk_size is None or num_pts <= int(chunk_size):
+                    return self._predict_single_chunk(
+                        xyz_chunk=xyz,
+                        hash_bound=hash_bound,
+                        coords_normalized=coords_normalized,
+                        detach_coords=detach_coords,
+                        mode=mode,
+                        return_hash_feature=return_hash_feature,
+                        return_raw_logits=return_raw_logits,
+                        return_stats=return_stats,
+                    )
+
+                chunks: List[EntropyParameters] = []
+                for start in range(0, num_pts, int(chunk_size)):
+                    end = min(start + int(chunk_size), num_pts)
+                    chunks.append(
+                        self._predict_single_chunk(
+                            xyz_chunk=xyz[start:end],
+                            hash_bound=hash_bound,
+                            coords_normalized=coords_normalized,
+                            detach_coords=detach_coords,
+                            mode=mode,
+                            return_hash_feature=return_hash_feature,
+                            return_raw_logits=return_raw_logits,
+                            return_stats=return_stats,
+                        )
+                    )
+                return _concat_entropy_parameter_chunks(chunks, mode=mode)
+        finally:
+            if deterministic_matmul and xyz.is_cuda:
+                torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+                torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
+
+    def forward(
+        self,
+        xyz: torch.Tensor,
+        **kwargs: Any,
+    ) -> EntropyParameters:
+        return self.predict_entropy_parameters(xyz, **kwargs)
+
+    def build_optimizer_param_groups_and_lr_configs(
+        self,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+        """Build optimizer groups ('hash', 'mlp_h') and local-clock LR configs."""
+        cfg = self.config
+        param_groups = [
+            {
+                "params": list(self.hash_grid.parameters()),
+                "lr": float(cfg.hash_lr_init),
+                "name": "hash",
+            },
+            {
+                "params": list(self.mlp_h.parameters()),
+                "lr": float(cfg.mlp_h_lr_init),
+                "name": "mlp_h",
+            },
+        ]
+        lr_configs = {
+            "hash": {
+                "lr_init": float(cfg.hash_lr_init),
+                "lr_final": float(cfg.hash_lr_final),
+                "max_steps": int(cfg.lr_horizon),
+                "clock": "local",
+                "start_step": int(cfg.lr_start_step),
+            },
+            "mlp_h": {
+                "lr_init": float(cfg.mlp_h_lr_init),
+                "lr_final": float(cfg.mlp_h_lr_final),
+                "max_steps": int(cfg.lr_horizon),
+                "clock": "local",
+                "start_step": int(cfg.lr_start_step),
+            },
+        }
+        return param_groups, lr_configs
+
+    def capture_state(self) -> Dict[str, Any]:
+        return {
+            "format_name": ENTROPY_CTX_FORMAT_NAME,
+            "format_version": ENTROPY_CTX_FORMAT_VERSION,
+            "config": self.config.to_dict(),
+            "hash_bound": (self.get_hash_bound().to_dict() if self.has_hash_bound else None),
+            "hash_grid_state_dict": {
+                k: v.detach().cpu().clone() for k, v in self.hash_grid.state_dict().items()
+            },
+            "mlp_h_state_dict": {
+                k: v.detach().cpu().clone() for k, v in self.mlp_h.state_dict().items()
+            },
+        }
+
+    def restore_state(self, payload: Dict[str, Any]) -> None:
+        if not isinstance(payload, dict) or payload.get("format_name") != ENTROPY_CTX_FORMAT_NAME:
+            raise ValueError(
+                f"Invalid entropy context payload format_name={payload.get('format_name')!r}; "
+                f"expected {ENTROPY_CTX_FORMAT_NAME!r}."
+            )
+        ver = payload.get("format_version")
+        if ver != ENTROPY_CTX_FORMAT_VERSION:
+            raise ValueError(
+                f"Unsupported entropy context format_version={ver!r}; "
+                f"expected {ENTROPY_CTX_FORMAT_VERSION}."
+            )
+        loaded_cfg = SmolEntropyContextConfig.from_dict(payload["config"])
+        if loaded_cfg != self.config:
+            raise ValueError(
+                f"Entropy context config mismatch: checkpoint={loaded_cfg} != model={self.config}."
+            )
+        target_dev = self.mlp_h.net[0].weight.device
+        self.hash_grid.load_state_dict(payload["hash_grid_state_dict"], strict=True)
+        self.mlp_h.load_state_dict(payload["mlp_h_state_dict"], strict=True)
+        self.to(target_dev)
+
+        hb_dict = payload.get("hash_bound")
+        if hb_dict is not None:
+            self.set_hash_bound(SmolHashBound.from_dict(hb_dict, device=target_dev))
+
+    def save_weights(self, path: str) -> None:
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        torch.save(self.capture_state(), path)
+
+    @classmethod
+    def load_weights(
+        cls,
+        path: str,
+        device: Union[str, torch.device] = "cuda",
+    ) -> "SmolEntropyContextModel":
+        payload = torch.load(path, map_location="cpu")
+        if not isinstance(payload, dict) or payload.get("format_name") != ENTROPY_CTX_FORMAT_NAME:
+            raise ValueError(f"Rejected invalid entropy context file at {path}.")
+        cfg = SmolEntropyContextConfig.from_dict(payload["config"])
+        model = cls(config=cfg, device=device)
+        model.restore_state(payload)
+        return model

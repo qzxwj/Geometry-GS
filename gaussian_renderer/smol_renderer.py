@@ -58,6 +58,25 @@ def _make_raster_settings(
     )
 
 
+def _resolve_override_tensor(
+    override: Optional[torch.Tensor],
+    default: torch.Tensor,
+    name: str,
+    expected_shape: tuple,
+) -> torch.Tensor:
+    if override is None:
+        return default
+    if tuple(override.shape) != expected_shape:
+        raise ValueError(
+            f"{name} must have shape {expected_shape}, got {tuple(override.shape)}."
+        )
+    if override.device != default.device:
+        raise ValueError(
+            f"{name} device ({override.device}) must match model device ({default.device})."
+        )
+    return override
+
+
 @torch.no_grad()
 def prefilter_abstract_gaussians(
     viewpoint_camera: Any,
@@ -65,6 +84,8 @@ def prefilter_abstract_gaussians(
     pipe: Any,
     bg_color: torch.Tensor,
     scaling_modifier: float = 1.0,
+    override_xyz: Optional[torch.Tensor] = None,
+    override_scaling_controller: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Optional conservative bounding-sphere frustum prefilter for Abstract Gaussians.
 
@@ -76,8 +97,16 @@ def prefilter_abstract_gaussians(
     and all s* <= scaling_controller.
     """
     num_pts = pc.num_gaussians
+    base_xyz = pc.get_xyz
+    xyz_src = _resolve_override_tensor(override_xyz, base_xyz, "override_xyz", (num_pts, 3))
+    s_ctrl_src = _resolve_override_tensor(
+        override_scaling_controller,
+        pc.get_scaling_controller,
+        "override_scaling_controller",
+        (num_pts, 3),
+    )
     if num_pts == 0:
-        return torch.zeros(0, dtype=torch.bool, device=pc.get_xyz.device)
+        return torch.zeros(0, dtype=torch.bool, device=xyz_src.device)
 
     raster_settings = _make_raster_settings(
         viewpoint_camera=viewpoint_camera,
@@ -87,8 +116,8 @@ def prefilter_abstract_gaussians(
     )
     rasterizer = GaussianRasterizer(raster_settings=raster_settings)
 
-    means3d = pc.get_xyz.detach()
-    s_max = pc.get_scaling_controller.detach().max(dim=-1, keepdim=True).values.expand(-1, 3).contiguous()
+    means3d = xyz_src.detach()
+    s_max = s_ctrl_src.detach().max(dim=-1, keepdim=True).values.expand(-1, 3).contiguous()
     unit_rot = torch.zeros((num_pts, 4), dtype=means3d.dtype, device=means3d.device)
     unit_rot[:, 0] = 1.0
 
@@ -174,16 +203,27 @@ def decode_abstract_gaussians(
     positional_encoding: Optional[str] = None,
     octree_code: Optional[torch.Tensor] = None,
     octree_embedding: Optional[torch.Tensor] = None,
+    override_xyz: Optional[torch.Tensor] = None,
+    override_feature: Optional[torch.Tensor] = None,
+    override_scaling_controller: Optional[torch.Tensor] = None,
     validate_inputs: bool = False,
     validate_binary_code: bool = False,
     return_debug: bool = False,
     return_octree_code: bool = False,
 ) -> Dict[str, Any]:
     """Decode each visible Abstract Gaussian 1-to-1 via SmolAttributeDecoder."""
-    xyz_all = pc.get_xyz
-    feat_all = pc.get_feature
-    s_ctrl_all = pc.get_scaling_controller
-    num_total = xyz_all.shape[0]
+    base_xyz = pc.get_xyz
+    num_total = base_xyz.shape[0]
+    xyz_all = _resolve_override_tensor(override_xyz, base_xyz, "override_xyz", (num_total, 3))
+    feat_all = _resolve_override_tensor(
+        override_feature, pc.get_feature, "override_feature", (num_total, pc.feat_dim)
+    )
+    s_ctrl_all = _resolve_override_tensor(
+        override_scaling_controller,
+        pc.get_scaling_controller,
+        "override_scaling_controller",
+        (num_total, 3),
+    )
     raw_mode = pc.pos_encoding_mode if positional_encoding is None and pos_encoding_mode is None else (
         positional_encoding if positional_encoding is not None else pos_encoding_mode
     )
@@ -292,6 +332,9 @@ def render_smol(
     positional_encoding: Optional[str] = None,
     octree_code: Optional[torch.Tensor] = None,
     octree_embedding: Optional[torch.Tensor] = None,
+    override_xyz: Optional[torch.Tensor] = None,
+    override_feature: Optional[torch.Tensor] = None,
+    override_scaling_controller: Optional[torch.Tensor] = None,
     retain_grad: bool = False,
     validate_inputs: bool = False,
     validate_binary_code: bool = False,
@@ -306,6 +349,8 @@ def render_smol(
             pipe=pipe,
             bg_color=bg_color,
             scaling_modifier=scaling_modifier,
+            override_xyz=override_xyz,
+            override_scaling_controller=override_scaling_controller,
         )
 
     decoded = decode_abstract_gaussians(
@@ -316,6 +361,9 @@ def render_smol(
         positional_encoding=positional_encoding,
         octree_code=octree_code,
         octree_embedding=octree_embedding,
+        override_xyz=override_xyz,
+        override_feature=override_feature,
+        override_scaling_controller=override_scaling_controller,
         validate_inputs=validate_inputs,
         validate_binary_code=validate_binary_code,
         return_debug=return_debug,

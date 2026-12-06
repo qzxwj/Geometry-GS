@@ -1,5 +1,7 @@
 # Step 5.7：Smol-GS Stage-wise Training Scheduler 实现与验证报告
 
+> 后续设计补充：[Step 6.2](step6_2_compression_design.md) 已确定新加入的 Hash/MLP_h 使用从 20k 起算的局部 30k 学习率周期，Stage 5 的 xyz 量化去重后冻结。这两项尚待实现；本文关于现有 8 组全局调度及 Stage 1–3 验证的结论保持有效。压缩钩子当前仅预留接口，训练器还需接入量化前向和率损失调用。
+
 ## 1. 五阶段训练定义
 
 在 [utils/smol_scheduler.py](file:///home/lsh/Data/xwj/Geometry-GS/utils/smol_scheduler.py#L30-L122) 中定义了 `SmolTrainingStage` 枚举与 `SmolStageScheduleConfig` 配置类，严格采用统一 `global_step`（已完成的优化迭代次数）左闭右开 `[start, end)` 区间语义映射下一次待执行迭代 `step_idx = global_step` 所属阶段：
