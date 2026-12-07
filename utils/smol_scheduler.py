@@ -629,8 +629,25 @@ class SmolTrainerConfig:
     # preventing runaway overflow.
     log_scale_min: float = -12.0
     log_scale_max: float = 5.0
+    log_scale_max_aspect: float = 0.0
     grad_clip_norm: float = 0.0
+    mlp_grad_clip_norm: float = 0.0
     skip_nonfinite_grad: bool = False
+    grad_spike_skip_norm: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(float(self.log_scale_max_aspect)) or float(self.log_scale_max_aspect) < 0.0:
+            raise ValueError(
+                f"log_scale_max_aspect must be finite and >= 0.0, got {self.log_scale_max_aspect}."
+            )
+        if not math.isfinite(float(self.mlp_grad_clip_norm)) or float(self.mlp_grad_clip_norm) < 0.0:
+            raise ValueError(
+                f"mlp_grad_clip_norm must be finite and >= 0.0, got {self.mlp_grad_clip_norm}."
+            )
+        if not math.isfinite(float(self.grad_spike_skip_norm)) or float(self.grad_spike_skip_norm) < 0.0:
+            raise ValueError(
+                f"grad_spike_skip_norm must be finite and >= 0.0, got {self.grad_spike_skip_norm}."
+            )
 
 
 class SmolStageTrainer:
@@ -934,6 +951,7 @@ class SmolStageTrainer:
 
         # G-H. Guard against non-finite grads / extreme spikes, then update ADC stats & Adam.
         skipped_nonfinite_grad = False
+        skipped_grad_spike = False
         grad_clipped_groups = 0
         if bool(cfg.skip_nonfinite_grad):
             offending_groups: List[str] = []
@@ -961,10 +979,49 @@ class SmolStageTrainer:
                     stacklevel=2,
                 )
 
-        if not skipped_nonfinite_grad:
-            clip_max = float(cfg.grad_clip_norm)
-            if clip_max > 0.0:
+        spike_skip_max = float(cfg.grad_spike_skip_norm)
+        if (
+            not skipped_nonfinite_grad
+            and spike_skip_max > 0.0
+            and step_idx >= int(sched_cfg.warmup_end)
+        ):
+            spike_group = None
+            spike_norm = 0.0
+            for group in self.model.optimizer.param_groups:
+                grads = [p.grad.detach() for p in group["params"] if p.grad is not None]
+                if not grads:
+                    continue
+                group_norm = float(
+                    torch.linalg.vector_norm(
+                        torch.stack([torch.linalg.vector_norm(g.float()) for g in grads])
+                    ).item()
+                )
+                if not math.isfinite(group_norm) or group_norm > spike_skip_max:
+                    if spike_group is None or not math.isfinite(group_norm) or group_norm > spike_norm:
+                        spike_group = str(group.get("name", "unknown"))
+                        spike_norm = group_norm
+            if spike_group is not None:
+                skipped_grad_spike = True
+                warnings.warn(
+                    f"[GRAD_SPIKE_SKIP] Skipping optimizer.step & ADC stats at global_step={step_idx} "
+                    f"due to group={spike_group} unclipped_grad_norm={spike_norm:.4f} > {spike_skip_max:.4f}.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+
+        if not skipped_nonfinite_grad and not skipped_grad_spike:
+            default_clip_max = float(cfg.grad_clip_norm)
+            mlp_clip_max = float(cfg.mlp_grad_clip_norm)
+            if default_clip_max > 0.0 or mlp_clip_max > 0.0:
                 for group in self.model.optimizer.param_groups:
+                    group_name = str(group.get("name", ""))
+                    clip_max = (
+                        mlp_clip_max
+                        if (mlp_clip_max > 0.0 and group_name.startswith("mlp_"))
+                        else default_clip_max
+                    )
+                    if clip_max <= 0.0:
+                        continue
                     g_params = [p for p in group["params"] if p.grad is not None]
                     if g_params:
                         total_norm = torch.nn.utils.clip_grad_norm_(g_params, max_norm=clip_max)
@@ -987,6 +1044,7 @@ class SmolStageTrainer:
         n_clamped_scales = self.model.project_log_scaling_controller(
             min_log=float(cfg.log_scale_min),
             max_log=float(cfg.log_scale_max),
+            max_log_aspect=float(cfg.log_scale_max_aspect),
         )
 
         train_psnr_val: Optional[float] = None
@@ -1209,6 +1267,7 @@ class SmolStageTrainer:
             "camera_index": int(cam_idx),
             "clamped_log_scales": int(n_clamped_scales),
             "skipped_nonfinite_grad": bool(skipped_nonfinite_grad),
+            "skipped_grad_spike": bool(skipped_grad_spike),
             "grad_clipped_groups": int(grad_clipped_groups),
             "losses": loss_scalars,
             "compression_metrics": compression_metrics,

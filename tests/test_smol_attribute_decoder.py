@@ -399,7 +399,7 @@ class TestSmolAttributeDecoder(unittest.TestCase):
         extreme_dec = SmolAttributeDecoder()
         _set_zero_bias_positive_first_row_mlp(extreme_dec.mlp_opacity, torch.tensor([50.0]))
         _set_zero_bias_positive_first_row_mlp(extreme_dec.mlp_color, torch.tensor([-50.0, 50.0, 0.0]))
-        _set_zero_bias_positive_first_row_mlp(extreme_dec.mlp_scaling, torch.tensor([-50.0, 50.0, 0.0]))
+        _set_zero_bias_positive_first_row_mlp(extreme_dec.mlp_scaling, torch.tensor([-100.0, 100.0, 0.0]))
         _set_zero_bias_positive_first_row_mlp(extreme_dec.mlp_rotation, torch.tensor([0.0, 0.0, 0.0, 0.0]))
 
         xyz_small = torch.randn(3, 3, requires_grad=True)
@@ -408,6 +408,15 @@ class TestSmolAttributeDecoder(unittest.TestCase):
         out_ext = extreme_dec(xyz_small, feat_small, s_small, cam)
         for k in ("color", "opacity", "rotation", "scaling"):
             self.assertTrue(torch.isfinite(out_ext[k]).all().item())
+        self.assertGreaterEqual(float(out_ext["scaling"].min().item()), 1e-6 - 1e-9)
+        self.assertLessEqual(float(out_ext["scaling"].max().item()), 1.0 + 1e-6)
+        aspect_ratios = out_ext["scaling"].max(dim=-1).values / out_ext["scaling"].min(dim=-1).values
+        self.assertLessEqual(float(aspect_ratios.max().item()), 500.0 + 1e-3)
+
+        s_tiny = torch.full((3, 3), 1e-8)
+        out_tiny = extreme_dec(xyz_small, feat_small, s_tiny, cam)
+        self.assertLessEqual(float(out_tiny["scaling"].max().item()), 1e-8 + 1e-12)
+        self.assertGreaterEqual(float(out_tiny["scaling"].min().item()), 1e-8 - 1e-12)
         self.assertTrue(
             torch.allclose(out_ext["rotation"], torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(3, 4))
         )

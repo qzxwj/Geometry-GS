@@ -327,6 +327,129 @@ class TestSmolStageSchedulerBoundaries(unittest.TestCase):
         self.assertLessEqual(captured_norms["scaling_controller"], 2.0 + 1e-4)
         self.assertLess(captured_norms["mlp_color"], 2.0)
 
+        # 3. grad_spike_skip_norm skips post-warmup extreme spikes, while allowing warmup or below-threshold steps.
+        sched3 = SmolStageScheduleConfig(warmup_end=1, densification_end=10, compaction_end=15, feature_compression_end=20, coordinate_compression_end=25)
+        model3 = SmolGaussianModel(feat_dim=8, positional_encoding="octree", device="cuda")
+        model3.create_from_pcd(pcd, spatial_lr_scale=4.0)
+        model3.training_setup(_make_opt_args())
+        trainer3 = SmolStageTrainer(
+            model3,
+            [cam],
+            pipe,
+            SmolTrainerConfig(
+                schedule=sched3,
+                grad_clip_norm=2.0,
+                skip_nonfinite_grad=True,
+                grad_spike_skip_norm=5.0,
+            ),
+        )
+
+        def _spike_loss3(*args, **kwargs):
+            out = orig_compute_loss(*args, **kwargs)
+            hook_handles = []
+
+            def _inject_spike3(grad):
+                return grad + 100.0
+
+            hook_handles.append(model3._scaling_controller.register_hook(_inject_spike3))
+            _spike_loss3._handles = hook_handles
+            return out
+
+        _spike_loss3._handles = []
+
+        # During warmup (step_idx=0 < warmup_end=1), spike skip is NOT active -> step executes (clipped).
+        with patch.object(smol_sched_mod, "compute_smol_training_loss", side_effect=_spike_loss3):
+            entry_warmup = trainer3.run_single_iteration(collect_compression_metrics=False)
+        for h in _spike_loss3._handles:
+            h.remove()
+        self.assertFalse(entry_warmup["skipped_grad_spike"])
+        self.assertGreaterEqual(entry_warmup["grad_clipped_groups"], 1)
+
+        # Below threshold after warmup (step_idx=1 >= warmup_end=1): executes normally.
+        entry_normal = trainer3.run_single_iteration(collect_compression_metrics=False)
+        self.assertFalse(entry_normal["skipped_grad_spike"])
+
+        # Above threshold after warmup (step_idx=2 >= warmup_end=1): skips optimizer.step() leaving params unchanged.
+        pre_scale_ctrl = model3._scaling_controller.detach().clone()
+        pre_feat3 = model3._feature.detach().clone()
+        with warnings.catch_warnings(record=True) as caught3:
+            warnings.simplefilter("always")
+            with patch.object(smol_sched_mod, "compute_smol_training_loss", side_effect=_spike_loss3):
+                entry_skip = trainer3.run_single_iteration(collect_compression_metrics=False)
+        for h in _spike_loss3._handles:
+            h.remove()
+        self.assertTrue(entry_skip["skipped_grad_spike"])
+        self.assertEqual(entry_skip["grad_clipped_groups"], 0)
+        self.assertTrue(any("GRAD_SPIKE_SKIP" in str(w.message) for w in caught3))
+        self.assertTrue(torch.equal(model3._scaling_controller.detach(), pre_scale_ctrl))
+        self.assertTrue(torch.equal(model3._feature.detach(), pre_feat3))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for SmolStageTrainer MLP clip test")
+    def test_mlp_grad_clip_norm_override(self) -> None:
+        from unittest.mock import patch
+        from arguments import PipelineParams
+        from scene.cameras import Camera
+        from utils.smol_scheduler import SmolStageTrainer, SmolTrainerConfig
+
+        with self.assertRaises(ValueError):
+            SmolTrainerConfig(mlp_grad_clip_norm=-0.1)
+
+        parser = argparse.ArgumentParser()
+        pipe = PipelineParams(parser).extract(argparse.Namespace())
+        cam = Camera(
+            colmap_id=0,
+            R=np.eye(3, dtype=np.float32),
+            T=np.array([0.0, 0.0, 4.0], dtype=np.float32),
+            FoVx=0.9,
+            FoVy=0.9,
+            image=torch.full((3, 32, 32), 0.3, dtype=torch.float32),
+            gt_alpha_mask=None,
+            image_name="mlp_clip_cam",
+            uid=0,
+            data_device="cuda",
+        )
+        pcd = BasicPointCloud(
+            points=np.array([[-0.2, -0.2, 0.0], [0.2, -0.2, 0.1], [0.0, 0.2, -0.1]], dtype=np.float32),
+            colors=np.full((3, 3), 0.5, dtype=np.float32),
+            normals=np.zeros((3, 3), dtype=np.float32),
+        )
+        model = SmolGaussianModel(feat_dim=8, positional_encoding="octree", device="cuda")
+        model.create_from_pcd(pcd, spatial_lr_scale=1.0)
+        model.training_setup(_make_opt_args())
+
+        model._scaling_controller.register_hook(lambda g: torch.full_like(g, 5.0))
+        mlp_first_param = next(
+            p for grp in model.optimizer.param_groups if str(grp.get("name", "")) == "mlp_color" for p in grp["params"]
+        )
+        mlp_first_param.register_hook(lambda g: torch.full_like(g, 5.0))
+
+        captured_norms = {}
+        orig_step = model.optimizer.step
+
+        def _capture_step(*args, **kwargs):
+            for grp in model.optimizer.param_groups:
+                grads = [p.grad.detach() for p in grp["params"] if p.grad is not None]
+                if grads:
+                    captured_norms[str(grp.get("name", ""))] = float(
+                        torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(g.float()) for g in grads])).item()
+                    )
+            return orig_step(*args, **kwargs)
+
+        trainer = SmolStageTrainer(
+            model=model,
+            train_cameras=[cam],
+            pipe=pipe,
+            config=SmolTrainerConfig(grad_clip_norm=2.0, mlp_grad_clip_norm=0.5),
+        )
+        with patch.object(model.optimizer, "step", side_effect=_capture_step):
+            entry = trainer.run_single_iteration()
+
+        self.assertGreaterEqual(entry["grad_clipped_groups"], 2)
+        self.assertLessEqual(captured_norms["scaling_controller"], 2.0 + 1e-4)
+        self.assertGreater(captured_norms["scaling_controller"], 1.5)
+        self.assertLessEqual(captured_norms["mlp_color"], 0.5 + 1e-4)
+        self.assertGreater(captured_norms["mlp_color"], 0.4)
+
 
 if __name__ == "__main__":
     unittest.main()

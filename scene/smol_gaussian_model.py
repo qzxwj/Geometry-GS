@@ -740,18 +740,37 @@ class SmolGaussianModel(nn.Module):
             raise AssertionError("Mismatch between optimizer group names and LR schedulers.")
 
     @torch.no_grad()
-    def project_log_scaling_controller(self, min_log: float = -12.0, max_log: float = 5.0) -> int:
-        """Project log-space scaling controllers into a finite range. Returns clamped elements."""
+    def project_log_scaling_controller(
+        self,
+        min_log: float = -12.0,
+        max_log: float = 5.0,
+        max_log_aspect: float = 0.0,
+    ) -> int:
+        """Project log-space scaling controllers into finite bounds and optional anisotropy span."""
         min_val = float(min_log)
         max_val = float(max_log)
+        max_aspect = float(max_log_aspect)
         if not (math.isfinite(min_val) and math.isfinite(max_val)):
             raise ValueError(f"Expected finite bounds, got {min_log}, {max_log}.")
         if not (min_val < max_val):
             raise ValueError(f"Expected min_log < max_log, got {min_log}, {max_log}.")
+        if not math.isfinite(max_aspect) or max_aspect < 0.0:
+            raise ValueError(f"Expected finite max_log_aspect >= 0.0, got {max_log_aspect}.")
         values = self._scaling_controller.data
         if values.numel() == 0:
             return 0
         projected = values.clamp(min_val, max_val)
+        if max_aspect > 0.0:
+            row_max = projected.max(dim=-1, keepdim=True).values
+            row_min = projected.min(dim=-1, keepdim=True).values
+            excess_mask = (row_max - row_min) > max_aspect
+            if bool(excess_mask.any().item()):
+                half_span = 0.5 * max_aspect
+                mid = 0.5 * (row_max + row_min)
+                if (max_val - min_val) >= max_aspect:
+                    mid = mid.clamp(min=min_val + half_span, max=max_val - half_span)
+                clamped_aniso = projected.clamp(min=mid - half_span, max=mid + half_span).clamp(min_val, max_val)
+                projected = torch.where(excess_mask, clamped_aniso, projected)
         changed = projected != values
         n_changed = int(changed.sum().item())
         if n_changed:

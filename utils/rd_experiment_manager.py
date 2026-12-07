@@ -330,10 +330,16 @@ def build_train_command(
             cmd.extend(["--smol_opacity_reg_mode", str(fixed["smol_opacity_reg_mode"])])
         if fixed.get("smol_grad_clip_norm") is not None and float(fixed["smol_grad_clip_norm"]) > 0.0:
             cmd.extend(["--smol_grad_clip_norm", str(float(fixed["smol_grad_clip_norm"]))])
+        if fixed.get("smol_mlp_grad_clip_norm") is not None and float(fixed["smol_mlp_grad_clip_norm"]) > 0.0:
+            cmd.extend(["--smol_mlp_grad_clip_norm", str(float(fixed["smol_mlp_grad_clip_norm"]))])
         if fixed.get("smol_skip_nonfinite_grad"):
             cmd.append("--smol_skip_nonfinite_grad")
+        if fixed.get("smol_grad_spike_skip_norm") is not None and float(fixed["smol_grad_spike_skip_norm"]) > 0.0:
+            cmd.extend(["--smol_grad_spike_skip_norm", str(float(fixed["smol_grad_spike_skip_norm"]))])
         if fixed.get("smol_log_scale_max") is not None:
             cmd.extend(["--smol_log_scale_max", str(float(fixed["smol_log_scale_max"]))])
+        if fixed.get("smol_log_scale_max_aspect") is not None and float(fixed["smol_log_scale_max_aspect"]) > 0.0:
+            cmd.extend(["--smol_log_scale_max_aspect", str(float(fixed["smol_log_scale_max_aspect"]))])
         if mc.get("start_checkpoint"):
             cmd.extend(["--start_checkpoint", str(mc["start_checkpoint"])])
 

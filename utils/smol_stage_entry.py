@@ -8,6 +8,7 @@ Supports:
 
 from __future__ import annotations
 
+import gc
 import json
 import math
 import os
@@ -236,6 +237,7 @@ def _json_ready_log(
         "num_pruned": int(adc.get("num_pruned", 0)),
         "clamped_log_scales": int(entry.get("clamped_log_scales", 0)),
         "skipped_nonfinite_grad": bool(entry.get("skipped_nonfinite_grad", False)),
+        "skipped_grad_spike": bool(entry.get("skipped_grad_spike", False)),
         "grad_clipped_groups": int(entry.get("grad_clipped_groups", 0)),
         "out_of_bounds_pruned": int(adc.get("prune_stats", {}).get("out_of_bounds_count", 0)),
         "geometry_cache_version": int(entry["geometry_cache_version"]),
@@ -364,8 +366,11 @@ def _trainer_config(
     opacity_detach_shared_mlps: bool = False,
     opacity_reg_mode: str = "full",
     grad_clip_norm: float = 0.0,
+    mlp_grad_clip_norm: float = 0.0,
     skip_nonfinite_grad: bool = False,
     log_scale_max: float = 5.0,
+    log_scale_max_aspect: float = 0.0,
+    grad_spike_skip_norm: float = 0.0,
 ) -> SmolTrainerConfig:
     radius = float(scene_radius)
     if not math.isfinite(radius) or radius <= 0.0:
@@ -406,8 +411,11 @@ def _trainer_config(
         require_octree_pe=True,
         log_scale_min=-12.0,
         log_scale_max=float(log_scale_max),
+        log_scale_max_aspect=float(log_scale_max_aspect),
         grad_clip_norm=float(grad_clip_norm),
+        mlp_grad_clip_norm=float(mlp_grad_clip_norm),
         skip_nonfinite_grad=bool(skip_nonfinite_grad),
+        grad_spike_skip_norm=float(grad_spike_skip_norm),
     )
 
 
@@ -517,7 +525,10 @@ def run_smol_stage_training(
     opacity_reg_mode = str(getattr(cli_args, "smol_opacity_reg_mode", "full"))
     opacity_detach_shared = bool(getattr(cli_args, "smol_opacity_reg_detach_shared_mlps", False))
     grad_clip_norm = float(getattr(cli_args, "smol_grad_clip_norm", 0.0))
+    mlp_grad_clip_norm = float(getattr(cli_args, "smol_mlp_grad_clip_norm", 0.0))
     skip_nonfinite_grad = bool(getattr(cli_args, "smol_skip_nonfinite_grad", False))
+    log_scale_max_aspect = float(getattr(cli_args, "smol_log_scale_max_aspect", 0.0))
+    grad_spike_skip_norm = float(getattr(cli_args, "smol_grad_spike_skip_norm", 0.0))
     explicit_log_scale_max = getattr(cli_args, "smol_log_scale_max", None)
     effective_log_scale_max = (
         5.0 if explicit_log_scale_max is None else float(explicit_log_scale_max)
@@ -572,8 +583,11 @@ def run_smol_stage_training(
         opacity_detach_shared_mlps=opacity_detach_shared,
         opacity_reg_mode=opacity_reg_mode,
         grad_clip_norm=grad_clip_norm,
+        mlp_grad_clip_norm=mlp_grad_clip_norm,
         skip_nonfinite_grad=skip_nonfinite_grad,
         log_scale_max=effective_log_scale_max,
+        log_scale_max_aspect=log_scale_max_aspect,
+        grad_spike_skip_norm=grad_spike_skip_norm,
     )
     assert_smol_target_steps(target_steps, config.schedule)
     enable_full_compression = target_steps > int(config.schedule.compaction_end)
@@ -596,7 +610,8 @@ def run_smol_stage_training(
         "Smol training entry: target_steps=%d, compaction_end=%d, coord_end=%d, seed=%d, "
         "lambda_opacity=%.6g, lambda_q=%.6g, mlp_dtype=%s, dedup_policy=%s, prefilter=%s, "
         "opacity_reg_mode=%s, opacity_detach_shared_mlps=%s, grad_clip_norm=%.4g, "
-        "skip_nonfinite_grad=%s, log_scale_max=%.3f",
+        "mlp_grad_clip_norm=%.4g, skip_nonfinite_grad=%s, grad_spike_skip_norm=%.4g, "
+        "log_scale_max=%.3f, log_scale_max_aspect=%.3f",
         target_steps,
         config.schedule.compaction_end,
         config.schedule.coordinate_compression_end,
@@ -609,8 +624,11 @@ def run_smol_stage_training(
         opacity_reg_mode,
         opacity_detach_shared,
         grad_clip_norm,
+        mlp_grad_clip_norm,
         skip_nonfinite_grad,
+        grad_spike_skip_norm,
         effective_log_scale_max,
+        log_scale_max_aspect,
     )
     logger.info(
         "Cameras: train=%d test=%d, resolution=%s, white_background=%s, scene_radius=%.6f, scene_center=%s",
@@ -775,6 +793,7 @@ def run_smol_stage_training(
 
     json_manifest_start = int(trainer.global_step)
     skipped_nonfinite_steps = 0
+    skipped_grad_spike_steps = 0
     last_entry: Optional[Dict[str, Any]] = None
     last_logged_entry: Optional[Dict[str, Any]] = None
     try:
@@ -807,6 +826,8 @@ def run_smol_stage_training(
             entry = trainer.run_single_iteration(collect_compression_metrics=collect_comp)
             if entry.get("skipped_nonfinite_grad"):
                 skipped_nonfinite_steps += 1
+            if entry.get("skipped_grad_spike"):
+                skipped_grad_spike_steps += 1
             last_entry = entry
             losses = entry["losses"]
             step = int(entry["global_step"])
@@ -915,8 +936,12 @@ def run_smol_stage_training(
             "log_scale_min": float(config.log_scale_min),
             "log_scale_max": float(trainer.config.log_scale_max),
             "grad_clip_norm": float(grad_clip_norm),
+            "mlp_grad_clip_norm": float(mlp_grad_clip_norm),
             "skip_nonfinite_grad": bool(skip_nonfinite_grad),
             "skipped_nonfinite_grad_steps": int(skipped_nonfinite_steps),
+            "grad_spike_skip_norm": float(grad_spike_skip_norm),
+            "skipped_grad_spike_steps": int(skipped_grad_spike_steps),
+            "log_scale_max_aspect": float(log_scale_max_aspect),
             "max_sampling_scale": (
                 None
                 if config.densify.max_sampling_scale is None
@@ -940,6 +965,8 @@ def run_smol_stage_training(
             "rd_summary_path": None,
             "test_metrics": None,
         }
+        final_global_step = int(trainer.global_step)
+        progress_emitted = False
         _write_json(manifest_path, manifest)
         if status == "completed" and trainer.model.geometry_committed and export_zip_flag:
             try:
@@ -969,10 +996,26 @@ def run_smol_stage_training(
                     "isolated_eval": None,
                 }
                 if len(test_cams) > 0:
+                    num_test_views = len(test_cams)
+                    emit_progress(last_logged_entry if last_logged_entry is not None else last_entry, status)
+                    progress_emitted = True
+                    # Release parent GPU tensors and CUDA cache blocks before spawning the isolated eval subprocess.
+                    enc_out = None
+                    train_cams = []
+                    test_cams = []
+                    scene_info = None
+                    compression_hooks = None
+                    trainer = None
+                    model = None
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
+                        torch.cuda.empty_cache()
+                        torch.cuda.ipc_collect()
                     iso_eval_json = os.path.join(model_path, f"isolated_eval_{mlp_dtype}.json")
                     logger.info(
                         "Running isolated subprocess eval-zip on %d test views (%s)...",
-                        len(test_cams),
+                        num_test_views,
                         eval_protocol,
                     )
                     iso_res = _run_isolated_eval_zip(
@@ -1000,7 +1043,7 @@ def run_smol_stage_training(
                 logger.exception("Package export / isolated evaluation failed after checkpoint was saved.")
         elif status == "completed" and len(test_cams) > 0:
             try:
-                logger.info("Evaluating %d test views at global_step=%d", len(test_cams), trainer.global_step)
+                logger.info("Evaluating %d test views at global_step=%d", len(test_cams), final_global_step)
                 manifest["test_metrics"] = evaluate_test_views(
                     trainer.model,
                     test_cams,
@@ -1011,11 +1054,12 @@ def run_smol_stage_training(
                 _write_json(manifest_path, manifest)
             except Exception:
                 logger.exception("Test-view evaluation failed after the checkpoint was saved.")
-        emit_progress(last_logged_entry if last_logged_entry is not None else last_entry, status)
+        if not progress_emitted:
+            emit_progress(last_logged_entry if last_logged_entry is not None else last_entry, status)
 
     logger.info(
         "Smol training finished at global_step=%d. Checkpoint: %s",
-        trainer.global_step,
+        final_global_step,
         final_ckpt,
     )
     return final_ckpt

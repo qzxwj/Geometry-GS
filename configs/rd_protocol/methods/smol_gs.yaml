@@ -27,8 +27,11 @@ fixed_params:
   # all paper hyperparameters lambda_o, lambda_q, n_f, R, and Table A5 LRs remain unchanged).
   smol_opacity_reg_mode: "visible_only"
   smol_grad_clip_norm: 2.0
+  smol_mlp_grad_clip_norm: 0.0
   smol_skip_nonfinite_grad: true
+  smol_grad_spike_skip_norm: 0.0
   smol_log_scale_max: 3.0
+  smol_log_scale_max_aspect: 6.0
 
 rate_points:
   # Track A: Paper Table A9 / Sec. 4 variants controlling Stage 3 pruning sparsity (lambda_o)

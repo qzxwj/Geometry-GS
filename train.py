@@ -624,10 +624,28 @@ if __name__ == "__main__":
         help="Optional per-param-group gradient L2 norm clip threshold (0 disables).",
     )
     parser.add_argument(
+        "--smol_log_scale_max_aspect",
+        type=float,
+        default=0.0,
+        help="Optional per-Gaussian max log-scale anisotropy span max(log_s)-min(log_s) projected every step (0 disables).",
+    )
+    parser.add_argument(
+        "--smol_mlp_grad_clip_norm",
+        type=float,
+        default=0.0,
+        help="Optional per-group L2 gradient clip norm override for shared MLP groups (mlp_*); 0 uses --smol_grad_clip_norm.",
+    )
+    parser.add_argument(
         "--smol_skip_nonfinite_grad",
         action="store_true",
         default=False,
         help="Skip optimizer.step() and ADC stat accumulation whenever any gradient contains NaN or Inf.",
+    )
+    parser.add_argument(
+        "--smol_grad_spike_skip_norm",
+        type=float,
+        default=0.0,
+        help="Optional post-warmup unclipped per-group gradient L2 norm threshold above which optimizer.step() is skipped (0 disables).",
     )
     parser.add_argument(
         "--smol_log_scale_max",

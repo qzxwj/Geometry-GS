@@ -1,0 +1,9 @@
+data/
+outputs/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+*.zip
+experiments/
+input.ply
+cameras.json

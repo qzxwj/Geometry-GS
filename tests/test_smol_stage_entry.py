@@ -136,6 +136,22 @@ class StageEntryGuardTest(unittest.TestCase):
             model.project_log_scaling_controller(min_log=5.0, max_log=5.0)
         with self.assertRaises(ValueError):
             model.project_log_scaling_controller(min_log=float("nan"), max_log=5.0)
+        with self.assertRaises(ValueError):
+            model.project_log_scaling_controller(min_log=-12.0, max_log=3.0, max_log_aspect=-1.0)
+        with self.assertRaises(ValueError):
+            model.project_log_scaling_controller(min_log=-12.0, max_log=3.0, max_log_aspect=float("nan"))
+
+        with torch.no_grad():
+            model._scaling_controller.data[0] = torch.tensor([2.5, -11.5, -11.5])
+            model._scaling_controller.data[1] = torch.tensor([-2.0, -3.0, -5.0])
+            model._scaling_controller.data[2:] = -2.0
+        aniso_changed = model.project_log_scaling_controller(min_log=-12.0, max_log=3.0, max_log_aspect=6.0)
+        self.assertGreater(aniso_changed, 0)
+        row0 = model._scaling_controller.data[0]
+        self.assertLessEqual(float((row0.max() - row0.min()).item()), 6.0 + 1e-5)
+        self.assertGreaterEqual(float(row0.min().item()), -12.0 - 1e-6)
+        self.assertLessEqual(float(row0.max().item()), 3.0 + 1e-6)
+        self.assertTrue(torch.allclose(model._scaling_controller.data[1], torch.tensor([-2.0, -3.0, -5.0])))
 
     def test_max_sampling_scale_clamps_child_offset_without_mutating_parent(self) -> None:
         pts = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])

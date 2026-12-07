@@ -546,9 +546,15 @@ class SmolAttributeDecoder(nn.Module):
         raw_rotation = self.mlp_rotation(augmented_feature)
         rotation = normalize_quaternions_safe(raw_rotation, eps=self.quat_eps)
 
-        # Eq. (3): s* = s * sigmoid(MLP_s(f*)) (MLP_s has no output activation)
-        raw_scaling = self.mlp_scaling(augmented_feature)
+        # Eq. (3): s* = s * sigmoid(MLP_s(f*)) (MLP_s has no output activation).
+        # Clamp raw logits and enforce a positive + aspect-ratio floor (<= 500:1) while strictly
+        # preserving 0 < scaling <= s_ctrl so rank-1 needle Gaussians cannot trigger 1e7+ gradients.
+        raw_scaling = torch.clamp(self.mlp_scaling(augmented_feature), min=-10.0, max=10.0)
         scaling = s_ctrl * torch.sigmoid(raw_scaling)
+        max_axis = scaling.detach().max(dim=-1, keepdim=True).values
+        aniso_floor = max_axis * (1.0 / 500.0)
+        min_scale = torch.minimum(s_ctrl, torch.maximum(aniso_floor, torch.full_like(s_ctrl, 1e-6)))
+        scaling = torch.maximum(scaling, min_scale)
 
         result = {
             "color": color,

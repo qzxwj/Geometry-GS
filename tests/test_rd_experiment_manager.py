@@ -84,8 +84,11 @@ class TestRDExperimentManager(unittest.TestCase):
         self.assertEqual(float(cmd_small[cmd_small.index("--smol_lambda_q") + 1]), 5e-4)
         self.assertEqual(cmd_small[cmd_small.index("--smol_opacity_reg_mode") + 1], "visible_only")
         self.assertEqual(float(cmd_small[cmd_small.index("--smol_grad_clip_norm") + 1]), 2.0)
+        self.assertNotIn("--smol_mlp_grad_clip_norm", cmd_small)
         self.assertIn("--smol_skip_nonfinite_grad", cmd_small)
+        self.assertNotIn("--smol_grad_spike_skip_norm", cmd_small)
         self.assertEqual(float(cmd_small[cmd_small.index("--smol_log_scale_max") + 1]), 3.0)
+        self.assertEqual(float(cmd_small[cmd_small.index("--smol_log_scale_max_aspect") + 1]), 6.0)
 
         rcfg_branch = resolve_experiment_config(
             self.bundle,
