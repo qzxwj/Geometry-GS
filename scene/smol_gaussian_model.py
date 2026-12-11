@@ -36,6 +36,13 @@ from utils.smol_geometry import (
     validate_geometry_metadata,
     xyz_to_octree_binary_code,
 )
+from utils.smol_quantization import (
+    DEFAULT_CANONICAL_MAX_ANISO_RATIO,
+    DEFAULT_SCALE_PARAM_MODE,
+    activate_quantized_scaling_controller,
+    project_canonical_scale_raw,
+    validate_scale_param_mode,
+)
 from utils.system_utils import mkdir_p
 
 
@@ -130,6 +137,8 @@ class SmolGaussianModel(nn.Module):
         mlp_oct_bias_init: Optional[float] = None,
         mlp_oct_activation: str = "relu",
         mlp_oct_leaky_slope: float = 0.01,
+        use_mlp_scaling: bool = True,
+        scale_param_mode: str = DEFAULT_SCALE_PARAM_MODE,
         device: str = "cuda",
     ):
         super().__init__()
@@ -185,6 +194,8 @@ class SmolGaussianModel(nn.Module):
         )
         self.mlp_oct_activation = str(mlp_oct_activation)
         self.mlp_oct_leaky_slope = float(mlp_oct_leaky_slope)
+        self.use_mlp_scaling = bool(use_mlp_scaling)
+        self.scale_param_mode = validate_scale_param_mode(scale_param_mode)
         self.device = torch.device(device)
         self._aabb: Optional[SmolAABB] = None
 
@@ -236,7 +247,12 @@ class SmolGaussianModel(nn.Module):
             mlp_oct_bias_init=self.mlp_oct_bias_init,
             mlp_oct_activation=self.mlp_oct_activation,
             mlp_oct_leaky_slope=self.mlp_oct_leaky_slope,
+            use_mlp_scaling=self.use_mlp_scaling,
         ).to(self.device)
+
+    @property
+    def active_mlp_names(self) -> Tuple[str, ...]:
+        return self.attribute_decoder.active_mlp_names
 
     @property
     def pos_enc_dim(self) -> int:
@@ -268,7 +284,7 @@ class SmolGaussianModel(nn.Module):
         return self.attribute_decoder.mlp_rotation
 
     @property
-    def mlp_scaling(self) -> nn.Module:
+    def mlp_scaling(self) -> Optional[nn.Module]:
         return self.attribute_decoder.mlp_scaling
 
     @property
@@ -416,9 +432,27 @@ class SmolGaussianModel(nn.Module):
     def get_feature(self) -> torch.Tensor:
         return self._feature
 
+    def activate_scaling_raw(
+        self,
+        raw_scaling: torch.Tensor,
+        clamp_deltas_nonneg: bool = True,
+        check_finite: bool = False,
+    ) -> torch.Tensor:
+        """Convert raw stored scaling parameters into physical positive 3D scales [N, 3]."""
+        return activate_quantized_scaling_controller(
+            raw_scaling,
+            check_finite=bool(check_finite),
+            scale_param_mode=self.scale_param_mode,
+            clamp_deltas_nonneg=bool(clamp_deltas_nonneg),
+        )
+
     @property
     def get_scaling_controller(self) -> torch.Tensor:
-        return self.scaling_activation(self._scaling_controller)
+        return self.activate_scaling_raw(
+            self._scaling_controller,
+            clamp_deltas_nonneg=True,
+            check_finite=False,
+        )
 
     @property
     def get_scaling_controller_raw(self) -> torch.Tensor:
@@ -437,7 +471,7 @@ class SmolGaussianModel(nn.Module):
         return self.attribute_decoder.mlp_rotation
 
     @property
-    def get_scaling_mlp(self) -> nn.Module:
+    def get_scaling_mlp(self) -> Optional[nn.Module]:
         return self.attribute_decoder.mlp_scaling
 
     @property
@@ -498,7 +532,12 @@ class SmolGaussianModel(nn.Module):
         num_pts = fused_points.shape[0]
 
         dist2 = self._compute_initial_dist2(fused_points)
-        scale_ctrl = self.scaling_inverse_activation(torch.sqrt(dist2)).unsqueeze(-1).repeat(1, 3)
+        log_r0 = self.scaling_inverse_activation(torch.sqrt(dist2)).unsqueeze(-1)
+        if self.scale_param_mode == "canonical_ordered":
+            zeros_delta = torch.zeros((num_pts, 2), dtype=torch.float32, device=self.device)
+            scale_ctrl = torch.cat([log_r0, zeros_delta], dim=-1)
+        else:
+            scale_ctrl = log_r0.repeat(1, 3)
 
         # Engineering assumption (Step 2.2 / Step 3.2): Sec. 3.5 specifies random
         # feature initialization without distribution details; use zero-mean Gaussian.
@@ -540,7 +579,7 @@ class SmolGaussianModel(nn.Module):
 
         mlp_max_steps = int(getattr(training_args, "smol_mlp_lr_max_steps", 30_000))
 
-        return {
+        configs = {
             "xyz": {"lr_init": xyz_init, "lr_final": xyz_final, "max_steps": xyz_max_steps},
             "feature": {"lr_init": feat_init, "lr_final": feat_final, "max_steps": feat_max_steps},
             "scaling_controller": {"lr_init": scale_init, "lr_final": scale_final, "max_steps": scale_max_steps},
@@ -559,17 +598,19 @@ class SmolGaussianModel(nn.Module):
                 "lr_final": float(getattr(training_args, "smol_mlp_rotation_lr_final", 0.004)),
                 "max_steps": mlp_max_steps,
             },
-            "mlp_scaling": {
+        }
+        if self.use_mlp_scaling:
+            configs["mlp_scaling"] = {
                 "lr_init": float(getattr(training_args, "smol_mlp_scaling_lr_init", 0.004)),
                 "lr_final": float(getattr(training_args, "smol_mlp_scaling_lr_final", 0.004)),
                 "max_steps": mlp_max_steps,
-            },
-            "mlp_oct": {
-                "lr_init": float(getattr(training_args, "smol_mlp_oct_lr_init", 0.008)),
-                "lr_final": float(getattr(training_args, "smol_mlp_oct_lr_final", 0.008)),
-                "max_steps": mlp_max_steps,
-            },
+            }
+        configs["mlp_oct"] = {
+            "lr_init": float(getattr(training_args, "smol_mlp_oct_lr_init", 0.008)),
+            "lr_final": float(getattr(training_args, "smol_mlp_oct_lr_final", 0.008)),
+            "max_steps": mlp_max_steps,
         }
+        return configs
 
     @staticmethod
     def _build_lr_scheduler(cfg: Dict[str, Any]):
@@ -618,17 +659,23 @@ class SmolGaussianModel(nn.Module):
                 "lr": lr_configs["mlp_rotation"]["lr_init"],
                 "name": "mlp_rotation",
             },
-            {
-                "params": list(self.mlp_scaling.parameters()),
-                "lr": lr_configs["mlp_scaling"]["lr_init"],
-                "name": "mlp_scaling",
-            },
+        ]
+        if self.use_mlp_scaling:
+            assert self.mlp_scaling is not None
+            param_groups.append(
+                {
+                    "params": list(self.mlp_scaling.parameters()),
+                    "lr": lr_configs["mlp_scaling"]["lr_init"],
+                    "name": "mlp_scaling",
+                }
+            )
+        param_groups.append(
             {
                 "params": list(self.mlp_oct.parameters()),
                 "lr": lr_configs["mlp_oct"]["lr_init"],
                 "name": "mlp_oct",
-            },
-        ]
+            }
+        )
 
         if self.entropy_context is not None:
             ec_groups, ec_lr_configs = self.entropy_context.build_optimizer_param_groups_and_lr_configs()
@@ -723,7 +770,7 @@ class SmolGaussianModel(nn.Module):
             if name in self.PARAM_ATTR_MAP:
                 if len(group["params"]) != 1:
                     raise AssertionError(f"Per-Gaussian group '{name}' must hold exactly 1 tensor.")
-            elif name in self.MLP_ATTR_NAMES:
+            elif name in self.active_mlp_names:
                 if len(group["params"]) < 1:
                     raise AssertionError(f"Decoder group '{name}' must hold at least 1 tensor.")
             elif self.entropy_context is not None and name in self.ENTROPY_GROUP_NAMES:
@@ -759,32 +806,50 @@ class SmolGaussianModel(nn.Module):
         min_log: float = -12.0,
         max_log: float = 5.0,
         max_log_aspect: float = 0.0,
+        max_aniso_ratio: float = DEFAULT_CANONICAL_MAX_ANISO_RATIO,
     ) -> int:
-        """Project log-space scaling controllers into finite bounds and optional anisotropy span."""
-        min_val = float(min_log)
-        max_val = float(max_log)
-        max_aspect = float(max_log_aspect)
-        if not (math.isfinite(min_val) and math.isfinite(max_val)):
-            raise ValueError(f"Expected finite bounds, got {min_log}, {max_log}.")
-        if not (min_val < max_val):
-            raise ValueError(f"Expected min_log < max_log, got {min_log}, {max_log}.")
-        if not math.isfinite(max_aspect) or max_aspect < 0.0:
-            raise ValueError(f"Expected finite max_log_aspect >= 0.0, got {max_log_aspect}.")
+        """Project stored scaling parameters into finite bounds and anisotropy limits.
+
+        In 'unordered_log' mode, clamps all 3 log-scales to [min_log, max_log] and optional
+        max_log_aspect span. In 'canonical_ordered' mode, projects (l1, d12, d23) jointly so:
+          - min_log <= l1 <= max_log
+          - d12 >= 0, d23 >= 0
+          - d12 + d23 <= min(ln(max_aniso_ratio), max_log_aspect [if >0], l1 - min_log)
+        guaranteeing s1 >= s2 >= s3 >= exp(min_log) and s1 / s3 <= exp(delta_sum_cap).
+        """
         values = self._scaling_controller.data
         if values.numel() == 0:
             return 0
-        projected = values.clamp(min_val, max_val)
-        if max_aspect > 0.0:
-            row_max = projected.max(dim=-1, keepdim=True).values
-            row_min = projected.min(dim=-1, keepdim=True).values
-            excess_mask = (row_max - row_min) > max_aspect
-            if bool(excess_mask.any().item()):
-                half_span = 0.5 * max_aspect
-                mid = 0.5 * (row_max + row_min)
-                if (max_val - min_val) >= max_aspect:
-                    mid = mid.clamp(min=min_val + half_span, max=max_val - half_span)
-                clamped_aniso = projected.clamp(min=mid - half_span, max=mid + half_span).clamp(min_val, max_val)
-                projected = torch.where(excess_mask, clamped_aniso, projected)
+        if self.scale_param_mode == "canonical_ordered":
+            projected = project_canonical_scale_raw(
+                values,
+                min_log=min_log,
+                max_log=max_log,
+                max_log_aspect=max_log_aspect,
+                max_aniso_ratio=max_aniso_ratio,
+            )
+        else:
+            min_val = float(min_log)
+            max_val = float(max_log)
+            max_aspect = float(max_log_aspect)
+            if not (math.isfinite(min_val) and math.isfinite(max_val)):
+                raise ValueError(f"Expected finite bounds, got {min_log}, {max_log}.")
+            if not (min_val < max_val):
+                raise ValueError(f"Expected min_log < max_log, got {min_log}, {max_log}.")
+            if not math.isfinite(max_aspect) or max_aspect < 0.0:
+                raise ValueError(f"Expected finite max_log_aspect >= 0.0, got {max_log_aspect}.")
+            projected = values.clamp(min_val, max_val)
+            if max_aspect > 0.0:
+                row_max = projected.max(dim=-1, keepdim=True).values
+                row_min = projected.min(dim=-1, keepdim=True).values
+                excess_mask = (row_max - row_min) > max_aspect
+                if bool(excess_mask.any().item()):
+                    half_span = 0.5 * max_aspect
+                    mid = 0.5 * (row_max + row_min)
+                    if (max_val - min_val) >= max_aspect:
+                        mid = mid.clamp(min=min_val + half_span, max=max_val - half_span)
+                    clamped_aniso = projected.clamp(min=mid - half_span, max=mid + half_span).clamp(min_val, max_val)
+                    projected = torch.where(excess_mask, clamped_aniso, projected)
         changed = projected != values
         n_changed = int(changed.sum().item())
         if n_changed:
@@ -1421,7 +1486,7 @@ class SmolGaussianModel(nn.Module):
             if int(torch.unique(self.gaussian_id).numel()) != n_pts:
                 raise AssertionError("Duplicate values detected in gaussian_id.")
 
-        for mlp_name in self.MLP_ATTR_NAMES:
+        for mlp_name in self.active_mlp_names:
             for p_name, p in getattr(self, mlp_name).named_parameters():
                 if not bool(torch.isfinite(p).all().item()):
                     raise AssertionError(f"Shared MLP parameter {mlp_name}.{p_name} has NaN or Inf.")
@@ -2081,6 +2146,10 @@ class SmolGaussianModel(nn.Module):
         if self.mlp_oct_activation != "relu":
             cfg["mlp_oct_activation"] = self.mlp_oct_activation
             cfg["mlp_oct_leaky_slope"] = self.mlp_oct_leaky_slope
+        if not self.use_mlp_scaling:
+            cfg["use_mlp_scaling"] = False
+        if self.scale_param_mode != DEFAULT_SCALE_PARAM_MODE:
+            cfg["scale_param_mode"] = self.scale_param_mode
         return cfg
 
     def capture(self, iteration: Optional[int] = None) -> Dict[str, Any]:
@@ -2121,7 +2190,7 @@ class SmolGaussianModel(nn.Module):
             },
             "mlp_state_dicts": {
                 name: {k: v.detach().cpu().clone() for k, v in getattr(self, name).state_dict().items()}
-                for name in self.MLP_ATTR_NAMES
+                for name in self.active_mlp_names
             },
             "optimizer": opt_state_cpu,
             "spatial_lr_scale": self.spatial_lr_scale,
@@ -2192,10 +2261,19 @@ class SmolGaussianModel(nn.Module):
         params = model_state.get("params")
         mlp_states = model_state.get("mlp_state_dicts")
         cfg = model_state.get("config", {})
+        new_use_mlp_scaling = bool(cfg.get("use_mlp_scaling", True))
+        new_scale_param_mode = validate_scale_param_mode(
+            cfg.get("scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
+        )
+        expected_mlp_names = (
+            SmolAttributeDecoder.MLP_NAMES
+            if new_use_mlp_scaling
+            else SmolAttributeDecoder.MLP_NAMES_NO_SCALING
+        )
         if not isinstance(params, dict) or not {"xyz", "feature", "scaling_controller"}.issubset(params.keys()):
             raise ValueError("Checkpoint missing required 'params' keys: xyz, feature, scaling_controller.")
-        if not isinstance(mlp_states, dict) or not set(self.MLP_ATTR_NAMES).issubset(mlp_states.keys()):
-            raise ValueError(f"Checkpoint missing required 'mlp_state_dicts' keys: {self.MLP_ATTR_NAMES}.")
+        if not isinstance(mlp_states, dict) or not set(expected_mlp_names).issubset(mlp_states.keys()):
+            raise ValueError(f"Checkpoint missing required 'mlp_state_dicts' keys: {expected_mlp_names}.")
 
         new_feat_dim = int(cfg.get("feat_dim", params["feature"].shape[1]))
         new_octree_depth = int(cfg.get("octree_depth", self.octree_depth))
@@ -2223,6 +2301,7 @@ class SmolGaussianModel(nn.Module):
             or new_octree_input_centered != self.octree_input_centered
             or new_mlp_oct_activation != self.mlp_oct_activation
             or not math.isclose(new_mlp_oct_leaky_slope, self.mlp_oct_leaky_slope, rel_tol=1e-6, abs_tol=1e-9)
+            or new_use_mlp_scaling != self.use_mlp_scaling
         )
 
         self.feat_dim = new_feat_dim
@@ -2236,6 +2315,8 @@ class SmolGaussianModel(nn.Module):
         self.octree_input_centered = new_octree_input_centered
         self.mlp_oct_activation = new_mlp_oct_activation
         self.mlp_oct_leaky_slope = new_mlp_oct_leaky_slope
+        self.use_mlp_scaling = new_use_mlp_scaling
+        self.scale_param_mode = new_scale_param_mode
         raw_pe_cfg = cfg.get("positional_encoding", cfg.get("pos_encoding_mode", self.pos_encoding_mode))
         self.pos_encoding_mode = normalize_pos_encoding_mode(str(raw_pe_cfg))
         self.aabb_update_mode = str(cfg.get("aabb_update_mode", self.aabb_update_mode))
@@ -2245,7 +2326,7 @@ class SmolGaussianModel(nn.Module):
         if rebuild_mlps:
             self._init_decoder_mlps()
 
-        for name in self.MLP_ATTR_NAMES:
+        for name in self.active_mlp_names:
             getattr(self, name).load_state_dict(mlp_states[name], strict=True)
 
         ec_payload = model_state.get("entropy_context")
@@ -2401,7 +2482,7 @@ class SmolGaussianModel(nn.Module):
             "decoder_version": self.DECODER_VERSION,
             "config": self._build_metadata_config(),
         }
-        for name in self.MLP_ATTR_NAMES:
+        for name in self.active_mlp_names:
             payload[name] = {k: v.detach().cpu().clone() for k, v in getattr(self, name).state_dict().items()}
         torch.save(payload, path)
 
@@ -2432,9 +2513,10 @@ class SmolGaussianModel(nn.Module):
             or int(cfg.get("mlp_hidden_dim", -1)) != self.mlp_hidden_dim
             or int(cfg.get("octree_hidden_dim", -1)) != self.octree_hidden_dim
             or int(cfg.get("mlp_num_layers", -1)) != self.mlp_num_layers
+            or bool(cfg.get("use_mlp_scaling", True)) != self.use_mlp_scaling
         ):
             raise ValueError(f"MLP architecture config mismatch when loading {path}: {cfg}.")
-        for name in self.MLP_ATTR_NAMES:
+        for name in self.active_mlp_names:
             if name not in payload:
                 raise ValueError(f"MLP checkpoint at {path} missing required state_dict '{name}'.")
             getattr(self, name).load_state_dict(payload[name], strict=True)

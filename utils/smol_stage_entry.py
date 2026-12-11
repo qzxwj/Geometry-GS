@@ -332,6 +332,8 @@ def build_stage123_model(
     octree_input_centered = bool(getattr(dataset, "smol_octree_input_centered", False))
     mlp_oct_activation = str(getattr(dataset, "smol_mlp_oct_activation", "relu"))
     mlp_oct_leaky_slope = float(getattr(dataset, "smol_mlp_oct_leaky_slope", 0.01))
+    use_mlp_scaling = bool(getattr(dataset, "smol_use_mlp_scaling", True))
+    scale_param_mode = str(getattr(dataset, "smol_scale_param_mode", "unordered_log"))
 
     random.seed(seed)
     np.random.seed(seed)
@@ -356,6 +358,8 @@ def build_stage123_model(
         mlp_oct_bias_init=mlp_oct_bias_init,
         mlp_oct_activation=mlp_oct_activation,
         mlp_oct_leaky_slope=mlp_oct_leaky_slope,
+        use_mlp_scaling=use_mlp_scaling,
+        scale_param_mode=scale_param_mode,
         device="cuda",
     )
     return model, positional_encoding
@@ -576,6 +580,11 @@ def run_smol_stage_training(
     q_base_feature = None if raw_q_f is None else float(raw_q_f)
     raw_q_s = getattr(cli_args, "smol_q_base_scaling", None)
     q_base_scaling = None if raw_q_s is None else float(raw_q_s)
+    scale_step_mode = str(getattr(cli_args, "smol_scale_step_mode", "shared"))
+    raw_q_s1 = getattr(cli_args, "smol_q_base_s1", None)
+    q_base_s1 = None if raw_q_s1 is None else float(raw_q_s1)
+    raw_q_delta = getattr(cli_args, "smol_q_base_delta", None)
+    q_base_delta = None if raw_q_delta is None else float(raw_q_delta)
     raw_oct_bias = getattr(cli_args, "smol_mlp_oct_bias_init", None)
     mlp_oct_bias_init = None if raw_oct_bias is None else float(raw_oct_bias)
     override_lr_on_resume = bool(getattr(cli_args, "smol_override_lr_on_resume", False))
@@ -670,6 +679,9 @@ def run_smol_stage_training(
                         feat_dim=int(dataset.smol_feat_dim),
                         q_base_feature=resolved_q_f,
                         q_base_scaling=resolved_q_s,
+                        scale_step_mode=scale_step_mode,
+                        q_base_s1=q_base_s1,
+                        q_base_delta=q_base_delta,
                     ),
                     lr_start_step=resolved_lr_start,
                 ),
@@ -814,6 +826,7 @@ def run_smol_stage_training(
             n_clamped_resume = trainer.model.project_log_scaling_controller(
                 min_log=float(trainer.config.log_scale_min),
                 max_log=float(trainer.config.log_scale_max),
+                max_log_aspect=float(trainer.config.log_scale_max_aspect),
             )
             logger.info(
                 "Applied log_scale_max override %.3f after resume (clamped %d elements).",
@@ -1042,6 +1055,9 @@ def run_smol_stage_training(
             "mlp_oct_bias_init": mlp_oct_bias_init,
             "mlp_oct_activation": str(model.mlp_oct_activation),
             "mlp_oct_leaky_slope": float(model.mlp_oct_leaky_slope),
+            "use_mlp_scaling": bool(model.use_mlp_scaling),
+            "scale_param_mode": str(model.scale_param_mode),
+            "scale_step_mode": str(scale_step_mode),
             "compaction_prune_interval": trainer.scheduler.config.compaction_prune_interval,
             "opacity_avg_mode": opacity_avg_mode,
             "compaction_min_opacity": compaction_min_opacity,
@@ -1049,6 +1065,8 @@ def run_smol_stage_training(
             "feature_nll_start_step": feature_nll_start_step,
             "q_base_feature": q_base_feature,
             "q_base_scaling": q_base_scaling,
+            "q_base_s1": q_base_s1,
+            "q_base_delta": q_base_delta,
             "use_prefilter": bool(config.use_prefilter),
             "opacity_use_checkpoint": bool(opacity_ckpt),
             "opacity_chunk_size": int(opacity_chunk),
@@ -1214,6 +1232,20 @@ def _check_resume_manifest(
     if manifest.get("positional_encoding") != positional_encoding:
         raise ValueError(
             f"Resume positional encoding mismatch: {manifest.get('positional_encoding')} vs {positional_encoding}."
+        )
+    if "use_mlp_scaling" in manifest and bool(manifest["use_mlp_scaling"]) != bool(
+        getattr(dataset, "smol_use_mlp_scaling", True)
+    ):
+        raise ValueError(
+            f"Resume use_mlp_scaling mismatch: {manifest['use_mlp_scaling']} vs "
+            f"{getattr(dataset, 'smol_use_mlp_scaling', True)}."
+        )
+    if "scale_param_mode" in manifest and str(manifest["scale_param_mode"]) != str(
+        getattr(dataset, "smol_scale_param_mode", "unordered_log")
+    ):
+        raise ValueError(
+            f"Resume scale_param_mode mismatch: {manifest['scale_param_mode']} vs "
+            f"{getattr(dataset, 'smol_scale_param_mode', 'unordered_log')}."
         )
     if config is not None:
         if "use_prefilter" in manifest and bool(manifest["use_prefilter"]) != bool(config.use_prefilter):

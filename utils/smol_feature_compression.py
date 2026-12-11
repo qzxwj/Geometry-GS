@@ -160,6 +160,9 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
                         q_base_scaling=ec_cfg.mlp_config.q_base_scaling,
                         sigma_min=ec_cfg.mlp_config.sigma_min,
                         q_min=ec_cfg.mlp_config.q_min,
+                        scale_step_mode=ec_cfg.mlp_config.scale_step_mode,
+                        q_base_s1=ec_cfg.mlp_config.q_base_s1,
+                        q_base_delta=ec_cfg.mlp_config.q_base_delta,
                     ),
                     hash_lr_init=ec_cfg.hash_lr_init,
                     hash_lr_final=ec_cfg.hash_lr_final,
@@ -218,16 +221,26 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
                 dtype=raw_f.dtype,
                 device=raw_f.device,
             )
-            s_step = torch.full(
-                (n_pts, 1),
-                float(mlp_cfg.q_base_scaling),
-                dtype=raw_s.dtype,
-                device=raw_s.device,
-            )
+            if mlp_cfg.scale_step_mode == "dual":
+                s_step = torch.empty((n_pts, 3), dtype=raw_s.dtype, device=raw_s.device)
+                s_step[:, 0] = float(mlp_cfg.effective_q_base_s1)
+                s_step[:, 1:] = float(mlp_cfg.effective_q_base_delta)
+                s_adj_zeros = torch.zeros((n_pts, 2), dtype=raw_s.dtype, device=raw_s.device)
+            else:
+                s_step = torch.full(
+                    (n_pts, 1),
+                    float(mlp_cfg.q_base_scaling),
+                    dtype=raw_s.dtype,
+                    device=raw_s.device,
+                )
+                s_adj_zeros = torch.zeros((n_pts, 1), dtype=raw_s.dtype, device=raw_s.device)
             quantized_feature = training_quantization(raw_f, f_step, generator=generator)
             quantized_log_scaling = training_quantization(raw_s, s_step, generator=generator)
             effective_scaling = activate_quantized_scaling_controller(
-                quantized_log_scaling, check_finite=bool(compute_stats)
+                quantized_log_scaling,
+                check_finite=bool(compute_stats),
+                scale_param_mode=str(getattr(model, "scale_param_mode", "unordered_log")),
+                clamp_deltas_nonneg=True,
             )
             ep = EntropyParameters(
                 feature_mean=torch.zeros((n_pts, c_dim), dtype=raw_f.dtype, device=raw_f.device),
@@ -235,10 +248,11 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
                 scaling_mean=torch.zeros((n_pts, 3), dtype=raw_s.dtype, device=raw_s.device),
                 scaling_std=torch.ones((n_pts, 3), dtype=raw_s.dtype, device=raw_s.device),
                 feature_quant_adjustment=torch.zeros((n_pts, 1), dtype=raw_f.dtype, device=raw_f.device),
-                scaling_quant_adjustment=torch.zeros((n_pts, 1), dtype=raw_s.dtype, device=raw_s.device),
+                scaling_quant_adjustment=s_adj_zeros,
                 feature_step=f_step,
                 scaling_step=s_step,
                 mode="train",
+                scale_step_mode=mlp_cfg.scale_step_mode,
             )
             zero = torch.zeros((), dtype=raw_f.dtype, device=raw_f.device)
             unit = (
@@ -246,6 +260,15 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
                 if self.config.quant_config.rate_loss_norm_mode == "per_element"
                 else "bits/splat"
             )
+            warmup_stats: Dict[str, Any] = {
+                "nll_warmup": True,
+                "p_min": float(self.config.quant_config.p_min),
+                "q_base_feature": float(mlp_cfg.q_base_feature),
+                "q_base_scaling": float(mlp_cfg.q_base_scaling),
+            }
+            if mlp_cfg.scale_step_mode == "dual":
+                warmup_stats["q_base_s1"] = float(mlp_cfg.effective_q_base_s1)
+                warmup_stats["q_base_delta"] = float(mlp_cfg.effective_q_base_delta)
             return CompressionForwardBatch(
                 mode="train",
                 xyz=model.get_xyz,
@@ -260,12 +283,7 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
                 rate_s=zero,
                 likelihood_f=torch.ones((0, c_dim), dtype=raw_f.dtype, device=raw_f.device),
                 likelihood_s=torch.ones((0, 3), dtype=raw_s.dtype, device=raw_s.device),
-                lower_bound_stats={
-                    "nll_warmup": True,
-                    "p_min": float(self.config.quant_config.p_min),
-                    "q_base_feature": float(mlp_cfg.q_base_feature),
-                    "q_base_scaling": float(mlp_cfg.q_base_scaling),
-                },
+                lower_bound_stats=warmup_stats,
                 eq7_diagnostic=None,
                 unit=unit,
             )
@@ -485,6 +503,8 @@ def evaluate_stage4_snapshot(
             "distributions": {
                 "feature_step": _tensor_dist_stats(ep.feature_step),
                 "scaling_step": _tensor_dist_stats(ep.scaling_step),
+                "scaling_step_s1": _tensor_dist_stats(ep.scaling_step_s1),
+                "scaling_step_delta": _tensor_dist_stats(ep.scaling_step_delta),
                 "feature_std": _tensor_dist_stats(ep.feature_std),
                 "scaling_std": _tensor_dist_stats(ep.scaling_std),
                 "feature_mean": _tensor_dist_stats(ep.feature_mean),
@@ -534,6 +554,7 @@ def run_real_attribute_bitrate_snapshot(
             context_batch_size=int(context_batch_size),
             cuda_chunk_size=int(cuda_chunk_size),
             return_int_cdf_hashes=bool(verify_decode),
+            scale_param_mode=str(getattr(model, "scale_param_mode", "unordered_log")),
         )
 
         decode_verification: Optional[Dict[str, Any]] = None

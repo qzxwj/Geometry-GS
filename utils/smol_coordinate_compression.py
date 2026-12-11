@@ -245,6 +245,11 @@ def _build_eval_proxy_model(
         mlp_num_layers=source_model.mlp_num_layers,
         positional_encoding="octree",
         aabb_update_mode="frozen",
+        octree_input_centered=source_model.octree_input_centered,
+        mlp_oct_activation=source_model.mlp_oct_activation,
+        mlp_oct_leaky_slope=source_model.mlp_oct_leaky_slope,
+        use_mlp_scaling=source_model.use_mlp_scaling,
+        scale_param_mode=source_model.scale_param_mode,
         device=source_model.device,
     )
     proxy.attribute_decoder = source_model.attribute_decoder
@@ -554,6 +559,7 @@ def export_stage5_bitstreams(
             context_batch_size=int(context_batch_size),
             cuda_chunk_size=int(cuda_chunk_size),
             return_int_cdf_hashes=bool(verify_decode),
+            scale_param_mode=str(getattr(model, "scale_param_mode", "unordered_log")),
         )
         paths = save_attribute_bundle_dir(
             out_dir=out_dir,

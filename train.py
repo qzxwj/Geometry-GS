@@ -690,6 +690,25 @@ if __name__ == "__main__":
         help="Optional Q_base override for log-space _scaling_controller in Stage 4-5 MLP_h (default keeps 0.1).",
     )
     parser.add_argument(
+        "--smol_scale_step_mode",
+        type=str,
+        choices=["shared", "dual"],
+        default="shared",
+        help="Scale quantization step mode for MLP_h ('shared': 1 step Q_s; 'dual': Q_s1 for l1 and Q_delta for d12/d23).",
+    )
+    parser.add_argument(
+        "--smol_q_base_s1",
+        type=float,
+        default=None,
+        help="Optional Q_base override for primary scale l1 in dual-step MLP_h (defaults to --smol_q_base_scaling).",
+    )
+    parser.add_argument(
+        "--smol_q_base_delta",
+        type=float,
+        default=None,
+        help="Optional Q_base override for shape deltas (d12, d23) in dual-step MLP_h (defaults to --smol_q_base_scaling).",
+    )
+    parser.add_argument(
         "--smol_mlp_oct_bias_init",
         type=float,
         default=None,

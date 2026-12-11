@@ -314,7 +314,11 @@ def decode_parent_render_attributes(
     xyz_parent = model._xyz[parent_indices].detach()
     feature_parent = model._feature[parent_indices].detach()
     scaling_controller_log_parent = model._scaling_controller[parent_indices].detach()
-    scaling_controller_parent = torch.exp(scaling_controller_log_parent)
+    scaling_controller_parent = model.activate_scaling_raw(
+        scaling_controller_log_parent,
+        clamp_deltas_nonneg=True,
+        check_finite=False,
+    )
 
     octree_code: Optional[torch.Tensor] = None
     if mode == "octree_code":

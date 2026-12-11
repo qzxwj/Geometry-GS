@@ -73,9 +73,11 @@ from utils.smol_octree_codec import (
     encode_morton_codes,
 )
 from utils.smol_quantization import (
+    DEFAULT_SCALE_PARAM_MODE,
     activate_quantized_scaling_controller,
     compute_gaussian_nll_rate_loss,
     hard_quantization,
+    validate_scale_param_mode,
 )
 
 SMOL_PACKAGE_FORMAT_NAME = "smol_gs_compressed_model"
@@ -185,6 +187,7 @@ def deserialize_decoder_mlps(
         octree_input_centered=bool(cfg.get("octree_input_centered", False)),
         mlp_oct_activation=str(cfg.get("mlp_oct_activation", "relu")),
         mlp_oct_leaky_slope=float(cfg.get("mlp_oct_leaky_slope", 0.01)),
+        use_mlp_scaling=bool(cfg.get("use_mlp_scaling", True)),
     ).to(device=target_dev, dtype=torch.float32)
 
     state_f32 = {
@@ -231,6 +234,11 @@ def validate_final_encoding_snapshot(model: SmolGaussianModel) -> Dict[str, Any]
     for name, tensor in (("_xyz", xyz), ("_feature", feat), ("_scaling_controller", log_s)):
         if not bool(torch.isfinite(tensor).all().item()):
             raise ValueError(f"Model parameter {name} contains NaN or Inf.")
+    if getattr(model, "scale_param_mode", DEFAULT_SCALE_PARAM_MODE) == "canonical_ordered":
+        if not bool((log_s[:, 1:] >= 0.0).all().item()):
+            raise ValueError(
+                "Canonical ordered _scaling_controller deltas (d12, d23) must be non-negative."
+            )
 
     # Verify _xyz lies strictly at quantized voxel centers & matches committed Morton codes
     recomputed_vox = quantize_xyz(
@@ -267,7 +275,7 @@ def validate_final_encoding_snapshot(model: SmolGaussianModel) -> Dict[str, Any]
     if not bool(torch.all((bin_weights == -1.0) | (bin_weights == 1.0)).item()):
         raise ValueError("Binary Hash Grid weights are not strictly in {-1.0, +1.0}.")
 
-    for mlp_name in model.MLP_ATTR_NAMES:
+    for mlp_name in model.active_mlp_names:
         for pname, param in getattr(model.attribute_decoder, mlp_name).named_parameters():
             if not bool(torch.isfinite(param).all().item()):
                 raise ValueError(f"Non-finite parameter {mlp_name}.{pname}.")
@@ -371,8 +379,14 @@ def export_smol_package(
             max_abs_symbol=MAX_ABS_SYMBOL,
             check_bounds=True,
         )
+        scale_param_mode = validate_scale_param_mode(
+            getattr(model, "scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
+        )
         effective_scaling = activate_quantized_scaling_controller(
-            quantized_log_scaling, check_finite=True
+            quantized_log_scaling,
+            check_finite=True,
+            scale_param_mode=scale_param_mode,
+            clamp_deltas_nonneg=True,
         )
         _sync_if_cuda(device)
         context_predict_ms = (time.perf_counter() - t_ctx0) * 1000.0
@@ -495,7 +509,20 @@ def export_smol_package(
                 "max_abs_symbol": int(MAX_ABS_SYMBOL),
                 "max_symbol_span": int(MAX_SYMBOL_SPAN),
                 "rounding_mode": "torch_round_half_to_even",
-                "scale_activation": "exp",
+                "scale_activation": (
+                    "canonical_ordered_exp"
+                    if scale_param_mode == "canonical_ordered"
+                    else "exp"
+                ),
+                **(
+                    {
+                        "scale_step_mode": "dual",
+                        "q_base_s1": float(ser_ctx.config.mlp_config.effective_q_base_s1),
+                        "q_base_delta": float(ser_ctx.config.mlp_config.effective_q_base_delta),
+                    }
+                    if ser_ctx.config.mlp_config.scale_step_mode == "dual"
+                    else {}
+                ),
             },
             "hash_grid_config": {
                 **ser_ctx.config.hash_config.to_dict(),
@@ -511,7 +538,7 @@ def export_smol_package(
                 "mlp_opacity": str(mlp_dtype),
                 "mlp_color": str(mlp_dtype),
                 "mlp_rotation": str(mlp_dtype),
-                "mlp_scaling": str(mlp_dtype),
+                "mlp_scaling": (str(mlp_dtype) if model.use_mlp_scaling else None),
                 "mlp_oct": str(mlp_dtype),
                 "hash_grid_storage": "1bit_packed",
                 "hash_grid_runtime": "float32_binary_pm1",
@@ -532,6 +559,8 @@ def export_smol_package(
             },
             "files": files_manifest,
         }
+        if scale_param_mode != DEFAULT_SCALE_PARAM_MODE:
+            manifest["scale_param_mode"] = scale_param_mode
         manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
         # 6. Write self-contained ZIP package cleanly & atomically
@@ -672,10 +701,12 @@ def build_inference_smol_model_from_decoded(
     restored_entropy_context: SmolEntropyContextModel,
     device: Union[str, torch.device] = "cuda",
     positional_encoding: str = "octree",
+    scale_param_mode: str = DEFAULT_SCALE_PARAM_MODE,
 ) -> SmolGaussianModel:
     """Construct a standalone inference-only SmolGaussianModel strictly from decoded artifacts."""
     target_dev = torch.device(device)
     cfg = restored_decoder_mlps.get_config()
+    resolved_scale_mode = validate_scale_param_mode(scale_param_mode)
     model = SmolGaussianModel(
         feat_dim=int(cfg["feature_dim"]),
         octree_depth=int(cfg["octree_depth"]),
@@ -688,6 +719,8 @@ def build_inference_smol_model_from_decoded(
         octree_input_centered=bool(cfg.get("octree_input_centered", False)),
         mlp_oct_activation=str(cfg.get("mlp_oct_activation", "relu")),
         mlp_oct_leaky_slope=float(cfg.get("mlp_oct_leaky_slope", 0.01)),
+        use_mlp_scaling=bool(cfg.get("use_mlp_scaling", True)),
+        scale_param_mode=resolved_scale_mode,
         device=str(target_dev),
     )
     model._xyz = torch.nn.Parameter(
@@ -852,13 +885,19 @@ def decode_smol_package(
         max_cdf_bytes=max_cdf_bytes,
         return_int_cdf_hashes=bool(return_int_cdf_hashes),
     )
+    decoded_scale_mode = validate_scale_param_mode(
+        manifest.get("scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
+    )
     effective_scaling = activate_quantized_scaling_controller(
-        quantized_log_scaling, check_finite=True
+        quantized_log_scaling,
+        check_finite=True,
+        scale_param_mode=decoded_scale_mode,
+        clamp_deltas_nonneg=True,
     )
     _sync_if_cuda(target_dev)
     attribute_decode_ms = (time.perf_counter() - t_attr0) * 1000.0
 
-    # Step I & J: Load 5 rendering MLPs & build standalone inference SmolGaussianModel
+    # Step I & J: Load rendering MLPs & build standalone inference SmolGaussianModel
     _sync_if_cuda(target_dev)
     t_load0 = time.perf_counter()
     restored_decoder_mlps, dec_mlp_meta = deserialize_decoder_mlps(
@@ -878,6 +917,7 @@ def decode_smol_package(
         restored_entropy_context=ser_ctx,
         device=target_dev,
         positional_encoding=pe_mode,
+        scale_param_mode=decoded_scale_mode,
     )
     _sync_if_cuda(target_dev)
     model_load_ms = (time.perf_counter() - t_load0) * 1000.0
@@ -972,6 +1012,7 @@ def compare_encoder_snapshot_vs_decoded_model(
         restored_entropy_context=dec_model.entropy_context,
         device=enc_out["xyz"].device,
         positional_encoding=dec_model.pos_encoding_mode,
+        scale_param_mode=dec_model.scale_param_mode,
     )
 
     f_cdf_ok = (

@@ -29,7 +29,8 @@ import yaml
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_CONFIG_DIR = os.path.join(REPO_ROOT, "configs", "rd_protocol")
-SUPPORTED_METHODS = ("hac_plus", "smol_gs")
+SUPPORTED_METHODS = ("hac_plus", "smol_gs", "geometry_gs_step1")
+SMOL_LIKE_METHODS = ("smol_gs", "geometry_gs_step1")
 EXPERIMENT_SUBDIRS = ("checkpoints", "compressed", "metrics", "logs", "renders")
 
 
@@ -61,6 +62,13 @@ def load_rd_protocol(config_dir: str = DEFAULT_CONFIG_DIR) -> Dict[str, Any]:
     datasets_doc = _read_yaml(os.path.join(abs_dir, "datasets.yaml"))
     hac_doc = _read_yaml(os.path.join(abs_dir, "methods", "hac_plus.yaml"))
     smol_doc = _read_yaml(os.path.join(abs_dir, "methods", "smol_gs.yaml"))
+    methods_map: Dict[str, Any] = {
+        "hac_plus": hac_doc,
+        "smol_gs": smol_doc,
+    }
+    step1_yaml = os.path.join(abs_dir, "methods", "geometry_gs_step1.yaml")
+    if os.path.isfile(step1_yaml):
+        methods_map["geometry_gs_step1"] = _read_yaml(step1_yaml)
 
     datasets = datasets_doc.get("datasets")
     if not isinstance(datasets, dict) or not datasets:
@@ -75,7 +83,7 @@ def load_rd_protocol(config_dir: str = DEFAULT_CONFIG_DIR) -> Dict[str, Any]:
         if not ds_cfg["scenes"]:
             raise ValueError(f"Dataset {ds_name!r} has empty scenes list.")
 
-    for m_name, m_doc in (("hac_plus", hac_doc), ("smol_gs", smol_doc)):
+    for m_name, m_doc in methods_map.items():
         if "method" not in m_doc or "fixed_params" not in m_doc or "rate_points" not in m_doc:
             raise ValueError(f"Method config {m_name!r} missing 'method', 'fixed_params', or 'rate_points'.")
         if not m_doc["rate_points"]:
@@ -89,10 +97,7 @@ def load_rd_protocol(config_dir: str = DEFAULT_CONFIG_DIR) -> Dict[str, Any]:
         "config_dir": abs_dir,
         "protocol": protocol,
         "datasets": datasets,
-        "methods": {
-            "hac_plus": hac_doc,
-            "smol_gs": smol_doc,
-        },
+        "methods": methods_map,
     }
 
 
@@ -377,6 +382,21 @@ def build_train_command(
         q_base_scaling = _opt("smol_q_base_scaling")
         if q_base_scaling is not None:
             cmd.extend(["--smol_q_base_scaling", str(float(q_base_scaling))])
+        use_mlp_scaling = _opt("smol_use_mlp_scaling")
+        if use_mlp_scaling is False:
+            cmd.append("--no_smol_use_mlp_scaling")
+        scale_param_mode = _opt("smol_scale_param_mode")
+        if scale_param_mode is not None:
+            cmd.extend(["--smol_scale_param_mode", str(scale_param_mode)])
+        scale_step_mode = _opt("smol_scale_step_mode")
+        if scale_step_mode is not None:
+            cmd.extend(["--smol_scale_step_mode", str(scale_step_mode)])
+        q_base_s1 = _opt("smol_q_base_s1")
+        if q_base_s1 is not None:
+            cmd.extend(["--smol_q_base_s1", str(float(q_base_s1))])
+        q_base_delta = _opt("smol_q_base_delta")
+        if q_base_delta is not None:
+            cmd.extend(["--smol_q_base_delta", str(float(q_base_delta))])
         aabb_update_mode = _opt("smol_aabb_update_mode")
         if aabb_update_mode is not None:
             cmd.extend(["--smol_aabb_update_mode", str(aabb_update_mode)])
@@ -620,7 +640,7 @@ def normalize_run_metrics(exp_dir: str, method: Optional[str] = None) -> Dict[st
 
     exp_id = str(cfg_data.get("exp_id", os.path.basename(abs_exp)))
 
-    if resolved_method == "smol_gs":
+    if resolved_method in SMOL_LIKE_METHODS:
         rd_sum_path = os.path.join(abs_exp, "rd_summary.json")
         nozip_eval_path = os.path.join(abs_exp, "metrics", "nozip_rd_eval.json")
         if os.path.isfile(rd_sum_path):
@@ -633,7 +653,7 @@ def normalize_run_metrics(exp_dir: str, method: Optional[str] = None) -> Dict[st
             uncomp_bytes = int(sb["components_uncompressed"]["uncompressed_package_total"]["bytes"])
             row: Dict[str, Any] = {
                 "exp_id": exp_id,
-                "method": "smol_gs",
+                "method": resolved_method,
                 "dataset": sc.get("dataset"),
                 "scene": sc.get("scene"),
                 "rate_point": mc.get("rate_point"),
@@ -663,7 +683,7 @@ def normalize_run_metrics(exp_dir: str, method: Optional[str] = None) -> Dict[st
             bitstream_bytes = int(sa["total_bitstream_bytes"])
             row = {
                 "exp_id": exp_id,
-                "method": "smol_gs",
+                "method": resolved_method,
                 "dataset": sc.get("dataset"),
                 "scene": sc.get("scene"),
                 "rate_point": mc.get("rate_point"),

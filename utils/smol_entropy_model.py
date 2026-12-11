@@ -42,6 +42,8 @@ DEFAULT_Q_MIN: float = 1e-6
 DEFAULT_Q_BASE_FEATURE: float = 0.5
 DEFAULT_Q_BASE_SCALING: float = 0.1
 DEFAULT_SCALE_DOMAIN: str = "log"
+SUPPORTED_SCALE_STEP_MODES: Tuple[str, ...] = ("shared", "dual")
+DEFAULT_SCALE_STEP_MODE: str = "shared"
 
 DEFAULT_HASH_LR_INIT: float = 0.005
 DEFAULT_HASH_LR_FINAL: float = 1e-5
@@ -89,6 +91,9 @@ class SmolProbabilityMLPConfig:
     q_base_feature: float = DEFAULT_Q_BASE_FEATURE
     q_base_scaling: float = DEFAULT_Q_BASE_SCALING
     scale_domain: str = DEFAULT_SCALE_DOMAIN
+    scale_step_mode: str = DEFAULT_SCALE_STEP_MODE
+    q_base_s1: Optional[float] = None
+    q_base_delta: Optional[float] = None
 
     def __post_init__(self) -> None:
         in_dim = _validate_positive_int("input_dim", self.input_dim, min_val=1)
@@ -125,26 +130,74 @@ class SmolProbabilityMLPConfig:
             raise ValueError(
                 f"Unsupported scale_domain {self.scale_domain!r}; Step 6.2 locks scale_domain='log'."
             )
+        step_mode = str(self.scale_step_mode)
+        if step_mode not in SUPPORTED_SCALE_STEP_MODES:
+            raise ValueError(
+                f"Unsupported scale_step_mode {self.scale_step_mode!r}; "
+                f"expected one of {SUPPORTED_SCALE_STEP_MODES}."
+            )
+        object.__setattr__(self, "scale_step_mode", step_mode)
+
+        if step_mode == "dual":
+            resolved_s1 = q_bs if self.q_base_s1 is None else _validate_positive_float("q_base_s1", self.q_base_s1)
+            resolved_delta = (
+                q_bs if self.q_base_delta is None else _validate_positive_float("q_base_delta", self.q_base_delta)
+            )
+            if resolved_s1 <= q_min:
+                raise ValueError(f"q_base_s1 ({resolved_s1}) must be strictly greater than q_min ({q_min}).")
+            if resolved_delta <= q_min:
+                raise ValueError(f"q_base_delta ({resolved_delta}) must be strictly greater than q_min ({q_min}).")
+            object.__setattr__(self, "q_base_s1", resolved_s1)
+            object.__setattr__(self, "q_base_delta", resolved_delta)
+        else:
+            if self.q_base_s1 is not None:
+                v_s1 = _validate_positive_float("q_base_s1", self.q_base_s1)
+                if v_s1 <= q_min:
+                    raise ValueError(f"q_base_s1 ({v_s1}) must be strictly greater than q_min ({q_min}).")
+                object.__setattr__(self, "q_base_s1", v_s1)
+            if self.q_base_delta is not None:
+                v_d = _validate_positive_float("q_base_delta", self.q_base_delta)
+                if v_d <= q_min:
+                    raise ValueError(f"q_base_delta ({v_d}) must be strictly greater than q_min ({q_min}).")
+                object.__setattr__(self, "q_base_delta", v_d)
+
+    @property
+    def effective_q_base_s1(self) -> float:
+        return float(self.q_base_scaling if self.q_base_s1 is None else self.q_base_s1)
+
+    @property
+    def effective_q_base_delta(self) -> float:
+        return float(self.q_base_scaling if self.q_base_delta is None else self.q_base_delta)
+
+    @property
+    def num_step_adjustment_dims(self) -> int:
+        return 3 if self.scale_step_mode == "dual" else 2
 
     @property
     def output_dim(self) -> int:
-        # 8 + 2 * C = C (mu_f) + C (sigma_f) + 3 (mu_s) + 3 (sigma_s) + 1 (Q_f_adj) + 1 (Q_s_adj)
-        return 8 + 2 * self.feat_dim
+        # shared: 8 + 2*C = C(mu_f) + C(sigma_f) + 3(mu_s) + 3(sigma_s) + 1(Q_f) + 1(Q_s)
+        # dual:   9 + 2*C = C(mu_f) + C(sigma_f) + 3(mu_s) + 3(sigma_s) + 1(Q_f) + 1(Q_s1) + 1(Q_delta)
+        return (9 if self.scale_step_mode == "dual" else 8) + 2 * self.feat_dim
 
     @property
     def slice_specs(self) -> Dict[str, Tuple[int, int]]:
         c = self.feat_dim
-        return {
+        base: Dict[str, Tuple[int, int]] = {
             "feature_mean": (0, c),
             "feature_std_raw": (c, 2 * c),
             "scaling_mean": (2 * c, 2 * c + 3),
             "scaling_std_raw": (2 * c + 3, 2 * c + 6),
             "feature_quant_adjustment": (2 * c + 6, 2 * c + 7),
-            "scaling_quant_adjustment": (2 * c + 7, 2 * c + 8),
         }
+        if self.scale_step_mode == "dual":
+            base["scaling_s1_quant_adjustment"] = (2 * c + 7, 2 * c + 8)
+            base["scaling_delta_quant_adjustment"] = (2 * c + 8, 2 * c + 9)
+        else:
+            base["scaling_quant_adjustment"] = (2 * c + 7, 2 * c + 8)
+        return base
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "input_dim": int(self.input_dim),
             "hidden_dim": int(self.hidden_dim),
             "num_layers": int(self.num_layers),
@@ -155,9 +208,16 @@ class SmolProbabilityMLPConfig:
             "q_base_scaling": float(self.q_base_scaling),
             "scale_domain": str(self.scale_domain),
         }
+        if self.scale_step_mode != DEFAULT_SCALE_STEP_MODE:
+            out["scale_step_mode"] = str(self.scale_step_mode)
+            out["q_base_s1"] = float(self.effective_q_base_s1)
+            out["q_base_delta"] = float(self.effective_q_base_delta)
+        return out
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "SmolProbabilityMLPConfig":
+        raw_s1 = data.get("q_base_s1", None)
+        raw_delta = data.get("q_base_delta", None)
         return cls(
             input_dim=int(data.get("input_dim", 96)),
             hidden_dim=int(data.get("hidden_dim", DEFAULT_PROB_HIDDEN_DIM)),
@@ -168,6 +228,9 @@ class SmolProbabilityMLPConfig:
             q_base_feature=float(data.get("q_base_feature", DEFAULT_Q_BASE_FEATURE)),
             q_base_scaling=float(data.get("q_base_scaling", DEFAULT_Q_BASE_SCALING)),
             scale_domain=str(data.get("scale_domain", DEFAULT_SCALE_DOMAIN)),
+            scale_step_mode=str(data.get("scale_step_mode", DEFAULT_SCALE_STEP_MODE)),
+            q_base_s1=(None if raw_s1 is None else float(raw_s1)),
+            q_base_delta=(None if raw_delta is None else float(raw_delta)),
         )
 
 
@@ -252,6 +315,7 @@ class EntropyParameters:
     mode: str = "train"
     scale_domain: str = DEFAULT_SCALE_DOMAIN
     std_parameterization: str = "standard_deviation"
+    scale_step_mode: str = DEFAULT_SCALE_STEP_MODE
 
     @property
     def num_gaussians(self) -> int:
@@ -260,6 +324,18 @@ class EntropyParameters:
     @property
     def feat_dim(self) -> int:
         return int(self.feature_mean.shape[1])
+
+    @property
+    def scaling_step_s1(self) -> torch.Tensor:
+        """Primary scale (l1) step tensor of shape [N, 1]."""
+        return self.scaling_step[:, 0:1]
+
+    @property
+    def scaling_step_delta(self) -> torch.Tensor:
+        """Shape-delta (d12, d23) step tensor of shape [N, 1]."""
+        if self.scaling_step.shape[1] == 3:
+            return self.scaling_step[:, 1:2]
+        return self.scaling_step[:, 0:1]
 
     def broadcast_feature_step(self) -> torch.Tensor:
         """Broadcast shared [N, 1] feature_step across the C feature channels -> [N, C].
@@ -270,12 +346,14 @@ class EntropyParameters:
         return self.feature_step.expand(-1, self.feat_dim)
 
     def broadcast_scaling_step(self) -> torch.Tensor:
-        """Broadcast shared [N, 1] scaling_step across the 3 log-scale channels -> [N, 3].
-
-        Note: This is a view broadcast of a single per-Gaussian scalar step, NOT 3
-        independently predicted per-channel steps.
-        """
-        return self.scaling_step.expand(-1, 3)
+        """Return [N, 3] per-channel scaling step (shared [N, 1] broadcast or dual [Q_s1, Q_d, Q_d])."""
+        if self.scaling_step.shape[1] == 3:
+            return self.scaling_step
+        if self.scaling_step.shape[1] == 1:
+            return self.scaling_step.expand(-1, 3)
+        raise ValueError(
+            f"Unexpected scaling_step shape {tuple(self.scaling_step.shape)}; expected [N, 1] or [N, 3]."
+        )
 
 
 def _concat_entropy_parameter_chunks(
@@ -319,6 +397,7 @@ def _concat_entropy_parameter_chunks(
         mode=mode,
         scale_domain=chunks[0].scale_domain,
         std_parameterization=chunks[0].std_parameterization,
+        scale_step_mode=chunks[0].scale_step_mode,
     )
 
 
@@ -345,12 +424,12 @@ class SmolProbabilityMLP(nn.Module):
 
     @torch.no_grad()
     def _init_step_adjustment_rows_zero(self) -> None:
-        """Zero-init the final two output rows so initial step equals Q_base."""
+        """Zero-init the final step-adjustment output rows so initial step equals Q_base."""
         out_layer = self.net[-1]
         if not isinstance(out_layer, nn.Linear):
             raise RuntimeError("Expected final module of MLP_h to be nn.Linear.")
         q_start = 2 * self.config.feat_dim + 6
-        q_end = q_start + 2
+        q_end = q_start + self.config.num_step_adjustment_dims
         out_layer.weight[q_start:q_end].zero_()
         if out_layer.bias is not None:
             out_layer.bias[q_start:q_end].zero_()
@@ -445,20 +524,41 @@ class SmolProbabilityMLP(nn.Module):
 
         cfg = self.config
         c = cfg.feat_dim
-        feature_mean, raw_sigma_f, scaling_mean, raw_sigma_s, raw_q_f, raw_q_s = torch.split(
-            raw_logits,
-            split_size_or_sections=[c, c, 3, 3, 1, 1],
-            dim=-1,
-        )
+        if cfg.scale_step_mode == "dual":
+            (
+                feature_mean,
+                raw_sigma_f,
+                scaling_mean,
+                raw_sigma_s,
+                raw_q_f,
+                raw_q_s1,
+                raw_q_delta,
+            ) = torch.split(
+                raw_logits,
+                split_size_or_sections=[c, c, 3, 3, 1, 1, 1],
+                dim=-1,
+            )
+        else:
+            feature_mean, raw_sigma_f, scaling_mean, raw_sigma_s, raw_q_f, raw_q_s = torch.split(
+                raw_logits,
+                split_size_or_sections=[c, c, 3, 3, 1, 1],
+                dim=-1,
+            )
 
         # Positivity for standard deviation: softplus(raw) + sigma_min
         feature_std = F.softplus(raw_sigma_f) + cfg.sigma_min
         scaling_std = F.softplus(raw_sigma_s) + cfg.sigma_min
 
-        # Positivity & bounded adaptation for shared quantization steps:
+        # Positivity & bounded adaptation for quantization steps:
         # Q_a = Q_min + (Q_base_a - Q_min) * (1 + tanh(raw_Q_a))
         feature_step = cfg.q_min + (cfg.q_base_feature - cfg.q_min) * (1.0 + torch.tanh(raw_q_f))
-        scaling_step = cfg.q_min + (cfg.q_base_scaling - cfg.q_min) * (1.0 + torch.tanh(raw_q_s))
+        if cfg.scale_step_mode == "dual":
+            step_s1 = cfg.q_min + (cfg.effective_q_base_s1 - cfg.q_min) * (1.0 + torch.tanh(raw_q_s1))
+            step_delta = cfg.q_min + (cfg.effective_q_base_delta - cfg.q_min) * (1.0 + torch.tanh(raw_q_delta))
+            scaling_step = torch.cat([step_s1, step_delta, step_delta], dim=-1)
+            raw_q_s = torch.cat([raw_q_s1, raw_q_delta], dim=-1)
+        else:
+            scaling_step = cfg.q_min + (cfg.q_base_scaling - cfg.q_min) * (1.0 + torch.tanh(raw_q_s))
 
         return EntropyParameters(
             feature_mean=feature_mean,
@@ -475,6 +575,7 @@ class SmolProbabilityMLP(nn.Module):
             mode=mode,
             scale_domain=cfg.scale_domain,
             std_parameterization="standard_deviation",
+            scale_step_mode=cfg.scale_step_mode,
         )
 
     def forward(

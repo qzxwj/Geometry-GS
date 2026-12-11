@@ -40,6 +40,119 @@ if TYPE_CHECKING:
 
 _INV_SQRT2 = 1.0 / math.sqrt(2.0)
 _INT_SYMBOL_DTYPES = (torch.int8, torch.int16, torch.int32, torch.int64)
+SUPPORTED_SCALE_PARAM_MODES = ("unordered_log", "canonical_ordered")
+DEFAULT_SCALE_PARAM_MODE = "unordered_log"
+DEFAULT_CANONICAL_MAX_ANISO_RATIO = 500.0
+DEFAULT_CANONICAL_DELTA_SUM_MAX = math.log(DEFAULT_CANONICAL_MAX_ANISO_RATIO)
+
+
+def validate_scale_param_mode(scale_param_mode: str) -> str:
+    """Validate scale parameterization mode ('unordered_log' or 'canonical_ordered')."""
+    mode = str(scale_param_mode)
+    if mode not in SUPPORTED_SCALE_PARAM_MODES:
+        raise ValueError(
+            f"Unsupported scale_param_mode {scale_param_mode!r}; "
+            f"expected one of {SUPPORTED_SCALE_PARAM_MODES}."
+        )
+    return mode
+
+
+def canonical_scale_raw_to_log_scales(
+    raw_canonical: torch.Tensor,
+    clamp_deltas_nonneg: bool = True,
+) -> torch.Tensor:
+    """Convert canonical ordered parameters (l1, d12, d23) into physical log scales (log s1, log s2, log s3).
+
+    Definitions:
+        log s1 = l1
+        log s2 = l1 - d12
+        log s3 = l1 - d12 - d23
+    where d12 >= 0 and d23 >= 0 enforce s1 >= s2 >= s3 > 0.
+    """
+    if raw_canonical.ndim != 2 or raw_canonical.shape[1] != 3:
+        raise ValueError(
+            f"raw_canonical must have shape [N, 3], got {tuple(raw_canonical.shape)}."
+        )
+    if raw_canonical.shape[0] == 0:
+        return torch.empty_like(raw_canonical)
+
+    l1 = raw_canonical[:, 0:1]
+    d12 = raw_canonical[:, 1:2]
+    d23 = raw_canonical[:, 2:3]
+    if clamp_deltas_nonneg:
+        d12 = torch.clamp_min(d12, 0.0)
+        d23 = torch.clamp_min(d23, 0.0)
+    log_s2 = l1 - d12
+    log_s3 = log_s2 - d23
+    return torch.cat([l1, log_s2, log_s3], dim=-1)
+
+
+def log_scales_to_canonical_raw(log_scales: torch.Tensor) -> torch.Tensor:
+    """Sort physical log scales descending and convert to canonical (l1, d12, d23)."""
+    if log_scales.ndim != 2 or log_scales.shape[1] != 3:
+        raise ValueError(
+            f"log_scales must have shape [N, 3], got {tuple(log_scales.shape)}."
+        )
+    if log_scales.shape[0] == 0:
+        return torch.empty_like(log_scales)
+
+    sorted_logs = torch.sort(log_scales, dim=-1, descending=True).values
+    l1 = sorted_logs[:, 0:1]
+    d12 = torch.clamp_min(sorted_logs[:, 0:1] - sorted_logs[:, 1:2], 0.0)
+    d23 = torch.clamp_min(sorted_logs[:, 1:2] - sorted_logs[:, 2:3], 0.0)
+    return torch.cat([l1, d12, d23], dim=-1)
+
+
+@torch.no_grad()
+def project_canonical_scale_raw(
+    values: torch.Tensor,
+    min_log: float = -12.0,
+    max_log: float = 5.0,
+    max_log_aspect: float = 0.0,
+    max_aniso_ratio: float = DEFAULT_CANONICAL_MAX_ANISO_RATIO,
+) -> torch.Tensor:
+    """Project canonical (l1, d12, d23) into valid non-negative ordered and anisotropy-safe bounds.
+
+    Guarantees after projection:
+      - min_log <= l1 <= max_log
+      - d12 >= 0, d23 >= 0
+      - d12 + d23 <= min(delta_sum_cap, l1 - min_log)
+      - min_log <= log s3 <= log s2 <= log s1 <= max_log
+      - s1 / s3 <= exp(delta_sum_cap)
+    """
+    if values.ndim != 2 or values.shape[1] != 3:
+        raise ValueError(f"values must have shape [N, 3], got {tuple(values.shape)}.")
+    min_val = float(min_log)
+    max_val = float(max_log)
+    max_aspect = float(max_log_aspect)
+    aniso_ratio = float(max_aniso_ratio)
+    if not (math.isfinite(min_val) and math.isfinite(max_val)) or not (min_val < max_val):
+        raise ValueError(f"Expected finite min_log < max_log, got {min_log}, {max_log}.")
+    if not math.isfinite(max_aspect) or max_aspect < 0.0:
+        raise ValueError(f"Expected finite max_log_aspect >= 0.0, got {max_log_aspect}.")
+    if not math.isfinite(aniso_ratio) or aniso_ratio < 1.0:
+        raise ValueError(f"Expected finite max_aniso_ratio >= 1.0, got {max_aniso_ratio}.")
+    if values.numel() == 0:
+        return values.clone()
+
+    aniso_cap = math.log(aniso_ratio)
+    delta_sum_cap = min(aniso_cap, max_aspect) if max_aspect > 0.0 else aniso_cap
+
+    l1 = values[:, 0:1].clamp(min_val, max_val)
+    d12 = values[:, 1:2].clamp_min(0.0)
+    d23 = values[:, 2:3].clamp_min(0.0)
+
+    eff_cap = torch.clamp(l1 - min_val, min=0.0, max=delta_sum_cap)
+    delta_sum = d12 + d23
+    over_mask = delta_sum > eff_cap
+    if bool(over_mask.any().item()):
+        scale = eff_cap / torch.clamp_min(delta_sum, 1e-12)
+        d12_scaled = d12 * scale
+        d23_scaled = torch.minimum(d23 * scale, torch.clamp_min(eff_cap - d12_scaled, 0.0))
+        d12 = torch.where(over_mask, d12_scaled, d12)
+        d23 = torch.where(over_mask, d23_scaled, d23)
+
+    return torch.cat([l1, d12, d23], dim=-1)
 
 
 @dataclass
@@ -269,12 +382,17 @@ def hard_quantization(
 def activate_quantized_scaling_controller(
     quantized_log_scaling: torch.Tensor,
     check_finite: bool = True,
+    scale_param_mode: str = DEFAULT_SCALE_PARAM_MODE,
+    clamp_deltas_nonneg: bool = True,
 ) -> torch.Tensor:
-    """Activate quantized log-space scaling_controller once via torch.exp().
+    """Activate quantized log-space or canonical ordered scaling parameters once via torch.exp().
 
-    No silent clamp is applied: overflow to inf or underflow to 0 raises an error
-    when check_finite=True.
+    No silent clamp is applied to the physical exp() output: overflow to inf or underflow to 0
+    raises an error when check_finite=True. In 'canonical_ordered' mode, optional non-negative
+    clamping of (d12, d23) preserves s1 >= s2 >= s3 > 0 under additive uniform training noise
+    and acts as an exact identity for projected / hard-quantized non-negative symbols.
     """
+    mode = validate_scale_param_mode(scale_param_mode)
     if quantized_log_scaling.ndim != 2 or quantized_log_scaling.shape[1] != 3:
         raise ValueError(
             "quantized_log_scaling must have shape [N, 3], "
@@ -283,7 +401,15 @@ def activate_quantized_scaling_controller(
     if quantized_log_scaling.shape[0] == 0:
         return torch.empty_like(quantized_log_scaling)
 
-    activated = torch.exp(quantized_log_scaling)
+    if mode == "canonical_ordered":
+        log_scales = canonical_scale_raw_to_log_scales(
+            quantized_log_scaling,
+            clamp_deltas_nonneg=bool(clamp_deltas_nonneg),
+        )
+    else:
+        log_scales = quantized_log_scaling
+
+    activated = torch.exp(log_scales)
     if check_finite:
         if not bool((torch.isfinite(activated) & (activated > 0.0)).all().item()):
             raise ValueError(
@@ -653,9 +779,14 @@ def prepare_compression_batch(
         out_feature_symbols = feature_symbols
         out_scaling_symbols = scaling_symbols
 
+    scale_param_mode = validate_scale_param_mode(
+        getattr(model, "scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
+    )
     effective_scaling_controller = activate_quantized_scaling_controller(
         quantized_log_scaling,
         check_finite=check_finite_scaling,
+        scale_param_mode=scale_param_mode,
+        clamp_deltas_nonneg=True,
     )
 
     nll = compute_gaussian_nll_rate_loss(

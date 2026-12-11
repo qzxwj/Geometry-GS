@@ -227,6 +227,7 @@ def main() -> None:
         description="Run Mip-NeRF 360 Smol-GS experiments via rd_experiment_manager (no .zip export)."
     )
     parser.add_argument("--scenes", nargs="+", default=DEFAULT_SCENES, choices=DEFAULT_SCENES)
+    parser.add_argument("--method", default="smol_gs", choices=["smol_gs", "geometry_gs_step1"])
     parser.add_argument("--rate-point", default="smol_base")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--output-root", default=str(REPO_ROOT / "experiments/smol_mipnerf360_nozip"))
@@ -242,8 +243,9 @@ def main() -> None:
     bundle = load_rd_protocol()
 
     records: Dict[str, Dict[str, Any]] = {}
+    exp_prefix = "smol" if args.method == "smol_gs" else str(args.method)
     for scene in args.scenes:
-        exp_id = f"smol_{args.rate_point}_{scene}_s{args.seed}"
+        exp_id = f"{exp_prefix}_{args.rate_point}_{scene}_s{args.seed}"
         exp_dir = exp_root / exp_id
         nozip_path = exp_dir / "metrics/nozip_rd_eval.json"
         manifest_path = exp_dir / "smol_run_manifest.json"
@@ -251,7 +253,7 @@ def main() -> None:
 
         rcfg = resolve_experiment_config(
             bundle=bundle,
-            method="smol_gs",
+            method=args.method,
             dataset_name="mipnerf360",
             scene_name=scene,
             rate_point=args.rate_point,
@@ -263,7 +265,7 @@ def main() -> None:
             m = json.loads(manifest_path.read_text(encoding="utf-8"))
             if m.get("status") == "completed":
                 print(f"[{_now_str()}] SKIP (completed): {scene}", flush=True)
-                normalize_run_metrics(str(exp_dir), method="smol_gs")
+                normalize_run_metrics(str(exp_dir), method=args.method)
                 records[scene] = _collect_record(scene, exp_dir, rcfg)
                 _write_summary(exp_root, records)
                 continue
@@ -327,7 +329,7 @@ def main() -> None:
         if p_ev.returncode != 0:
             raise RuntimeError(f"eval_smol_nozip failed for {scene} rc={p_ev.returncode}; see {eval_log}")
 
-        normalize_run_metrics(str(exp_dir), method="smol_gs")
+        normalize_run_metrics(str(exp_dir), method=args.method)
         if not args.keep_checkpoints and (exp_dir / "checkpoints").is_dir():
             for pth in (exp_dir / "checkpoints").glob("*.pth"):
                 pth.unlink()

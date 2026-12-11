@@ -85,6 +85,8 @@ class ModelParams(ParamGroup):
         self.smol_octree_input_centered = False
         self.smol_mlp_oct_activation = "relu"
         self.smol_mlp_oct_leaky_slope = 0.01
+        self.smol_use_mlp_scaling = True
+        self.smol_scale_param_mode = "unordered_log"
         self.smol_use_prefilter = False
         self.smol_validate_inputs = False
         super().__init__(parser, "Loading Parameters", sentinel)

@@ -139,6 +139,8 @@ def _load_model_from_stage_ckpt(
         octree_input_centered=bool(cfg.get("octree_input_centered", False)),
         mlp_oct_activation=str(cfg.get("mlp_oct_activation", "relu")),
         mlp_oct_leaky_slope=float(cfg.get("mlp_oct_leaky_slope", 0.01)),
+        use_mlp_scaling=bool(cfg.get("use_mlp_scaling", True)),
+        scale_param_mode=str(cfg.get("scale_param_mode", "unordered_log")),
         device=device,
     )
     model.restore(ms, training_args=None)
@@ -257,7 +259,9 @@ def _inspect_mlp_activations(model: SmolGaussianModel) -> Dict[str, Any]:
     direction = delta / dist
     f_aug = torch.cat([model.get_feature.detach(), direction, dist, oct_emb], dim=-1)
     for name in ("mlp_opacity", "mlp_color", "mlp_rotation", "mlp_scaling"):
-        out[name] = _trace_mlp(getattr(model.attribute_decoder, name), f_aug)
+        mod = getattr(model.attribute_decoder, name, None)
+        if mod is not None:
+            out[name] = _trace_mlp(mod, f_aug)
     return out
 
 
@@ -358,7 +362,12 @@ def evaluate_ckpt_nozip(
         max_abs_symbol=MAX_ABS_SYMBOL,
         check_bounds=True,
     )
-    _ = activate_quantized_scaling_controller(quantized_log_scaling, check_finite=True)
+    _ = activate_quantized_scaling_controller(
+        quantized_log_scaling,
+        check_finite=True,
+        scale_param_mode=model.scale_param_mode,
+        clamp_deltas_nonneg=True,
+    )
     restored_decoder_mlps, _ = deserialize_decoder_mlps(decoder_mlps_bytes, device=device)
     _sync_cuda(device)
     ctx_ms = (time.perf_counter() - t0) * 1000.0
@@ -419,6 +428,7 @@ def evaluate_ckpt_nozip(
         restored_entropy_context=ser_ctx,
         device=device,
         positional_encoding=model.pos_encoding_mode,
+        scale_param_mode=model.scale_param_mode,
     )
 
     del model
@@ -443,13 +453,22 @@ def evaluate_ckpt_nozip(
 
     f_step = ep.feature_step.reshape(-1)
     s_step = ep.scaling_step.reshape(-1)
+    s1_step = ep.scaling_step_s1.reshape(-1)
+    delta_step = ep.scaling_step_delta.reshape(-1)
     entropy_diag = {
+        "scale_step_mode": str(ser_ctx.mlp_h.config.scale_step_mode),
         "q_base_feature": float(ser_ctx.mlp_h.config.q_base_feature),
         "q_base_scaling": float(ser_ctx.mlp_h.config.q_base_scaling),
+        "q_base_s1": float(ser_ctx.mlp_h.config.effective_q_base_s1),
+        "q_base_delta": float(ser_ctx.mlp_h.config.effective_q_base_delta),
         "f_step_mean": float(f_step.mean().item()),
         "f_step_p50": float(f_step.quantile(0.5).item()),
         "s_step_mean": float(s_step.mean().item()),
         "s_step_p50": float(s_step.quantile(0.5).item()),
+        "s1_step_mean": float(s1_step.mean().item()),
+        "s1_step_p50": float(s1_step.quantile(0.5).item()),
+        "delta_step_mean": float(delta_step.mean().item()),
+        "delta_step_p50": float(delta_step.quantile(0.5).item()),
         "f_cond_std_mean": float(ep.feature_std.mean().item()),
         "f_raw_std_mean": float(quantized_feature.std(dim=0).mean().item()),
         "f_cond_raw_ratio": float(
@@ -472,6 +491,8 @@ def evaluate_ckpt_nozip(
         "ckpt_path": os.path.abspath(ckpt_path),
         "global_step": int(payload.get("global_step", 35000)),
         "mlp_dtype": str(mlp_dtype),
+        "use_mlp_scaling": bool(inf_model.use_mlp_scaling),
+        "scale_param_mode": str(inf_model.scale_param_mode),
         "num_gaussians": num_pts,
         "size_accounting": {
             "total_bitstream_bytes": int(total_bytes),

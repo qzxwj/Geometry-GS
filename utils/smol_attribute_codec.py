@@ -53,10 +53,12 @@ from utils.smol_hash_grid import (
 )
 from utils.smol_octree_codec import decode_geometry_bytes
 from utils.smol_quantization import (
+    DEFAULT_SCALE_PARAM_MODE,
     activate_quantized_scaling_controller,
     compute_gaussian_nll_rate_loss,
     dequantization,
     hard_quantization,
+    validate_scale_param_mode,
 )
 
 
@@ -951,12 +953,14 @@ def encode_model_attributes_bundle(
     max_cdf_bytes: int = DEFAULT_MAX_CDF_BYTES,
     p_min: float = 1e-6,
     return_int_cdf_hashes: bool = False,
+    scale_param_mode: str = DEFAULT_SCALE_PARAM_MODE,
 ) -> Dict[str, Any]:
     """Serialize Hash + MLP_h first, then predict CDFs from restored weights and encode attributes.
 
     Guarantees zero mismatch between encoder and decoder CDFs even when `mlp_dtype='float16'`.
     """
     t0 = time.perf_counter()
+    resolved_scale_mode = validate_scale_param_mode(scale_param_mode)
     if not entropy_context.has_hash_bound:
         raise RuntimeError("entropy_context must have a frozen hash_bound before encoding.")
 
@@ -994,7 +998,10 @@ def encode_model_attributes_bundle(
         check_bounds=True,
     )
     effective_scaling = activate_quantized_scaling_controller(
-        quantized_log_scaling, check_finite=True
+        quantized_log_scaling,
+        check_finite=True,
+        scale_param_mode=resolved_scale_mode,
+        clamp_deltas_nonneg=True,
     )
 
     # 5. Exact non-overlapping Gaussian NLL rate estimate on hard-quantized symbols
@@ -1051,6 +1058,8 @@ def encode_model_attributes_bundle(
         "features_bytes_len": len(feature_bytes),
         "scales_bytes_len": len(scaling_bytes),
     }
+    if resolved_scale_mode != DEFAULT_SCALE_PARAM_MODE:
+        codec_meta["scale_param_mode"] = resolved_scale_mode
     meta_bytes = (json.dumps(codec_meta, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
     total_time_ms = (time.perf_counter() - t0) * 1000.0
@@ -1163,8 +1172,14 @@ def decode_model_attributes_bundle(
     )
 
     # 4. Single exp() activation to recover physical-space scaling_controller
+    decoded_scale_mode = validate_scale_param_mode(
+        meta.get("scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
+    )
     effective_scaling = activate_quantized_scaling_controller(
-        quantized_log_scaling, check_finite=True
+        quantized_log_scaling,
+        check_finite=True,
+        scale_param_mode=decoded_scale_mode,
+        clamp_deltas_nonneg=True,
     )
     total_time_ms = (time.perf_counter() - t0) * 1000.0
     return {
