@@ -13,6 +13,7 @@
 #   3. MLP weights use PyTorch default initialization (Kaiming Uniform).
 #
 
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -25,13 +26,15 @@ def build_mlp(
     out_dim: int,
     num_layers: int = 3,
     output_activation: Optional[nn.Module] = None,
+    activation: str = "relu",
+    leaky_slope: float = 0.01,
 ) -> nn.Sequential:
-    """Build an MLP with ReLU hidden activations and an optional output activation.
+    """Build an MLP with ReLU or LeakyReLU hidden activations and an optional output activation.
 
     Uses PyTorch default parameter initialization (Kaiming Uniform for Linear layers).
     When num_layers=3 (default, Table A6 assumption), constructs:
-        Linear(in_dim, hidden_dim) -> ReLU ->
-        Linear(hidden_dim, hidden_dim) -> ReLU ->
+        Linear(in_dim, hidden_dim) -> Act ->
+        Linear(hidden_dim, hidden_dim) -> Act ->
         Linear(hidden_dim, out_dim) [-> output_activation]
     """
     if in_dim <= 0:
@@ -42,16 +45,25 @@ def build_mlp(
         raise ValueError(f"out_dim must be positive, got {out_dim}.")
     if num_layers < 1:
         raise ValueError(f"num_layers must be >= 1, got {num_layers}.")
+    if activation not in ("relu", "leaky_relu"):
+        raise ValueError(f"activation must be 'relu' or 'leaky_relu', got {activation!r}.")
+    if not math.isfinite(float(leaky_slope)) or float(leaky_slope) <= 0.0:
+        raise ValueError(f"leaky_slope must be finite and > 0, got {leaky_slope}.")
+
+    def _make_act() -> nn.Module:
+        if activation == "leaky_relu":
+            return nn.LeakyReLU(negative_slope=float(leaky_slope), inplace=False)
+        return nn.ReLU(inplace=False)
 
     layers: List[nn.Module] = []
     if num_layers == 1:
         layers.append(nn.Linear(in_dim, out_dim))
     else:
         layers.append(nn.Linear(in_dim, hidden_dim))
-        layers.append(nn.ReLU(inplace=False))
+        layers.append(_make_act())
         for _ in range(num_layers - 2):
             layers.append(nn.Linear(hidden_dim, hidden_dim))
-            layers.append(nn.ReLU(inplace=False))
+            layers.append(_make_act())
         layers.append(nn.Linear(hidden_dim, out_dim))
 
     if output_activation is not None:
@@ -218,6 +230,10 @@ class SmolAttributeDecoder(nn.Module):
         mlp_num_layers: int = 3,
         view_eps: float = 1e-6,
         quat_eps: float = 1e-8,
+        octree_input_centered: bool = False,
+        mlp_oct_bias_init: Optional[float] = None,
+        mlp_oct_activation: str = "relu",
+        mlp_oct_leaky_slope: float = 0.01,
     ):
         super().__init__()
         if feature_dim <= 0:
@@ -240,6 +256,18 @@ class SmolAttributeDecoder(nn.Module):
             raise ValueError(f"view_eps must be positive, got {view_eps}.")
         if quat_eps <= 0.0:
             raise ValueError(f"quat_eps must be positive, got {quat_eps}.")
+        if mlp_oct_activation not in ("relu", "leaky_relu"):
+            raise ValueError(
+                f"mlp_oct_activation must be 'relu' or 'leaky_relu', got {mlp_oct_activation!r}."
+            )
+        if not math.isfinite(float(mlp_oct_leaky_slope)) or float(mlp_oct_leaky_slope) <= 0.0:
+            raise ValueError(
+                f"mlp_oct_leaky_slope must be finite and > 0, got {mlp_oct_leaky_slope}."
+            )
+        if mlp_oct_bias_init is not None and not math.isfinite(float(mlp_oct_bias_init)):
+            raise ValueError(
+                f"mlp_oct_bias_init must be finite when set, got {mlp_oct_bias_init}."
+            )
 
         self.feature_dim = int(feature_dim)
         self.octree_depth = int(octree_depth)
@@ -249,6 +277,9 @@ class SmolAttributeDecoder(nn.Module):
         self.mlp_num_layers = int(mlp_num_layers)
         self.view_eps = float(view_eps)
         self.quat_eps = float(quat_eps)
+        self.octree_input_centered = bool(octree_input_centered)
+        self.mlp_oct_activation = str(mlp_oct_activation)
+        self.mlp_oct_leaky_slope = float(mlp_oct_leaky_slope)
 
         # Derived dimensions (never independently hardcoded)
         self.octree_code_dim = 3 * self.octree_depth
@@ -296,10 +327,19 @@ class SmolAttributeDecoder(nn.Module):
             out_dim=self.octree_embedding_dim,
             num_layers=self.mlp_num_layers,
             output_activation=None,
+            activation=self.mlp_oct_activation,
+            leaky_slope=self.mlp_oct_leaky_slope,
         )
+        if mlp_oct_bias_init is not None:
+            bias_val = float(mlp_oct_bias_init)
+            linear_layers = [m for m in self.mlp_oct if isinstance(m, nn.Linear)]
+            with torch.no_grad():
+                for layer in linear_layers[:-1]:
+                    if layer.bias is not None:
+                        layer.bias.fill_(bias_val)
 
     def get_config(self) -> Dict[str, Any]:
-        return {
+        cfg: Dict[str, Any] = {
             "feature_dim": self.feature_dim,
             "octree_depth": self.octree_depth,
             "octree_code_dim": self.octree_code_dim,
@@ -313,6 +353,12 @@ class SmolAttributeDecoder(nn.Module):
             "view_eps": self.view_eps,
             "quat_eps": self.quat_eps,
         }
+        if self.octree_input_centered:
+            cfg["octree_input_centered"] = True
+        if self.mlp_oct_activation != "relu":
+            cfg["mlp_oct_activation"] = self.mlp_oct_activation
+            cfg["mlp_oct_leaky_slope"] = self.mlp_oct_leaky_slope
+        return cfg
 
     def count_parameters(self) -> Dict[str, int]:
         counts = {
@@ -355,6 +401,9 @@ class SmolAttributeDecoder(nn.Module):
                 dtype=ref_param.dtype,
                 device=ref_param.device,
             )
+
+        if self.octree_input_centered:
+            code_float = code_float * 2.0 - 1.0
 
         return self.mlp_oct(code_float)
 

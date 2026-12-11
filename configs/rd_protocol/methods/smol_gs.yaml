@@ -23,15 +23,44 @@ fixed_params:
   smol_mlp_dtype: "float16"
   smol_dedup_policy: "first"
   smol_eval_protocol: "both"
-  # Verified engineering stability guards (non-paper Eq. 8 visible_only approximation + covariance spike protection;
-  # all paper hyperparameters lambda_o, lambda_q, n_f, R, and Table A5 LRs remain unchanged).
-  smol_opacity_reg_mode: "visible_only"
+  # Paper Eq. (8) full-coverage opacity regularization (chunked gradient checkpointing)
+  # + engineering covariance/grad stability guards; all paper hyperparameters remain unchanged.
+  smol_opacity_reg_mode: "full"
+  smol_opacity_use_checkpoint: true
+  smol_opacity_chunk_size: 262144
   smol_grad_clip_norm: 2.0
   smol_mlp_grad_clip_norm: 0.0
   smol_skip_nonfinite_grad: true
   smol_grad_spike_skip_norm: 0.0
-  smol_log_scale_max: 3.0
-  smol_log_scale_max_aspect: 6.0
+  smol_log_scale_max: 5.0
+  smol_log_scale_max_aspect: 8.0
+  # Metric-aligned Phase 2-6 defaults (xyz extent scaling, leaky_relu C1 octree, indoor/outdoor scale guards, no-zip bitstream eval)
+  smol_scale_xyz_lr_by_extent: true
+  densify_grad_threshold: 0.0002
+  smol_no_export_zip: true
+  smol_compaction_prune_interval: 500
+  smol_opacity_avg_mode: "visible"
+  smol_compaction_min_opacity: 0.028
+  smol_rate_loss_norm_mode: "per_element"
+  smol_feature_nll_start_step: 22000
+  smol_q_base_feature: 0.11
+  smol_q_base_scaling: 0.025
+  smol_aabb_update_mode: "frozen"
+  smol_aabb_oob_policy: "clamp"
+  smol_octree_input_centered: true
+  smol_mlp_oct_bias_init: 0.1
+  smol_mlp_oct_activation: "leaky_relu"
+  smol_mlp_oct_leaky_slope: 0.01
+
+scene_profile_overrides:
+  outdoor:
+    smol_compaction_min_opacity: 0.028
+    smol_log_scale_max: 5.0
+    smol_log_scale_max_aspect: 8.0
+  indoor:
+    smol_compaction_min_opacity: 0.022
+    smol_log_scale_max: 3.0
+    smol_log_scale_max_aspect: 6.0
 
 rate_points:
   # Track A: Paper Table A9 / Sec. 4 variants controlling Stage 3 pruning sparsity (lambda_o)
@@ -44,7 +73,7 @@ rate_points:
     track: "paper_lambda_o_variants"
     smol_lambda_opacity: 3.0e-7
     smol_lambda_q: 5.0e-4
-    description: "Smol-GS-base (paper Sec. 4 / App. A.4 default: lambda_o=3e-7, lambda_q=5e-4)"
+    description: "Smol-GS-base solidified Phase 6 metric-aligned baseline (lambda_o=3e-7, lambda_q=5e-4, xyz_lr*extent, leaky_relu C1 mlp_oct, visible compaction mo=0.028 outdoor / 0.022 indoor, scale_max/aspect=5.0/8.0 outdoor / 3.0/6.0 indoor, per_element, nll_start=22000, Q_base=(0.11, 0.025), no-zip)"
   smol_large:
     track: "paper_lambda_o_variants"
     smol_lambda_opacity: 1.0e-7

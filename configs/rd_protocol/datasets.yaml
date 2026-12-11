@@ -42,46 +42,55 @@ datasets:
     split_rule: "Sorted image_name, idx % 8 == 0 as test (llffhold=8)"
     scene_overrides:
       bicycle:
+        scene_profile: "outdoor"
         images: "images_4"
         resolution: 1
         standard_3dgs_images: "images_4"
         standard_3dgs_resolution: 1
       garden:
+        scene_profile: "outdoor"
         images: "images_4"
         resolution: 1
         standard_3dgs_images: "images_4"
         standard_3dgs_resolution: 1
       stump:
+        scene_profile: "outdoor"
         images: "images_4"
         resolution: 1
         standard_3dgs_images: "images_4"
         standard_3dgs_resolution: 1
       flowers:
+        scene_profile: "outdoor"
         images: "images_4"
         resolution: 1
         standard_3dgs_images: "images_4"
         standard_3dgs_resolution: 1
       treehill:
+        scene_profile: "outdoor"
         images: "images_4"
         resolution: 1
         standard_3dgs_images: "images_4"
         standard_3dgs_resolution: 1
       room:
+        scene_profile: "indoor"
         images: "images_2"
         resolution: 1
         standard_3dgs_images: "images_2"
         standard_3dgs_resolution: 1
       counter:
+        scene_profile: "indoor"
         images: "images_2"
         resolution: 1
         standard_3dgs_images: "images_2"
         standard_3dgs_resolution: 1
       kitchen:
+        scene_profile: "indoor"
         images: "images_2"
         resolution: 1
         standard_3dgs_images: "images_2"
         standard_3dgs_resolution: 1
       bonsai:
+        scene_profile: "indoor"
         images: "images_2"
         resolution: 1
         standard_3dgs_images: "images_2"

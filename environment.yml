@@ -1,24 +1,20 @@
-name: HAC_env
+name: smol_gs
 channels:
   - pytorch
-  - pyg
+  - nvidia
   - conda-forge
   - defaults
 dependencies:
-  - cudatoolkit=11.6
-  - plyfile=0.8.1
-  - python=3.7.13
-  - pip=22.3.1
-  - pytorch=1.12.1
-  - torchaudio=0.12.1
-  - torchvision=0.13.1
-  - pytorch-scatter
-  - tqdm
+  - python=3.10
+  - pip>=23.0
+  - pytorch=2.1.2
+  - torchvision=0.16.2
+  - torchaudio=2.1.2
+  - pytorch-cuda=11.8
+  - numpy>=1.24,<2.0
+  - scipy>=1.10
+  - pillow>=10.0
+  - pyyaml>=6.0
+  - tqdm>=4.64
   - pip:
-    - einops
-    - wandb
-    - lpips
-    - submodules/diff-gaussian-rasterization
-    - submodules/simple-knn
-    - submodules/gridencoder
-    - submodules/arithmetic
+    - -r requirements.txt

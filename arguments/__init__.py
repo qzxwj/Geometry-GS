@@ -81,6 +81,10 @@ class ModelParams(ParamGroup):
         self.smol_pos_encoding_mode = "zero_placeholder"
         self.smol_positional_encoding = "none"
         self.smol_aabb_update_mode = "dynamic"
+        self.smol_aabb_oob_policy = "raise"
+        self.smol_octree_input_centered = False
+        self.smol_mlp_oct_activation = "relu"
+        self.smol_mlp_oct_leaky_slope = 0.01
         self.smol_use_prefilter = False
         self.smol_validate_inputs = False
         super().__init__(parser, "Loading Parameters", sentinel)

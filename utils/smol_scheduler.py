@@ -7,7 +7,7 @@ import os
 import random
 import time
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dataclass_replace
 from enum import Enum
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -56,6 +56,7 @@ class SmolStageScheduleConfig:
     lambda_opacity: float = 3e-7
     lambda_q: float = 5e-4
     lr_decay_max_steps: int = 30000
+    compaction_prune_interval: Optional[int] = None
 
     def __post_init__(self) -> None:
         boundaries = (
@@ -93,9 +94,19 @@ class SmolStageScheduleConfig:
             raise ValueError(
                 f"lr_decay_max_steps must be >= 1, got {self.lr_decay_max_steps}."
             )
+        if self.compaction_prune_interval is not None:
+            if (
+                isinstance(self.compaction_prune_interval, bool)
+                or not isinstance(self.compaction_prune_interval, int)
+                or self.compaction_prune_interval < 1
+            ):
+                raise ValueError(
+                    "compaction_prune_interval must be None or an int >= 1, "
+                    f"got {self.compaction_prune_interval!r}."
+                )
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out = {
             "warmup_end": int(self.warmup_end),
             "densification_end": int(self.densification_end),
             "compaction_end": int(self.compaction_end),
@@ -108,9 +119,13 @@ class SmolStageScheduleConfig:
             "lambda_q": float(self.lambda_q),
             "lr_decay_max_steps": int(self.lr_decay_max_steps),
         }
+        if self.compaction_prune_interval is not None:
+            out["compaction_prune_interval"] = int(self.compaction_prune_interval)
+        return out
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "SmolStageScheduleConfig":
+        raw_cpi = data.get("compaction_prune_interval", None)
         return cls(
             warmup_end=int(data["warmup_end"]),
             densification_end=int(data["densification_end"]),
@@ -123,6 +138,7 @@ class SmolStageScheduleConfig:
             lambda_opacity=float(data["lambda_opacity"]),
             lambda_q=float(data["lambda_q"]),
             lr_decay_max_steps=int(data["lr_decay_max_steps"]),
+            compaction_prune_interval=(None if raw_cpi is None else int(raw_cpi)),
         )
 
 
@@ -483,10 +499,18 @@ class SmolStageScheduler:
         )
 
         elapsed_in_stage = completed_step - decision.stage_start
+        active_prune_interval = (
+            int(self.config.compaction_prune_interval)
+            if (
+                decision.stage == SmolTrainingStage.COMPACTION
+                and self.config.compaction_prune_interval is not None
+            )
+            else int(self.config.prune_interval)
+        )
         should_prune = (
             decision.enable_pruning
             and elapsed_in_stage > 0
-            and (elapsed_in_stage % self.config.prune_interval == 0)
+            and (elapsed_in_stage % active_prune_interval == 0)
             and (completed_step > self.last_prune_completed_step)
         )
 
@@ -634,8 +658,26 @@ class SmolTrainerConfig:
     mlp_grad_clip_norm: float = 0.0
     skip_nonfinite_grad: bool = False
     grad_spike_skip_norm: float = 0.0
+    compaction_opacity_avg_mode: Optional[str] = None
+    compaction_opacity_threshold: Optional[float] = None
 
     def __post_init__(self) -> None:
+        if self.compaction_opacity_avg_mode is not None and self.compaction_opacity_avg_mode not in (
+            "visible",
+            "window_steps",
+        ):
+            raise ValueError(
+                "compaction_opacity_avg_mode must be None, 'visible', or 'window_steps', "
+                f"got {self.compaction_opacity_avg_mode!r}."
+            )
+        if self.compaction_opacity_threshold is not None and (
+            not math.isfinite(float(self.compaction_opacity_threshold))
+            or float(self.compaction_opacity_threshold) < 0.0
+        ):
+            raise ValueError(
+                "compaction_opacity_threshold must be None or finite >= 0.0, "
+                f"got {self.compaction_opacity_threshold!r}."
+            )
         if not math.isfinite(float(self.log_scale_max_aspect)) or float(self.log_scale_max_aspect) < 0.0:
             raise ValueError(
                 f"log_scale_max_aspect must be finite and >= 0.0, got {self.log_scale_max_aspect}."
@@ -1141,16 +1183,34 @@ class SmolStageTrainer:
             "aabb_changed": False,
         }
 
+        window_steps = max(1, int(completed_step) - int(self.scheduler.window_start_step))
+        effective_prune_cfg = cfg.prune
+        if decision.stage == SmolTrainingStage.COMPACTION:
+            prune_overrides: Dict[str, Any] = {}
+            if (
+                cfg.compaction_opacity_avg_mode is not None
+                and cfg.compaction_opacity_avg_mode != cfg.prune.opacity_avg_mode
+            ):
+                prune_overrides["opacity_avg_mode"] = cfg.compaction_opacity_avg_mode
+            if (
+                cfg.compaction_opacity_threshold is not None
+                and float(cfg.compaction_opacity_threshold) != float(cfg.prune.opacity_threshold)
+            ):
+                prune_overrides["opacity_threshold"] = float(cfg.compaction_opacity_threshold)
+            if prune_overrides:
+                effective_prune_cfg = dataclass_replace(cfg.prune, **prune_overrides)
+
         if did_densify and did_prune:
             res = densify_and_prune_gaussians(
                 model=self.model,
                 viewpoint_camera=cam,
                 densify_config=cfg.densify,
-                prune_config=cfg.prune,
+                prune_config=effective_prune_cfg,
                 generator=self.densify_generator,
                 reset_grad_stats=True,
                 reset_opacity_stats=True,
                 reset_visibility_window=True,
+                window_steps=window_steps,
             )
             adc_event_summary.update(
                 {
@@ -1197,9 +1257,10 @@ class SmolStageTrainer:
         elif did_prune:
             res = prune_gaussians_by_criteria(
                 model=self.model,
-                config=cfg.prune,
+                config=effective_prune_cfg,
                 reset_opacity_stats=True,
                 reset_visibility_window=True,
+                window_steps=window_steps,
             )
             adc_event_summary.update(
                 {
@@ -1355,6 +1416,7 @@ class SmolStageTrainer:
         payload: Dict[str, Any],
         override_lambda_q: Optional[float] = None,
         override_schedule_config: Optional[SmolStageScheduleConfig] = None,
+        override_lambda_opacity: Optional[float] = None,
     ) -> int:
         """Restore full trainer, model, optimizer, scheduler, sampler, and RNG state."""
         if not isinstance(payload, dict) or payload.get("format_name") != self.STAGE_CHECKPOINT_FORMAT:
@@ -1379,17 +1441,30 @@ class SmolStageTrainer:
         if override_schedule_config is not None:
             self.scheduler.config = override_schedule_config
             self.config.schedule = override_schedule_config
-        elif override_lambda_q is not None:
-            lq_val = float(override_lambda_q)
-            if not math.isfinite(lq_val) or lq_val < 0.0:
-                raise ValueError(f"override_lambda_q must be finite and >= 0, got {override_lambda_q}.")
-            updated_sched = SmolStageScheduleConfig.from_dict(
-                {**self.scheduler.config.to_dict(), "lambda_q": lq_val}
-            )
-            self.scheduler.config = updated_sched
-            self.config.schedule = updated_sched
         else:
-            self.config.schedule = self.scheduler.config
+            sched_dict = self.scheduler.config.to_dict()
+            sched_changed = False
+            if override_lambda_q is not None:
+                lq_val = float(override_lambda_q)
+                if not math.isfinite(lq_val) or lq_val < 0.0:
+                    raise ValueError(f"override_lambda_q must be finite and >= 0, got {override_lambda_q}.")
+                sched_dict["lambda_q"] = lq_val
+                sched_changed = True
+            if override_lambda_opacity is not None:
+                lo_val = float(override_lambda_opacity)
+                if not math.isfinite(lo_val) or lo_val < 0.0:
+                    raise ValueError(
+                        f"override_lambda_opacity must be finite and >= 0, got {override_lambda_opacity}."
+                    )
+                sched_dict["lambda_opacity"] = lo_val
+                sched_changed = True
+            if sched_changed:
+                updated_sched = SmolStageScheduleConfig.from_dict(sched_dict)
+                self.scheduler.config = updated_sched
+                self.config.schedule = updated_sched
+            else:
+                self.config.schedule = self.scheduler.config
+        self.config.opacity_reg.lambda_opacity = float(self.config.schedule.lambda_opacity)
         self.camera_sampler.load_state_dict(payload["camera_sampler_state"])
         guards = payload.get("trainer_guards")
         if isinstance(guards, dict):
@@ -1433,10 +1508,12 @@ class SmolStageTrainer:
         path: str,
         override_lambda_q: Optional[float] = None,
         override_schedule_config: Optional[SmolStageScheduleConfig] = None,
+        override_lambda_opacity: Optional[float] = None,
     ) -> int:
         payload = torch.load(path, map_location="cpu")
         return self.restore_checkpoint(
             payload,
             override_lambda_q=override_lambda_q,
             override_schedule_config=override_schedule_config,
+            override_lambda_opacity=override_lambda_opacity,
         )

@@ -126,6 +126,10 @@ class SmolGaussianModel(nn.Module):
         positional_encoding: Optional[str] = None,
         aabb_update_mode: str = "dynamic",
         aabb_oob_policy: str = "raise",
+        octree_input_centered: bool = False,
+        mlp_oct_bias_init: Optional[float] = None,
+        mlp_oct_activation: str = "relu",
+        mlp_oct_leaky_slope: float = 0.01,
         device: str = "cuda",
     ):
         super().__init__()
@@ -175,6 +179,12 @@ class SmolGaussianModel(nn.Module):
         self.pos_encoding_mode = normalized_pe_mode
         self.aabb_update_mode = str(aabb_update_mode)
         self.aabb_oob_policy = str(aabb_oob_policy)
+        self.octree_input_centered = bool(octree_input_centered)
+        self.mlp_oct_bias_init = (
+            None if mlp_oct_bias_init is None else float(mlp_oct_bias_init)
+        )
+        self.mlp_oct_activation = str(mlp_oct_activation)
+        self.mlp_oct_leaky_slope = float(mlp_oct_leaky_slope)
         self.device = torch.device(device)
         self._aabb: Optional[SmolAABB] = None
 
@@ -222,6 +232,10 @@ class SmolGaussianModel(nn.Module):
             attribute_hidden_dim=self.mlp_hidden_dim,
             octree_hidden_dim=self.octree_hidden_dim,
             mlp_num_layers=self.mlp_num_layers,
+            octree_input_centered=self.octree_input_centered,
+            mlp_oct_bias_init=self.mlp_oct_bias_init,
+            mlp_oct_activation=self.mlp_oct_activation,
+            mlp_oct_leaky_slope=self.mlp_oct_leaky_slope,
         ).to(self.device)
 
     @property
@@ -2045,7 +2059,7 @@ class SmolGaussianModel(nn.Module):
         return res["params"]
 
     def _build_metadata_config(self) -> Dict[str, Any]:
-        return {
+        cfg: Dict[str, Any] = {
             "feat_dim": self.feat_dim,
             "feat_init_std": self.feat_init_std,
             "scale_xyz_lr_by_extent": self.scale_xyz_lr_by_extent,
@@ -2062,6 +2076,12 @@ class SmolGaussianModel(nn.Module):
             "aabb_update_mode": self.aabb_update_mode,
             "aabb_oob_policy": self.aabb_oob_policy,
         }
+        if self.octree_input_centered:
+            cfg["octree_input_centered"] = True
+        if self.mlp_oct_activation != "relu":
+            cfg["mlp_oct_activation"] = self.mlp_oct_activation
+            cfg["mlp_oct_leaky_slope"] = self.mlp_oct_leaky_slope
+        return cfg
 
     def capture(self, iteration: Optional[int] = None) -> Dict[str, Any]:
         """Serialize versioned Abstract Gaussian state, 5 decoder MLPs, scheduler, and optimizer state."""
@@ -2190,6 +2210,9 @@ class SmolGaussianModel(nn.Module):
         new_hidden_dim = int(cfg.get("mlp_hidden_dim", self.mlp_hidden_dim))
         new_octree_hidden_dim = int(cfg.get("octree_hidden_dim", self.octree_hidden_dim))
         new_num_layers = int(cfg.get("mlp_num_layers", self.mlp_num_layers))
+        new_octree_input_centered = bool(cfg.get("octree_input_centered", False))
+        new_mlp_oct_activation = str(cfg.get("mlp_oct_activation", "relu"))
+        new_mlp_oct_leaky_slope = float(cfg.get("mlp_oct_leaky_slope", 0.01))
         rebuild_mlps = (
             new_feat_dim != self.feat_dim
             or new_octree_depth != self.octree_depth
@@ -2197,6 +2220,9 @@ class SmolGaussianModel(nn.Module):
             or new_hidden_dim != self.mlp_hidden_dim
             or new_octree_hidden_dim != self.octree_hidden_dim
             or new_num_layers != self.mlp_num_layers
+            or new_octree_input_centered != self.octree_input_centered
+            or new_mlp_oct_activation != self.mlp_oct_activation
+            or not math.isclose(new_mlp_oct_leaky_slope, self.mlp_oct_leaky_slope, rel_tol=1e-6, abs_tol=1e-9)
         )
 
         self.feat_dim = new_feat_dim
@@ -2207,6 +2233,9 @@ class SmolGaussianModel(nn.Module):
         self.mlp_hidden_dim = new_hidden_dim
         self.octree_hidden_dim = new_octree_hidden_dim
         self.mlp_num_layers = new_num_layers
+        self.octree_input_centered = new_octree_input_centered
+        self.mlp_oct_activation = new_mlp_oct_activation
+        self.mlp_oct_leaky_slope = new_mlp_oct_leaky_slope
         raw_pe_cfg = cfg.get("positional_encoding", cfg.get("pos_encoding_mode", self.pos_encoding_mode))
         self.pos_encoding_mode = normalize_pos_encoding_mode(str(raw_pe_cfg))
         self.aabb_update_mode = str(cfg.get("aabb_update_mode", self.aabb_update_mode))

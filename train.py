@@ -655,6 +655,58 @@ if __name__ == "__main__":
     )
     parser.add_argument("--smol_disable_prefilter", action="store_true", default=False,
                         help="Disable conservative frustum prefiltering during Smol training.")
+    parser.add_argument("--smol_compaction_prune_interval", type=int, default=None,
+                        help="Optional Stage 3 compaction prune interval override (default uses prune_interval=100).")
+    parser.add_argument(
+        "--smol_opacity_avg_mode",
+        type=str,
+        choices=["visible", "compaction_window_steps", "window_steps"],
+        default="visible",
+        help="Opacity denominator mode for pruning ('visible', 'compaction_window_steps', or 'window_steps').",
+    )
+    parser.add_argument(
+        "--smol_rate_loss_norm_mode",
+        type=str,
+        choices=["per_splat", "per_element"],
+        default="per_splat",
+        help="NLL rate loss normalization ('per_splat' = sum/N or 'per_element' = sum/(N*(C+3))).",
+    )
+    parser.add_argument(
+        "--smol_feature_nll_start_step",
+        type=int,
+        default=None,
+        help="Optional global step at which NLL rate loss starts in Stage 4 (prior steps apply fixed Q_base noise warmup).",
+    )
+    parser.add_argument(
+        "--smol_q_base_feature",
+        type=float,
+        default=None,
+        help="Optional Q_base override for abstract_feature in Stage 4-5 MLP_h (default keeps 0.5).",
+    )
+    parser.add_argument(
+        "--smol_q_base_scaling",
+        type=float,
+        default=None,
+        help="Optional Q_base override for log-space _scaling_controller in Stage 4-5 MLP_h (default keeps 0.1).",
+    )
+    parser.add_argument(
+        "--smol_mlp_oct_bias_init",
+        type=float,
+        default=None,
+        help="Optional hidden-layer bias initialization value for mlp_oct (default keeps PyTorch Kaiming init).",
+    )
+    parser.add_argument(
+        "--smol_override_lr_on_resume",
+        action="store_true",
+        default=False,
+        help="Rebuild base model LR configs/schedulers from CLI opt flags after loading --start_checkpoint.",
+    )
+    parser.add_argument(
+        "--smol_compaction_min_opacity",
+        type=float,
+        default=None,
+        help="Optional Stage 3 compaction-only opacity pruning threshold override (default keeps --min_opacity).",
+    )
     args = parser.parse_args(sys.argv[1:])
     args.save_iterations.append(args.iterations)
 

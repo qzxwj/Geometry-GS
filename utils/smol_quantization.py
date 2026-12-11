@@ -51,6 +51,7 @@ class SmolQuantizationConfig:
     step_min: float = 1e-6
     std_min: float = 1e-6
     log_base: float = 2.0
+    rate_loss_norm_mode: str = "per_splat"
 
     def __post_init__(self) -> None:
         if self.p_min <= 0.0 or not math.isfinite(self.p_min):
@@ -63,6 +64,11 @@ class SmolQuantizationConfig:
             raise ValueError(f"std_min must be positive and finite, got {self.std_min}.")
         if self.log_base != 2.0:
             raise ValueError(f"log_base must be 2.0 for bits/splat NLL, got {self.log_base}.")
+        if self.rate_loss_norm_mode not in ("per_splat", "per_element"):
+            raise ValueError(
+                "rate_loss_norm_mode must be 'per_splat' or 'per_element', "
+                f"got {self.rate_loss_norm_mode!r}."
+            )
 
 
 class ProbabilityLowerBound(torch.autograd.Function):
@@ -360,20 +366,26 @@ def compute_gaussian_nll_rate_loss(
     p_min: float = 1e-6,
     include_eq7_diagnostic: bool = False,
     compute_stats: bool = True,
+    rate_loss_norm_mode: str = "per_splat",
 ) -> Dict[str, Any]:
-    """Compute Gaussian NLL rate loss aggregated in bits/splat.
+    """Compute Gaussian NLL rate loss aggregated in bits/splat or bits/element.
 
     Definitions:
-        bits_f = -log2(p_f),  rate_f = sum(bits_f) / N
-        bits_s = -log2(p_s),  rate_s = sum(bits_s) / N
+        bits_f = -log2(p_f),  bits_s = -log2(p_s)
+        per_splat:   denom = N,           unit = 'bits/splat'
+        per_element: denom = N * (C + 3), unit = 'bits/element'
+        rate_f = sum(bits_f) / denom
+        rate_s = sum(bits_s) / denom
         rate_loss = rate_f + rate_s
 
     Notes:
-        - Summed across attribute channels and divided once by N (active splat count),
-          NOT divided by (C + 3) and NOT scaled by lambda_q.
         - Paper Eq. (7) (+-Q interval) is strictly computed under @torch.no_grad()
-          only when include_eq7_diagnostic=True.
+          only when include_eq7_diagnostic=True (always reported in bits/splat).
     """
+    if rate_loss_norm_mode not in ("per_splat", "per_element"):
+        raise ValueError(
+            f"rate_loss_norm_mode must be 'per_splat' or 'per_element', got {rate_loss_norm_mode!r}."
+        )
     if entropy_params.scale_domain != "log":
         raise ValueError(
             f"Expected entropy_params.scale_domain='log', got {entropy_params.scale_domain!r}."
@@ -398,6 +410,8 @@ def compute_gaussian_nll_rate_loss(
         )
 
     num_gaussians = feature_values.shape[0]
+    total_channels = int(feature_values.shape[1] + scaling_values.shape[1])
+    unit = "bits/element" if rate_loss_norm_mode == "per_element" else "bits/splat"
     feature_step = entropy_params.broadcast_feature_step()
     scaling_step = entropy_params.broadcast_scaling_step()
 
@@ -412,7 +426,7 @@ def compute_gaussian_nll_rate_loss(
             "likelihood_f": torch.empty_like(feature_values),
             "likelihood_s": torch.empty_like(scaling_values),
             "num_gaussians": 0,
-            "unit": "bits/splat",
+            "unit": unit,
             "lower_bound_stats": {
                 "p_min": float(p_min),
                 "feature_clamped_fraction": 0.0,
@@ -441,7 +455,8 @@ def compute_gaussian_nll_rate_loss(
     bits_f = -torch.log2(likelihood_f)
     bits_s = -torch.log2(likelihood_s)
 
-    denom = float(num_gaussians)
+    splat_denom = float(num_gaussians)
+    denom = float(num_gaussians * total_channels) if rate_loss_norm_mode == "per_element" else splat_denom
     rate_f = bits_f.sum() / denom
     rate_s = bits_s.sum() / denom
     rate_loss = rate_f + rate_s
@@ -483,16 +498,20 @@ def compute_gaussian_nll_rate_loss(
                 p_min=p_min,
                 interval_half_width_scale=1.0,
             )
-            eq7_rate_f = float((-torch.log2(p_f_eq7)).sum().item() / denom)
-            eq7_rate_s = float((-torch.log2(p_s_eq7)).sum().item() / denom)
+            eq7_rate_f = float((-torch.log2(p_f_eq7)).sum().item() / splat_denom)
+            eq7_rate_s = float((-torch.log2(p_s_eq7)).sum().item() / splat_denom)
             eq7_rate_total = eq7_rate_f + eq7_rate_s
-            exact_total = float(rate_loss.detach().item())
+            exact_total_bits_per_splat = float((bits_f.sum() + bits_s.sum()).detach().item() / splat_denom)
             eq7_diagnostic = {
                 "rate_f_bits_per_splat": eq7_rate_f,
                 "rate_s_bits_per_splat": eq7_rate_s,
                 "rate_total_bits_per_splat": eq7_rate_total,
-                "exact_rate_total_bits_per_splat": exact_total,
-                "ratio_eq7_to_exact": (eq7_rate_total / exact_total) if exact_total > 0.0 else None,
+                "exact_rate_total_bits_per_splat": exact_total_bits_per_splat,
+                "ratio_eq7_to_exact": (
+                    (eq7_rate_total / exact_total_bits_per_splat)
+                    if exact_total_bits_per_splat > 0.0
+                    else None
+                ),
                 "note": "Read-only diagnostic using unnormalized +-Q interval (Paper Eq. 7); never used for training loss or arithmetic coding.",
             }
 
@@ -505,7 +524,7 @@ def compute_gaussian_nll_rate_loss(
         "likelihood_f": likelihood_f,
         "likelihood_s": likelihood_s,
         "num_gaussians": int(num_gaussians),
-        "unit": "bits/splat",
+        "unit": unit,
         "lower_bound_stats": lower_bound_stats,
         "eq7_diagnostic": eq7_diagnostic,
     }
@@ -561,6 +580,7 @@ def prepare_compression_batch(
     feature_symbols: Optional[torch.Tensor] = None,
     scaling_symbols: Optional[torch.Tensor] = None,
     override_xyz: Optional[torch.Tensor] = None,
+    rate_loss_norm_mode: str = "per_splat",
 ) -> CompressionForwardBatch:
     """Run Binary Hash Grid -> MLP_h -> Quantization -> Gaussian NLL without mutating parameters.
 
@@ -645,6 +665,7 @@ def prepare_compression_batch(
         p_min=p_min,
         include_eq7_diagnostic=include_eq7_diagnostic,
         compute_stats=compute_stats,
+        rate_loss_norm_mode=rate_loss_norm_mode,
     )
 
     return CompressionForwardBatch(

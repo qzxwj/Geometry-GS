@@ -319,6 +319,7 @@ def build_stage123_model(
     opt: Any,
     seed: int,
     opacity_chunk_size: int,
+    mlp_oct_bias_init: Optional[float] = None,
 ) -> tuple:
     """Create an empty Smol model and return it with the resolved positional encoding."""
     if opacity_chunk_size < 1:
@@ -327,6 +328,10 @@ def build_stage123_model(
     aabb_mode = str(getattr(dataset, "smol_aabb_update_mode", "dynamic"))
     if aabb_mode not in ("dynamic", "frozen"):
         raise ValueError(f"Unsupported smol_aabb_update_mode {aabb_mode!r}.")
+    aabb_oob_policy = str(getattr(dataset, "smol_aabb_oob_policy", "raise"))
+    octree_input_centered = bool(getattr(dataset, "smol_octree_input_centered", False))
+    mlp_oct_activation = str(getattr(dataset, "smol_mlp_oct_activation", "relu"))
+    mlp_oct_leaky_slope = float(getattr(dataset, "smol_mlp_oct_leaky_slope", 0.01))
 
     random.seed(seed)
     np.random.seed(seed)
@@ -346,6 +351,11 @@ def build_stage123_model(
         mlp_num_layers=int(dataset.smol_mlp_num_layers),
         positional_encoding=positional_encoding,
         aabb_update_mode=aabb_mode,
+        aabb_oob_policy=aabb_oob_policy,
+        octree_input_centered=octree_input_centered,
+        mlp_oct_bias_init=mlp_oct_bias_init,
+        mlp_oct_activation=mlp_oct_activation,
+        mlp_oct_leaky_slope=mlp_oct_leaky_slope,
         device="cuda",
     )
     return model, positional_encoding
@@ -371,6 +381,9 @@ def _trainer_config(
     log_scale_max: float = 5.0,
     log_scale_max_aspect: float = 0.0,
     grad_spike_skip_norm: float = 0.0,
+    compaction_prune_interval: Optional[int] = None,
+    opacity_avg_mode: str = "visible",
+    compaction_min_opacity: Optional[float] = None,
 ) -> SmolTrainerConfig:
     radius = float(scene_radius)
     if not math.isfinite(radius) or radius <= 0.0:
@@ -378,11 +391,21 @@ def _trainer_config(
     center = tuple(float(v) for v in scene_center)
     if len(center) != 3 or not all(math.isfinite(v) for v in center):
         raise ValueError(f"scene_center must be 3 finite floats, got {scene_center!r}.")
+    if opacity_avg_mode not in ("visible", "compaction_window_steps", "window_steps"):
+        raise ValueError(
+            "opacity_avg_mode must be 'visible', 'compaction_window_steps', or 'window_steps', "
+            f"got {opacity_avg_mode!r}."
+        )
+    prune_avg_mode = "window_steps" if opacity_avg_mode == "window_steps" else "visible"
+    compaction_avg_mode = (
+        "window_steps" if opacity_avg_mode == "compaction_window_steps" else None
+    )
     bg = (1.0, 1.0, 1.0) if bool(dataset.white_background) else (0.0, 0.0, 0.0)
     schedule = SmolStageScheduleConfig(
         lambda_ssim=float(opt.lambda_dssim),
         lambda_opacity=float(lambda_opacity),
         lambda_q=float(lambda_q),
+        compaction_prune_interval=compaction_prune_interval,
     )
     return SmolTrainerConfig(
         schedule=schedule,
@@ -396,6 +419,7 @@ def _trainer_config(
             invisible_steps_threshold=resolve_invisible_steps_threshold(int(num_train_cameras)),
             max_distance_from_center=100.0 * radius,
             scene_center=center,
+            opacity_avg_mode=prune_avg_mode,
         ),
         opacity_reg=SmolOpacityRegularizationConfig(
             lambda_opacity=schedule.lambda_opacity,
@@ -416,6 +440,8 @@ def _trainer_config(
         mlp_grad_clip_norm=float(mlp_grad_clip_norm),
         skip_nonfinite_grad=bool(skip_nonfinite_grad),
         grad_spike_skip_norm=float(grad_spike_skip_norm),
+        compaction_opacity_avg_mode=compaction_avg_mode,
+        compaction_opacity_threshold=compaction_min_opacity,
     )
 
 
@@ -540,6 +566,21 @@ def run_smol_stage_training(
     dedup_policy = str(getattr(cli_args, "smol_dedup_policy", "first"))
     export_zip_flag = not bool(getattr(cli_args, "smol_no_export_zip", False))
     eval_protocol = str(getattr(cli_args, "smol_eval_protocol", "both"))
+    raw_cpi = getattr(cli_args, "smol_compaction_prune_interval", None)
+    compaction_prune_interval = None if raw_cpi is None else int(raw_cpi)
+    opacity_avg_mode = str(getattr(cli_args, "smol_opacity_avg_mode", "visible"))
+    rate_loss_norm_mode = str(getattr(cli_args, "smol_rate_loss_norm_mode", "per_splat"))
+    raw_nll_start = getattr(cli_args, "smol_feature_nll_start_step", None)
+    feature_nll_start_step = None if raw_nll_start is None else int(raw_nll_start)
+    raw_q_f = getattr(cli_args, "smol_q_base_feature", None)
+    q_base_feature = None if raw_q_f is None else float(raw_q_f)
+    raw_q_s = getattr(cli_args, "smol_q_base_scaling", None)
+    q_base_scaling = None if raw_q_s is None else float(raw_q_s)
+    raw_oct_bias = getattr(cli_args, "smol_mlp_oct_bias_init", None)
+    mlp_oct_bias_init = None if raw_oct_bias is None else float(raw_oct_bias)
+    override_lr_on_resume = bool(getattr(cli_args, "smol_override_lr_on_resume", False))
+    raw_cmo = getattr(cli_args, "smol_compaction_min_opacity", None)
+    compaction_min_opacity = None if raw_cmo is None else float(raw_cmo)
     if log_interval < 1:
         raise ValueError(f"smol_log_interval must be >= 1, got {log_interval}.")
     if ckpt_interval < 0:
@@ -588,6 +629,9 @@ def run_smol_stage_training(
         log_scale_max=effective_log_scale_max,
         log_scale_max_aspect=log_scale_max_aspect,
         grad_spike_skip_norm=grad_spike_skip_norm,
+        compaction_prune_interval=compaction_prune_interval,
+        opacity_avg_mode=opacity_avg_mode,
+        compaction_min_opacity=compaction_min_opacity,
     )
     assert_smol_target_steps(target_steps, config.schedule)
     enable_full_compression = target_steps > int(config.schedule.compaction_end)
@@ -597,9 +641,39 @@ def run_smol_stage_training(
             SmolCoordinateCompressionConfig,
             SmolCoordinateCompressionHooks,
         )
+        from utils.smol_entropy_model import (
+            DEFAULT_Q_BASE_FEATURE,
+            DEFAULT_Q_BASE_SCALING,
+            SmolEntropyContextConfig,
+            SmolProbabilityMLPConfig,
+        )
+        from utils.smol_quantization import SmolQuantizationConfig
 
+        resolved_q_f = (
+            DEFAULT_Q_BASE_FEATURE if q_base_feature is None else float(q_base_feature)
+        )
+        resolved_q_s = (
+            DEFAULT_Q_BASE_SCALING if q_base_scaling is None else float(q_base_scaling)
+        )
+        resolved_lr_start = (
+            max(int(config.schedule.compaction_end), int(feature_nll_start_step))
+            if feature_nll_start_step is not None
+            else int(config.schedule.compaction_end)
+        )
         compression_hooks = SmolCoordinateCompressionHooks(
             SmolCoordinateCompressionConfig(
+                quant_config=SmolQuantizationConfig(
+                    rate_loss_norm_mode=rate_loss_norm_mode,
+                ),
+                entropy_context_config=SmolEntropyContextConfig(
+                    mlp_config=SmolProbabilityMLPConfig(
+                        feat_dim=int(dataset.smol_feat_dim),
+                        q_base_feature=resolved_q_f,
+                        q_base_scaling=resolved_q_s,
+                    ),
+                    lr_start_step=resolved_lr_start,
+                ),
+                feature_nll_start_step=feature_nll_start_step,
                 octree_depth=int(dataset.smol_octree_depth),
                 dedup_policy=dedup_policy,
                 freeze_xyz=True,
@@ -645,6 +719,7 @@ def run_smol_stage_training(
         opt=opt,
         seed=seed,
         opacity_chunk_size=opacity_chunk,
+        mlp_oct_bias_init=mlp_oct_bias_init,
     )
     init_generator = torch.Generator(device="cuda").manual_seed(seed + 42)
     model.create_from_pcd(
@@ -700,6 +775,39 @@ def run_smol_stage_training(
         restored = trainer.load_checkpoint(
             resumed_from,
             override_lambda_q=(lambda_q if enable_full_compression else None),
+        )
+        sched_patch: Dict[str, Any] = {}
+        if compaction_prune_interval is not None:
+            sched_patch["compaction_prune_interval"] = int(compaction_prune_interval)
+        if restored < int(trainer.scheduler.config.compaction_end):
+            sched_patch["lambda_opacity"] = float(lambda_opacity)
+        if sched_patch:
+            updated_sched = SmolStageScheduleConfig.from_dict(
+                {**trainer.scheduler.config.to_dict(), **sched_patch}
+            )
+            trainer.scheduler.config = updated_sched
+            trainer.config.schedule = updated_sched
+        trainer.config.opacity_reg.lambda_opacity = float(trainer.config.schedule.lambda_opacity)
+        if override_lr_on_resume:
+            new_lr_cfgs = trainer.model._build_lr_configs(opt)
+            for gname, gcfg in new_lr_cfgs.items():
+                trainer.model._lr_configs[gname] = dict(gcfg)
+                trainer.model._lr_schedulers[gname] = trainer.model._build_lr_scheduler(gcfg)
+            applied_lrs = trainer.model.update_learning_rate(trainer.global_step)
+            logger.info(
+                "Rebuilt base LR schedulers from CLI args on resume (step=%d): %s",
+                trainer.global_step,
+                {k: f"{v:.3e}" for k, v in applied_lrs.items()},
+            )
+        logger.info(
+            "Active Stage 3 / ablation pruning overrides: compaction_prune_interval=%s, opacity_avg_mode=%s (prune=%s, compaction=%s), lambda_opacity=%.6g, min_opacity=%.6g, compaction_min_opacity=%s",
+            trainer.scheduler.config.compaction_prune_interval,
+            opacity_avg_mode,
+            trainer.config.prune.opacity_avg_mode,
+            trainer.config.compaction_opacity_avg_mode,
+            float(trainer.config.schedule.lambda_opacity),
+            float(trainer.config.prune.opacity_threshold),
+            trainer.config.compaction_opacity_threshold,
         )
         if explicit_log_scale_max is not None:
             trainer.config.log_scale_max = float(effective_log_scale_max)
@@ -915,8 +1023,10 @@ def run_smol_stage_training(
             "seed": int(seed),
             "target_steps": int(target_steps),
             "global_step": int(trainer.global_step),
-            "lambda_opacity": float(config.schedule.lambda_opacity),
-            "lambda_q": float(config.schedule.lambda_q),
+            "lambda_opacity": float(trainer.config.schedule.lambda_opacity),
+            "lambda_q": float(trainer.config.schedule.lambda_q),
+            "min_opacity": float(trainer.config.prune.opacity_threshold),
+            "override_lr_on_resume": bool(override_lr_on_resume),
             "mlp_dtype": mlp_dtype,
             "dedup_policy": dedup_policy,
             "checkpoint": os.path.abspath(final_ckpt) if status == "completed" else None,
@@ -927,6 +1037,18 @@ def run_smol_stage_training(
             "num_test_cameras": int(len(test_cams)),
             "positional_encoding": positional_encoding,
             "aabb_update_mode": model.aabb_update_mode,
+            "aabb_oob_policy": model.aabb_oob_policy,
+            "octree_input_centered": bool(model.octree_input_centered),
+            "mlp_oct_bias_init": mlp_oct_bias_init,
+            "mlp_oct_activation": str(model.mlp_oct_activation),
+            "mlp_oct_leaky_slope": float(model.mlp_oct_leaky_slope),
+            "compaction_prune_interval": trainer.scheduler.config.compaction_prune_interval,
+            "opacity_avg_mode": opacity_avg_mode,
+            "compaction_min_opacity": compaction_min_opacity,
+            "rate_loss_norm_mode": rate_loss_norm_mode,
+            "feature_nll_start_step": feature_nll_start_step,
+            "q_base_feature": q_base_feature,
+            "q_base_scaling": q_base_scaling,
             "use_prefilter": bool(config.use_prefilter),
             "opacity_use_checkpoint": bool(opacity_ckpt),
             "opacity_chunk_size": int(opacity_chunk),
@@ -953,7 +1075,7 @@ def run_smol_stage_training(
                 else float(config.prune.max_distance_from_center)
             ),
             "scene_center": [float(v) for v in config.prune.scene_center],
-            "schedule": config.schedule.to_dict(),
+            "schedule": trainer.config.schedule.to_dict(),
             "elapsed_sec": float(elapsed),
             "peak_gpu_memory_mb": float(torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)),
             "feature_compression_entered": "FEATURE_COMPRESSION" in entered_stages,
@@ -985,8 +1107,8 @@ def run_smol_stage_training(
                     "scene": os.path.abspath(dataset.source_path),
                     "model_path": os.path.abspath(model_path),
                     "global_step": int(trainer.global_step),
-                    "lambda_opacity": float(config.schedule.lambda_opacity),
-                    "lambda_q": float(config.schedule.lambda_q),
+                    "lambda_opacity": float(trainer.config.schedule.lambda_opacity),
+                    "lambda_q": float(trainer.config.schedule.lambda_q),
                     "mlp_dtype": mlp_dtype,
                     "num_gaussians": int(trainer.model.num_gaussians),
                     "zip_path": os.path.abspath(zip_out_path),

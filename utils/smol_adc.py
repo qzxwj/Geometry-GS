@@ -548,6 +548,7 @@ class SmolPruningConfig:
     allow_empty_fallback: bool = True
     max_distance_from_center: Optional[float] = None
     scene_center: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    opacity_avg_mode: str = "visible"
 
     def __post_init__(self) -> None:
         if self.opacity_threshold < 0.0:
@@ -585,24 +586,48 @@ class SmolPruningConfig:
             raise ValueError(
                 f"scene_center must be a 3-tuple of finite floats, got {self.scene_center!r}"
             )
+        if self.opacity_avg_mode not in ("visible", "window_steps"):
+            raise ValueError(
+                f"opacity_avg_mode must be 'visible' or 'window_steps', got {self.opacity_avg_mode!r}"
+            )
 
 
 @torch.no_grad()
 def select_pruning_candidates(
     model: SmolGaussianModel,
     config: Optional[SmolPruningConfig] = None,
+    window_steps: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Select Gaussians to prune via low average predicted opacity OR persistent invisibility."""
     cfg = config if config is not None else SmolPruningConfig()
-    opa_info = model.compute_average_opacity(
-        min_opacity_observations=cfg.min_opacity_observations
-    )
     vis_info = model.get_visibility_statistics()
-
-    average_opacity = opa_info["average_opacity"]
-    opa_valid_mask = opa_info["valid_mask"]
     observation_steps = vis_info["observation_steps"]
     consecutive_invisible_steps = vis_info["consecutive_invisible_steps"]
+
+    if cfg.opacity_avg_mode == "visible":
+        opa_info = model.compute_average_opacity(
+            min_opacity_observations=cfg.min_opacity_observations
+        )
+        average_opacity = opa_info["average_opacity"]
+        opa_valid_mask = opa_info["valid_mask"]
+        opacity_count = opa_info["opacity_count"]
+        unobserved_opacity_count = int(opa_info["unobserved_mask"].sum().item())
+    else:
+        if window_steps is None or isinstance(window_steps, bool) or int(window_steps) < 1:
+            raise ValueError(
+                f"window_steps must be an int >= 1 when opacity_avg_mode='window_steps', got {window_steps!r}."
+            )
+        w = int(window_steps)
+        counts = model.opacity_count[:, 0].detach().clone()
+        unobserved_opacity_count = int((counts == 0).sum().item())
+        denom = (
+            torch.minimum(observation_steps, torch.full_like(observation_steps, w))
+            .clamp(min=1)
+            .to(torch.float32)
+        )
+        average_opacity = model.opacity_accum[:, 0].detach().to(torch.float32) / denom
+        opa_valid_mask = observation_steps >= 1
+        opacity_count = counts
 
     low_opacity_mask = (
         opa_valid_mask
@@ -647,10 +672,10 @@ def select_pruning_candidates(
         "consistently_invisible_total_count": int(consistently_invisible_mask.sum().item()),
         "unique_prune_count": int(prune_mask.sum().item()),
         "keep_count": int(keep_mask.sum().item()),
-        "unobserved_opacity_count": int(opa_info["unobserved_mask"].sum().item()),
+        "unobserved_opacity_count": unobserved_opacity_count,
         "average_opacity": average_opacity,
         "opacity_valid_mask": opa_valid_mask,
-        "opacity_count": opa_info["opacity_count"],
+        "opacity_count": opacity_count,
         "observation_steps": observation_steps,
         "consecutive_invisible_steps": consecutive_invisible_steps,
     }
@@ -663,13 +688,14 @@ def prune_gaussians_by_criteria(
     reset_opacity_stats: bool = True,
     reset_visibility_window: bool = True,
     refresh_aabb: Optional[bool] = None,
+    window_steps: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Prune Gaussians meeting Smol-GS low-opacity or persistent-invisibility rules."""
     cfg = config if config is not None else SmolPruningConfig()
     num_before = model.num_gaussians
     aabb_before = _snapshot_aabb(model)
 
-    selection = select_pruning_candidates(model=model, config=cfg)
+    selection = select_pruning_candidates(model=model, config=cfg, window_steps=window_steps)
     prune_out = model.prune_gaussians(
         keep_mask=selection["keep_mask"],
         min_num_gaussians=cfg.min_num_gaussians,
@@ -719,6 +745,7 @@ def densify_and_prune_gaussians(
     reset_opacity_stats: bool = True,
     reset_visibility_window: bool = True,
     refresh_aabb: Optional[bool] = None,
+    window_steps: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Execute combined Smol-GS pruning and densification in a deterministic engineering order.
 
@@ -736,7 +763,7 @@ def densify_and_prune_gaussians(
     aabb_before = _snapshot_aabb(model)
     _require_finite_gaussian_params(model)
 
-    prune_sel = select_pruning_candidates(model=model, config=p_cfg)
+    prune_sel = select_pruning_candidates(model=model, config=p_cfg, window_steps=window_steps)
     raw_grad_sel = select_densification_parents(
         model=model,
         gradient_threshold=d_cfg.gradient_threshold,

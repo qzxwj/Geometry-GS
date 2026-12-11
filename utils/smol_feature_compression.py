@@ -25,11 +25,17 @@ from utils.smol_attribute_codec import (
     decode_model_attributes_bundle,
     encode_model_attributes_bundle,
 )
-from utils.smol_entropy_model import SmolEntropyContextConfig, SmolProbabilityMLPConfig
+from utils.smol_entropy_model import (
+    EntropyParameters,
+    SmolEntropyContextConfig,
+    SmolProbabilityMLPConfig,
+)
 from utils.smol_quantization import (
     CompressionForwardBatch,
     SmolQuantizationConfig,
+    activate_quantized_scaling_controller,
     prepare_compression_batch,
+    training_quantization,
 )
 from utils.smol_scheduler import SmolCompressionHooks
 
@@ -72,14 +78,30 @@ class SmolFeatureCompressionConfig:
     )
     chunk_size: Optional[int] = None
     detach_coords: bool = True
+    feature_nll_start_step: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if self.feature_nll_start_step is not None:
+            if (
+                isinstance(self.feature_nll_start_step, bool)
+                or not isinstance(self.feature_nll_start_step, int)
+                or self.feature_nll_start_step < 0
+            ):
+                raise ValueError(
+                    "feature_nll_start_step must be None or an int >= 0, "
+                    f"got {self.feature_nll_start_step!r}."
+                )
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out = {
             "quant_config": asdict(self.quant_config),
             "entropy_context_config": self.entropy_context_config.to_dict(),
             "chunk_size": None if self.chunk_size is None else int(self.chunk_size),
             "detach_coords": bool(self.detach_coords),
         }
+        if self.feature_nll_start_step is not None:
+            out["feature_nll_start_step"] = int(self.feature_nll_start_step)
+        return out
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "SmolFeatureCompressionConfig":
@@ -90,14 +112,17 @@ class SmolFeatureCompressionConfig:
             step_min=float(q_raw.get("step_min", 1e-6)),
             std_min=float(q_raw.get("std_min", 1e-6)),
             log_base=float(q_raw.get("log_base", 2.0)),
+            rate_loss_norm_mode=str(q_raw.get("rate_loss_norm_mode", "per_splat")),
         )
         ec_cfg = SmolEntropyContextConfig.from_dict(data["entropy_context_config"])
         raw_cs = data.get("chunk_size", None)
+        raw_nll_start = data.get("feature_nll_start_step", None)
         return cls(
             quant_config=quant_cfg,
             entropy_context_config=ec_cfg,
             chunk_size=None if raw_cs is None else int(raw_cs),
             detach_coords=bool(data.get("detach_coords", True)),
+            feature_nll_start_step=(None if raw_nll_start is None else int(raw_nll_start)),
         )
 
 
@@ -107,6 +132,7 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
     def __init__(self, config: Optional[SmolFeatureCompressionConfig] = None) -> None:
         self.config = config if config is not None else SmolFeatureCompressionConfig()
         self._entered_info: Optional[Dict[str, Any]] = None
+        self._hash_bound_refreshed_after_warmup: bool = False
 
     def supports_feature_compression(self) -> bool:
         return True
@@ -179,6 +205,81 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
         if not model.entropy_context.training:
             model.entropy_context.train()
 
+        nll_start = self.config.feature_nll_start_step
+        if nll_start is not None and int(global_step) < int(nll_start):
+            mlp_cfg = model.entropy_context.mlp_h.config
+            raw_f = model.get_feature
+            raw_s = model.get_scaling_controller_raw
+            n_pts = int(raw_f.shape[0])
+            c_dim = int(raw_f.shape[1])
+            f_step = torch.full(
+                (n_pts, 1),
+                float(mlp_cfg.q_base_feature),
+                dtype=raw_f.dtype,
+                device=raw_f.device,
+            )
+            s_step = torch.full(
+                (n_pts, 1),
+                float(mlp_cfg.q_base_scaling),
+                dtype=raw_s.dtype,
+                device=raw_s.device,
+            )
+            quantized_feature = training_quantization(raw_f, f_step, generator=generator)
+            quantized_log_scaling = training_quantization(raw_s, s_step, generator=generator)
+            effective_scaling = activate_quantized_scaling_controller(
+                quantized_log_scaling, check_finite=bool(compute_stats)
+            )
+            ep = EntropyParameters(
+                feature_mean=torch.zeros((n_pts, c_dim), dtype=raw_f.dtype, device=raw_f.device),
+                feature_std=torch.ones((n_pts, c_dim), dtype=raw_f.dtype, device=raw_f.device),
+                scaling_mean=torch.zeros((n_pts, 3), dtype=raw_s.dtype, device=raw_s.device),
+                scaling_std=torch.ones((n_pts, 3), dtype=raw_s.dtype, device=raw_s.device),
+                feature_quant_adjustment=torch.zeros((n_pts, 1), dtype=raw_f.dtype, device=raw_f.device),
+                scaling_quant_adjustment=torch.zeros((n_pts, 1), dtype=raw_s.dtype, device=raw_s.device),
+                feature_step=f_step,
+                scaling_step=s_step,
+                mode="train",
+            )
+            zero = torch.zeros((), dtype=raw_f.dtype, device=raw_f.device)
+            unit = (
+                "bits/element"
+                if self.config.quant_config.rate_loss_norm_mode == "per_element"
+                else "bits/splat"
+            )
+            return CompressionForwardBatch(
+                mode="train",
+                xyz=model.get_xyz,
+                entropy_params=ep,
+                quantized_feature=quantized_feature,
+                quantized_log_scaling=quantized_log_scaling,
+                effective_scaling_controller=effective_scaling,
+                feature_symbols=None,
+                scaling_symbols=None,
+                rate_loss=zero,
+                rate_f=zero,
+                rate_s=zero,
+                likelihood_f=torch.ones((0, c_dim), dtype=raw_f.dtype, device=raw_f.device),
+                likelihood_s=torch.ones((0, 3), dtype=raw_s.dtype, device=raw_s.device),
+                lower_bound_stats={
+                    "nll_warmup": True,
+                    "p_min": float(self.config.quant_config.p_min),
+                    "q_base_feature": float(mlp_cfg.q_base_feature),
+                    "q_base_scaling": float(mlp_cfg.q_base_scaling),
+                },
+                eq7_diagnostic=None,
+                unit=unit,
+            )
+
+        if (
+            nll_start is not None
+            and not self._hash_bound_refreshed_after_warmup
+            and int(global_step) == int(nll_start)
+            and not bool(model.geometry_committed)
+            and model.num_gaussians > 0
+        ):
+            model.entropy_context.init_hash_bound_from_xyz(model._xyz.detach())
+            self._hash_bound_refreshed_after_warmup = True
+
         batch = prepare_compression_batch(
             model=model,
             mode="train",
@@ -192,6 +293,7 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
             check_symbol_bounds=False,
             compute_stats=bool(compute_stats),
             return_stats=False,
+            rate_loss_norm_mode=self.config.quant_config.rate_loss_norm_mode,
         )
         if compute_stats and model.num_gaussians > 0:
             with torch.no_grad():
@@ -224,7 +326,11 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
             raise ValueError(
                 "compression_batch must be provided so Renderer and NLL share the exact same quantized proxy."
             )
-        weighted = float(lambda_q) * compression_batch.rate_loss
+        nll_start = self.config.feature_nll_start_step
+        if nll_start is not None and int(global_step) < int(nll_start):
+            weighted = compression_batch.rate_loss * 0.0
+        else:
+            weighted = float(lambda_q) * compression_batch.rate_loss
         return {
             "rate_f": compression_batch.rate_f,
             "rate_s": compression_batch.rate_s,

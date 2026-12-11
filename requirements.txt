@@ -1,0 +1,22 @@
+# Core Python dependencies verified on Python 3.10.8 + PyTorch 2.1.2+cu118
+# Install PyTorch matching your CUDA toolkit first, e.g.:
+#   pip install torch==2.1.2 torchvision==0.16.2 --index-url https://download.pytorch.org/whl/cu118
+numpy>=1.24,<2.0
+scipy>=1.10
+pillow>=10.0
+opencv-python>=4.8
+PyYAML>=6.0
+plyfile>=0.8.1
+einops>=0.7
+lpips>=0.1.4
+tqdm>=4.64
+# Optional logging
+# wandb>=0.15
+# tensorboard>=2.14
+#
+# Local CUDA extensions (unzip under submodules/ and install with --no-build-isolation):
+#   pip install --no-build-isolation submodules/diff-gaussian-rasterization
+#   pip install --no-build-isolation submodules/simple-knn
+#   pip install --no-build-isolation submodules/arithmetic
+# Optional (only required for legacy HAC++ baseline, not Smol-GS):
+#   pip install --no-build-isolation submodules/gridencoder

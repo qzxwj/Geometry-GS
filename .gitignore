@@ -1,9 +1,36 @@
+# Datasets, local experiments, and temporary outputs
 data/
-outputs/
-**/__pycache__/
-*.pyc
-.pytest_cache/
-*.zip
 experiments/
+outputs/
+wandb/
 input.ply
 cameras.json
+
+# Python, test, IDE, and OS caches
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.vscode/
+.idea/
+.DS_Store
+*.tmp
+*.log
+
+# Build artifacts and extracted CUDA submodules (keep tracked submodules/*.zip)
+build/
+dist/
+*.egg-info/
+*.so
+submodules/*/
+
+# Large checkpoints, point clouds, and exported packages/bitstreams
+*.pth
+*.pt
+*.ply
+*.zip
+!submodules/*.zip
+*.smolgeo
+*.smolhash
+*.smolac

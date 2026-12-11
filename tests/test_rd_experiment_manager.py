@@ -82,13 +82,18 @@ class TestRDExperimentManager(unittest.TestCase):
         self.assertEqual(cmd_small[cmd_small.index("--representation") + 1], "smol")
         self.assertEqual(float(cmd_small[cmd_small.index("--smol_lambda_opacity") + 1]), 4e-7)
         self.assertEqual(float(cmd_small[cmd_small.index("--smol_lambda_q") + 1]), 5e-4)
-        self.assertEqual(cmd_small[cmd_small.index("--smol_opacity_reg_mode") + 1], "visible_only")
+        self.assertEqual(cmd_small[cmd_small.index("--smol_opacity_reg_mode") + 1], "full")
+        self.assertIn("--smol_opacity_use_checkpoint", cmd_small)
+        self.assertEqual(int(cmd_small[cmd_small.index("--smol_opacity_chunk_size") + 1]), 262144)
         self.assertEqual(float(cmd_small[cmd_small.index("--smol_grad_clip_norm") + 1]), 2.0)
         self.assertNotIn("--smol_mlp_grad_clip_norm", cmd_small)
         self.assertIn("--smol_skip_nonfinite_grad", cmd_small)
         self.assertNotIn("--smol_grad_spike_skip_norm", cmd_small)
-        self.assertEqual(float(cmd_small[cmd_small.index("--smol_log_scale_max") + 1]), 3.0)
-        self.assertEqual(float(cmd_small[cmd_small.index("--smol_log_scale_max_aspect") + 1]), 6.0)
+        self.assertEqual(float(cmd_small[cmd_small.index("--smol_log_scale_max") + 1]), 5.0)
+        self.assertEqual(float(cmd_small[cmd_small.index("--smol_log_scale_max_aspect") + 1]), 8.0)
+        self.assertIn("--smol_scale_xyz_lr_by_extent", cmd_small)
+        self.assertAlmostEqual(float(cmd_small[cmd_small.index("--densify_grad_threshold") + 1]), 0.0002)
+        self.assertIn("--smol_no_export_zip", cmd_small)
 
         rcfg_branch = resolve_experiment_config(
             self.bundle,
@@ -124,6 +129,88 @@ class TestRDExperimentManager(unittest.TestCase):
         self.assertAlmostEqual(tcfg.schedule.lambda_opacity, 1e-7, places=15)
         self.assertAlmostEqual(tcfg.opacity_reg.lambda_opacity, 1e-7, places=15)
         self.assertAlmostEqual(tcfg.schedule.lambda_q, 2e-3, places=12)
+
+    def test_smol_gs_solidified_base_flags(self) -> None:
+        # Indoor scene resolves indoor profile (mo=0.022, scale_max=3.0, aspect=6.0)
+        rcfg_in = resolve_experiment_config(
+            self.bundle, "smol_gs", "mipnerf360", "room", "smol_base"
+        )
+        self.assertEqual(rcfg_in["scene_config"]["scene_profile"], "indoor")
+        cmd = build_train_command(rcfg_in, exp_dir="/tmp/exp_smol_base_in")
+        self.assertEqual(int(cmd[cmd.index("--smol_compaction_prune_interval") + 1]), 500)
+        self.assertEqual(cmd[cmd.index("--smol_opacity_avg_mode") + 1], "visible")
+        self.assertAlmostEqual(float(cmd[cmd.index("--smol_compaction_min_opacity") + 1]), 0.022)
+        self.assertEqual(cmd[cmd.index("--smol_rate_loss_norm_mode") + 1], "per_element")
+        self.assertEqual(int(cmd[cmd.index("--smol_feature_nll_start_step") + 1]), 22000)
+        self.assertAlmostEqual(float(cmd[cmd.index("--smol_q_base_feature") + 1]), 0.11)
+        self.assertAlmostEqual(float(cmd[cmd.index("--smol_q_base_scaling") + 1]), 0.025)
+        self.assertEqual(cmd[cmd.index("--smol_aabb_update_mode") + 1], "frozen")
+        self.assertEqual(cmd[cmd.index("--smol_aabb_oob_policy") + 1], "clamp")
+        self.assertIn("--smol_octree_input_centered", cmd)
+        self.assertAlmostEqual(float(cmd[cmd.index("--smol_mlp_oct_bias_init") + 1]), 0.1)
+        self.assertEqual(cmd[cmd.index("--smol_mlp_oct_activation") + 1], "leaky_relu")
+        self.assertAlmostEqual(float(cmd[cmd.index("--smol_mlp_oct_leaky_slope") + 1]), 0.01)
+        self.assertIn("--smol_scale_xyz_lr_by_extent", cmd)
+        self.assertAlmostEqual(float(cmd[cmd.index("--densify_grad_threshold") + 1]), 0.0002)
+        self.assertAlmostEqual(float(cmd[cmd.index("--smol_log_scale_max") + 1]), 3.0)
+        self.assertAlmostEqual(float(cmd[cmd.index("--smol_log_scale_max_aspect") + 1]), 6.0)
+        self.assertIn("--smol_no_export_zip", cmd)
+
+        # Outdoor scene resolves outdoor profile (mo=0.028, scale_max=5.0, aspect=8.0)
+        rcfg_out = resolve_experiment_config(
+            self.bundle, "smol_gs", "mipnerf360", "flowers", "smol_base"
+        )
+        self.assertEqual(rcfg_out["scene_config"]["scene_profile"], "outdoor")
+        cmd_out = build_train_command(rcfg_out, exp_dir="/tmp/exp_smol_base_out")
+        self.assertAlmostEqual(float(cmd_out[cmd_out.index("--smol_compaction_min_opacity") + 1]), 0.028)
+        self.assertAlmostEqual(float(cmd_out[cmd_out.index("--smol_log_scale_max") + 1]), 5.0)
+        self.assertAlmostEqual(float(cmd_out[cmd_out.index("--smol_log_scale_max_aspect") + 1]), 8.0)
+        self.assertIn("--smol_scale_xyz_lr_by_extent", cmd_out)
+
+        # Non-profiled dataset keeps default mo=0.028, scale_max=5.0, aspect=8.0
+        rcfg_tnt = resolve_experiment_config(
+            self.bundle, "smol_gs", "tandt", "truck", "smol_base"
+        )
+        self.assertIsNone(rcfg_tnt["scene_config"]["scene_profile"])
+        cmd_tnt = build_train_command(rcfg_tnt, exp_dir="/tmp/exp_smol_tnt")
+        self.assertAlmostEqual(float(cmd_tnt[cmd_tnt.index("--smol_compaction_min_opacity") + 1]), 0.028)
+        self.assertAlmostEqual(float(cmd_tnt[cmd_tnt.index("--smol_log_scale_max") + 1]), 5.0)
+        self.assertAlmostEqual(float(cmd_tnt[cmd_tnt.index("--smol_log_scale_max_aspect") + 1]), 8.0)
+
+    def test_normalize_run_metrics_nozip_smol_gs(self) -> None:
+        ts = datetime.datetime(2026, 12, 10, 3, 0, 0, tzinfo=datetime.timezone.utc)
+        cfg = resolve_experiment_config(self.bundle, "smol_gs", "mipnerf360", "bonsai", "smol_base")
+        exp_id = generate_exp_id(cfg, timestamp=ts)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cmd = build_train_command(cfg, os.path.join(tmpdir, exp_id))
+            paths = prepare_experiment_dir(tmpdir, exp_id, cfg, cmd, mode="dry_run")
+            nozip_path = os.path.join(paths["metrics"], "nozip_rd_eval.json")
+            with open(nozip_path, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "num_gaussians": 472756,
+                        "size_accounting": {"total_bitstream_bytes": 4852810},
+                        "metrics": {
+                            "psnr_f32": 32.952,
+                            "psnr_u8": 32.940,
+                            "ssim_f32": 0.943,
+                            "ssim_u8": 0.942,
+                            "lpips_vgg_norm_true_f32": 0.266,
+                            "lpips_vgg_norm_true_u8": 0.258,
+                            "inria_lpips_vgg_f32": 0.213,
+                            "inria_lpips_vgg_u8": 0.209,
+                            "rendering_fps": 92.5,
+                        },
+                    },
+                    handle,
+                )
+            row = normalize_run_metrics(paths["exp_dir"], method="smol_gs")
+            self.assertIsNone(row["zip_path"])
+            self.assertEqual(row["size_bytes_bitstream"], 4852810)
+            self.assertAlmostEqual(row["size_mb_decimal"], 4.85281)
+            self.assertAlmostEqual(row["psnr_f32"], 32.952)
+            self.assertAlmostEqual(row["inria_lpips_f32"], 0.213)
+            self.assertAlmostEqual(row["lpips_f32"], 0.266)
 
     def test_unique_exp_id_provenance_packaging_and_summarize(self) -> None:
         ts = datetime.datetime(2026, 12, 6, 12, 0, 0, tzinfo=datetime.timezone.utc)

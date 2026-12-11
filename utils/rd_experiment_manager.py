@@ -141,10 +141,12 @@ def resolve_scene_settings(
 
     white_bg = bool(ds["white_background"]) if white_background_override is None else bool(white_background_override)
     source_path = os.path.abspath(os.path.join(REPO_ROOT, str(ds["source_root"]), scene_name))
+    scene_profile = ov.get("scene_profile")
 
     return {
         "dataset": dataset_name,
         "scene": scene_name,
+        "scene_profile": (None if scene_profile is None else str(scene_profile)),
         "tier": int(ds.get("tier", 1)),
         "type": str(ds["type"]),
         "source_path": source_path,
@@ -193,12 +195,18 @@ def resolve_experiment_config(
         white_background_override=white_background_override,
     )
     fixed = dict(m_doc["fixed_params"])
+    scene_profile = scene_cfg.get("scene_profile")
+    profile_overrides = (m_doc.get("scene_profile_overrides") or {}).get(scene_profile, {}) if scene_profile else {}
+    if profile_overrides:
+        fixed.update(profile_overrides)
     rp_cfg = dict(rate_points[rate_point])
 
     method_resolved: Dict[str, Any] = {
         "name": str(m_doc["method"]["name"]),
         "representation": str(m_doc["method"]["representation"]),
         "fixed_params": fixed,
+        "scene_profile": scene_profile,
+        "scene_profile_overrides": dict(profile_overrides),
         "rate_point": str(rate_point),
         "rate_params": rp_cfg,
     }
@@ -328,6 +336,10 @@ def build_train_command(
         )
         if fixed.get("smol_opacity_reg_mode") is not None:
             cmd.extend(["--smol_opacity_reg_mode", str(fixed["smol_opacity_reg_mode"])])
+        if fixed.get("smol_opacity_use_checkpoint"):
+            cmd.append("--smol_opacity_use_checkpoint")
+        if fixed.get("smol_opacity_chunk_size") is not None and int(fixed["smol_opacity_chunk_size"]) > 0:
+            cmd.extend(["--smol_opacity_chunk_size", str(int(fixed["smol_opacity_chunk_size"]))])
         if fixed.get("smol_grad_clip_norm") is not None and float(fixed["smol_grad_clip_norm"]) > 0.0:
             cmd.extend(["--smol_grad_clip_norm", str(float(fixed["smol_grad_clip_norm"]))])
         if fixed.get("smol_mlp_grad_clip_norm") is not None and float(fixed["smol_mlp_grad_clip_norm"]) > 0.0:
@@ -340,6 +352,55 @@ def build_train_command(
             cmd.extend(["--smol_log_scale_max", str(float(fixed["smol_log_scale_max"]))])
         if fixed.get("smol_log_scale_max_aspect") is not None and float(fixed["smol_log_scale_max_aspect"]) > 0.0:
             cmd.extend(["--smol_log_scale_max_aspect", str(float(fixed["smol_log_scale_max_aspect"]))])
+
+        def _opt(key: str) -> Any:
+            return rp[key] if key in rp else fixed.get(key)
+
+        compaction_prune_interval = _opt("smol_compaction_prune_interval")
+        if compaction_prune_interval is not None and int(compaction_prune_interval) > 0:
+            cmd.extend(["--smol_compaction_prune_interval", str(int(compaction_prune_interval))])
+        opacity_avg_mode = _opt("smol_opacity_avg_mode")
+        if opacity_avg_mode is not None:
+            cmd.extend(["--smol_opacity_avg_mode", str(opacity_avg_mode)])
+        compaction_min_opacity = _opt("smol_compaction_min_opacity")
+        if compaction_min_opacity is not None:
+            cmd.extend(["--smol_compaction_min_opacity", str(float(compaction_min_opacity))])
+        rate_loss_norm_mode = _opt("smol_rate_loss_norm_mode")
+        if rate_loss_norm_mode is not None:
+            cmd.extend(["--smol_rate_loss_norm_mode", str(rate_loss_norm_mode)])
+        feature_nll_start_step = _opt("smol_feature_nll_start_step")
+        if feature_nll_start_step is not None:
+            cmd.extend(["--smol_feature_nll_start_step", str(int(feature_nll_start_step))])
+        q_base_feature = _opt("smol_q_base_feature")
+        if q_base_feature is not None:
+            cmd.extend(["--smol_q_base_feature", str(float(q_base_feature))])
+        q_base_scaling = _opt("smol_q_base_scaling")
+        if q_base_scaling is not None:
+            cmd.extend(["--smol_q_base_scaling", str(float(q_base_scaling))])
+        aabb_update_mode = _opt("smol_aabb_update_mode")
+        if aabb_update_mode is not None:
+            cmd.extend(["--smol_aabb_update_mode", str(aabb_update_mode)])
+        aabb_oob_policy = _opt("smol_aabb_oob_policy")
+        if aabb_oob_policy is not None:
+            cmd.extend(["--smol_aabb_oob_policy", str(aabb_oob_policy)])
+        if _opt("smol_octree_input_centered"):
+            cmd.append("--smol_octree_input_centered")
+        mlp_oct_bias_init = _opt("smol_mlp_oct_bias_init")
+        if mlp_oct_bias_init is not None:
+            cmd.extend(["--smol_mlp_oct_bias_init", str(float(mlp_oct_bias_init))])
+        mlp_oct_activation = _opt("smol_mlp_oct_activation")
+        if mlp_oct_activation is not None:
+            cmd.extend(["--smol_mlp_oct_activation", str(mlp_oct_activation)])
+        mlp_oct_leaky_slope = _opt("smol_mlp_oct_leaky_slope")
+        if mlp_oct_leaky_slope is not None:
+            cmd.extend(["--smol_mlp_oct_leaky_slope", str(float(mlp_oct_leaky_slope))])
+        if _opt("smol_scale_xyz_lr_by_extent"):
+            cmd.append("--smol_scale_xyz_lr_by_extent")
+        densify_grad_threshold = _opt("densify_grad_threshold")
+        if densify_grad_threshold is not None:
+            cmd.extend(["--densify_grad_threshold", str(float(densify_grad_threshold))])
+        if _opt("smol_no_export_zip"):
+            cmd.append("--smol_no_export_zip")
         if mc.get("start_checkpoint"):
             cmd.extend(["--start_checkpoint", str(mc["start_checkpoint"])])
 
@@ -561,39 +622,76 @@ def normalize_run_metrics(exp_dir: str, method: Optional[str] = None) -> Dict[st
 
     if resolved_method == "smol_gs":
         rd_sum_path = os.path.join(abs_exp, "rd_summary.json")
-        if not os.path.isfile(rd_sum_path):
-            raise FileNotFoundError(f"Missing Smol-GS rd_summary.json in {abs_exp}")
-        with open(rd_sum_path, "r", encoding="utf-8") as handle:
-            rd_sum = json.load(handle)
-        sb = rd_sum["size_breakdown"]
-        ev = rd_sum.get("isolated_eval") or {}
-        png_ev = ev.get("png_uint8_metrics") or {}
-        zip_bytes = int(sb["final_zip"]["bytes"])
-        uncomp_bytes = int(sb["components_uncompressed"]["uncompressed_package_total"]["bytes"])
-        row: Dict[str, Any] = {
-            "exp_id": exp_id,
-            "method": "smol_gs",
-            "dataset": sc.get("dataset"),
-            "scene": sc.get("scene"),
-            "rate_point": mc.get("rate_point"),
-            "seed": resolved_cfg.get("seed", 0),
-            "resolution": sc.get("resolution"),
-            "images": sc.get("images"),
-            "white_background": sc.get("white_background"),
-            "num_gaussians": int(rd_sum["num_gaussians"]),
-            "size_bytes_final_zip": zip_bytes,
-            "size_bytes_uncompressed": uncomp_bytes,
-            "size_mb_decimal": float(zip_bytes) / 1e6,
-            "size_mib": float(zip_bytes) / float(1024 * 1024),
-            "psnr_f32": ev.get("psnr"),
-            "ssim_f32": ev.get("ssim"),
-            "lpips_f32": ev.get("lpips"),
-            "psnr_png_u8": png_ev.get("psnr"),
-            "ssim_png_u8": png_ev.get("ssim"),
-            "lpips_png_u8": png_ev.get("lpips"),
-            "rendering_fps": ev.get("rendering_fps"),
-            "zip_path": rd_sum.get("zip_path"),
-        }
+        nozip_eval_path = os.path.join(abs_exp, "metrics", "nozip_rd_eval.json")
+        if os.path.isfile(rd_sum_path):
+            with open(rd_sum_path, "r", encoding="utf-8") as handle:
+                rd_sum = json.load(handle)
+            sb = rd_sum["size_breakdown"]
+            ev = rd_sum.get("isolated_eval") or {}
+            png_ev = ev.get("png_uint8_metrics") or {}
+            zip_bytes = int(sb["final_zip"]["bytes"])
+            uncomp_bytes = int(sb["components_uncompressed"]["uncompressed_package_total"]["bytes"])
+            row: Dict[str, Any] = {
+                "exp_id": exp_id,
+                "method": "smol_gs",
+                "dataset": sc.get("dataset"),
+                "scene": sc.get("scene"),
+                "rate_point": mc.get("rate_point"),
+                "seed": resolved_cfg.get("seed", 0),
+                "resolution": sc.get("resolution"),
+                "images": sc.get("images"),
+                "white_background": sc.get("white_background"),
+                "num_gaussians": int(rd_sum["num_gaussians"]),
+                "size_bytes_final_zip": zip_bytes,
+                "size_bytes_uncompressed": uncomp_bytes,
+                "size_mb_decimal": float(zip_bytes) / 1e6,
+                "size_mib": float(zip_bytes) / float(1024 * 1024),
+                "psnr_f32": ev.get("psnr"),
+                "ssim_f32": ev.get("ssim"),
+                "lpips_f32": ev.get("lpips"),
+                "psnr_png_u8": png_ev.get("psnr"),
+                "ssim_png_u8": png_ev.get("ssim"),
+                "lpips_png_u8": png_ev.get("lpips"),
+                "rendering_fps": ev.get("rendering_fps"),
+                "zip_path": rd_sum.get("zip_path"),
+            }
+        elif os.path.isfile(nozip_eval_path):
+            with open(nozip_eval_path, "r", encoding="utf-8") as handle:
+                nz = json.load(handle)
+            sa = nz["size_accounting"]
+            em = nz["metrics"]
+            bitstream_bytes = int(sa["total_bitstream_bytes"])
+            row = {
+                "exp_id": exp_id,
+                "method": "smol_gs",
+                "dataset": sc.get("dataset"),
+                "scene": sc.get("scene"),
+                "rate_point": mc.get("rate_point"),
+                "seed": resolved_cfg.get("seed", 0),
+                "resolution": sc.get("resolution"),
+                "images": sc.get("images"),
+                "white_background": sc.get("white_background"),
+                "num_gaussians": int(nz["num_gaussians"]),
+                "size_bytes_final_zip": None,
+                "size_bytes_bitstream": bitstream_bytes,
+                "size_bytes_uncompressed": bitstream_bytes,
+                "size_mb_decimal": float(bitstream_bytes) / 1e6,
+                "size_mib": float(bitstream_bytes) / float(1024 * 1024),
+                "psnr_f32": em.get("psnr_f32"),
+                "ssim_f32": em.get("ssim_f32"),
+                "lpips_f32": em.get("lpips_vgg_norm_true_f32"),
+                "inria_lpips_f32": em.get("inria_lpips_vgg_f32"),
+                "psnr_png_u8": em.get("psnr_u8"),
+                "ssim_png_u8": em.get("ssim_u8"),
+                "lpips_png_u8": em.get("lpips_vgg_norm_true_u8"),
+                "inria_lpips_png_u8": em.get("inria_lpips_vgg_u8"),
+                "rendering_fps": em.get("rendering_fps"),
+                "zip_path": None,
+            }
+        else:
+            raise FileNotFoundError(
+                f"Missing Smol-GS rd_summary.json or metrics/nozip_rd_eval.json in {abs_exp}"
+            )
     else:
         res_path = os.path.join(abs_exp, "results.json")
         if not os.path.isfile(res_path):
@@ -661,7 +759,7 @@ def summarize_experiments(
             str(r.get("dataset") or ""),
             str(r.get("scene") or ""),
             str(r.get("method") or ""),
-            int(r.get("size_bytes_final_zip") or 0),
+            int(r.get("size_bytes_final_zip") or r.get("size_bytes_bitstream") or r.get("size_bytes_uncompressed") or 0),
         )
     )
 

@@ -182,6 +182,9 @@ def deserialize_decoder_mlps(
         mlp_num_layers=int(cfg["mlp_num_layers"]),
         view_eps=float(cfg.get("view_eps", 1e-6)),
         quat_eps=float(cfg.get("quat_eps", 1e-8)),
+        octree_input_centered=bool(cfg.get("octree_input_centered", False)),
+        mlp_oct_activation=str(cfg.get("mlp_oct_activation", "relu")),
+        mlp_oct_leaky_slope=float(cfg.get("mlp_oct_leaky_slope", 0.01)),
     ).to(device=target_dev, dtype=torch.float32)
 
     state_f32 = {
@@ -682,6 +685,9 @@ def build_inference_smol_model_from_decoded(
         mlp_num_layers=int(cfg["mlp_num_layers"]),
         positional_encoding=positional_encoding,
         aabb_update_mode="frozen",
+        octree_input_centered=bool(cfg.get("octree_input_centered", False)),
+        mlp_oct_activation=str(cfg.get("mlp_oct_activation", "relu")),
+        mlp_oct_leaky_slope=float(cfg.get("mlp_oct_leaky_slope", 0.01)),
         device=str(target_dev),
     )
     model._xyz = torch.nn.Parameter(
