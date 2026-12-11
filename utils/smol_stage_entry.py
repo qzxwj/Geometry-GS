@@ -8,6 +8,7 @@ Supports:
 
 from __future__ import annotations
 
+import copy
 import gc
 import json
 import math
@@ -320,6 +321,7 @@ def build_stage123_model(
     seed: int,
     opacity_chunk_size: int,
     mlp_oct_bias_init: Optional[float] = None,
+    canonicalize_at_step: Optional[int] = None,
 ) -> tuple:
     """Create an empty Smol model and return it with the resolved positional encoding."""
     if opacity_chunk_size < 1:
@@ -334,6 +336,15 @@ def build_stage123_model(
     mlp_oct_leaky_slope = float(getattr(dataset, "smol_mlp_oct_leaky_slope", 0.01))
     use_mlp_scaling = bool(getattr(dataset, "smol_use_mlp_scaling", True))
     scale_param_mode = str(getattr(dataset, "smol_scale_param_mode", "unordered_log"))
+    init_scale_param_mode = (
+        "unordered_log"
+        if (
+            scale_param_mode == "canonical_ordered"
+            and canonicalize_at_step is not None
+            and int(canonicalize_at_step) > 0
+        )
+        else scale_param_mode
+    )
 
     random.seed(seed)
     np.random.seed(seed)
@@ -359,7 +370,7 @@ def build_stage123_model(
         mlp_oct_activation=mlp_oct_activation,
         mlp_oct_leaky_slope=mlp_oct_leaky_slope,
         use_mlp_scaling=use_mlp_scaling,
-        scale_param_mode=scale_param_mode,
+        scale_param_mode=init_scale_param_mode,
         device="cuda",
     )
     return model, positional_encoding
@@ -388,6 +399,12 @@ def _trainer_config(
     compaction_prune_interval: Optional[int] = None,
     opacity_avg_mode: str = "visible",
     compaction_min_opacity: Optional[float] = None,
+    canonicalize_at_step: Optional[int] = None,
+    canonicalize_distill_steps: int = 800,
+    canonicalize_rotation_mode: str = "canonical_qw_max",
+    scale_order_lambda: float = 0.0,
+    scale_order_start_step: int = 500,
+    scale_order_ramp_steps: int = 2000,
 ) -> SmolTrainerConfig:
     radius = float(scene_radius)
     if not math.isfinite(radius) or radius <= 0.0:
@@ -446,6 +463,16 @@ def _trainer_config(
         grad_spike_skip_norm=float(grad_spike_skip_norm),
         compaction_opacity_avg_mode=compaction_avg_mode,
         compaction_opacity_threshold=compaction_min_opacity,
+        canonicalize_at_step=(
+            None
+            if (canonicalize_at_step is None or int(canonicalize_at_step) <= 0)
+            else int(canonicalize_at_step)
+        ),
+        canonicalize_distill_steps=int(canonicalize_distill_steps),
+        canonicalize_rotation_mode=str(canonicalize_rotation_mode),
+        scale_order_lambda=float(scale_order_lambda),
+        scale_order_start_step=int(scale_order_start_step),
+        scale_order_ramp_steps=int(scale_order_ramp_steps),
     )
 
 
@@ -590,6 +617,17 @@ def run_smol_stage_training(
     override_lr_on_resume = bool(getattr(cli_args, "smol_override_lr_on_resume", False))
     raw_cmo = getattr(cli_args, "smol_compaction_min_opacity", None)
     compaction_min_opacity = None if raw_cmo is None else float(raw_cmo)
+    raw_canon_step = getattr(cli_args, "smol_canonicalize_at_step", 0)
+    canonicalize_at_step = (
+        None if (raw_canon_step is None or int(raw_canon_step) <= 0) else int(raw_canon_step)
+    )
+    canonicalize_distill_steps = int(getattr(cli_args, "smol_canonicalize_distill_steps", 800))
+    canonicalize_rotation_mode = str(
+        getattr(cli_args, "smol_canonicalize_rotation_mode", "canonical_qw_max")
+    )
+    scale_order_lambda = float(getattr(cli_args, "smol_scale_order_lambda", 0.0))
+    scale_order_start_step = int(getattr(cli_args, "smol_scale_order_start_step", 500))
+    scale_order_ramp_steps = int(getattr(cli_args, "smol_scale_order_ramp_steps", 2000))
     if log_interval < 1:
         raise ValueError(f"smol_log_interval must be >= 1, got {log_interval}.")
     if ckpt_interval < 0:
@@ -641,6 +679,12 @@ def run_smol_stage_training(
         compaction_prune_interval=compaction_prune_interval,
         opacity_avg_mode=opacity_avg_mode,
         compaction_min_opacity=compaction_min_opacity,
+        canonicalize_at_step=canonicalize_at_step,
+        canonicalize_distill_steps=canonicalize_distill_steps,
+        canonicalize_rotation_mode=canonicalize_rotation_mode,
+        scale_order_lambda=scale_order_lambda,
+        scale_order_start_step=scale_order_start_step,
+        scale_order_ramp_steps=scale_order_ramp_steps,
     )
     assert_smol_target_steps(target_steps, config.schedule)
     enable_full_compression = target_steps > int(config.schedule.compaction_end)
@@ -732,6 +776,7 @@ def run_smol_stage_training(
         seed=seed,
         opacity_chunk_size=opacity_chunk,
         mlp_oct_bias_init=mlp_oct_bias_init,
+        canonicalize_at_step=canonicalize_at_step,
     )
     init_generator = torch.Generator(device="cuda").manual_seed(seed + 42)
     model.create_from_pcd(
@@ -784,10 +829,22 @@ def run_smol_stage_training(
             )
             if os.path.abspath(prior_manifest.get("model_path", "")) == os.path.abspath(model_path):
                 prior_elapsed = float(prior_manifest.get("elapsed_sec", 0.0))
+        fresh_compression_cfg = (
+            copy.deepcopy(compression_hooks.config) if compression_hooks is not None else None
+        )
         restored = trainer.load_checkpoint(
             resumed_from,
             override_lambda_q=(lambda_q if enable_full_compression else None),
         )
+        # Preserve CLI Stage 4-5 compression hook config when resuming before Stage 4 has started.
+        if (
+            compression_hooks is not None
+            and fresh_compression_cfg is not None
+            and restored <= int(trainer.scheduler.config.compaction_end)
+            and trainer.model.entropy_context is None
+        ):
+            compression_hooks.config = fresh_compression_cfg
+            trainer.scheduler.compression_hooks = compression_hooks
         sched_patch: Dict[str, Any] = {}
         if compaction_prune_interval is not None:
             sched_patch["compaction_prune_interval"] = int(compaction_prune_interval)
@@ -981,6 +1038,23 @@ def run_smol_stage_training(
                 record = _json_ready_log(entry, test_psnr=test_psnr_val)
                 assert log_handle is not None
                 log_handle.write(json.dumps(record, sort_keys=True) + "\n")
+            canon_evt = entry.get("canonicalization_event")
+            if isinstance(canon_evt, dict) and canon_evt.get("applied"):
+                logger.info(
+                    "step %d/%d [CANONICALIZE] mode=%s N=%d permuted=%.1f%% old_rot_norm=%.2f "
+                    "post_qw_max=%.1f%% cov_loss=%.5f col_loss=%.5f opa_loss=%.5f elapsed=%.1fs",
+                    step,
+                    target_steps,
+                    canon_evt.get("rotation_mode"),
+                    int(canon_evt.get("num_gaussians", 0)),
+                    float(canon_evt.get("pct_permuted", 0.0)),
+                    float(canon_evt.get("old_rot_out_norm", 0.0)),
+                    float(canon_evt.get("pct_post_qw_max", 0.0)),
+                    float(canon_evt.get("final_cov_loss", 0.0)),
+                    float(canon_evt.get("final_color_loss", 0.0)),
+                    float(canon_evt.get("final_opacity_loss", 0.0)),
+                    float(canon_evt.get("elapsed_sec", 0.0)),
+                )
             should_log = (
                 "total_loss" in losses
                 and (
@@ -1057,6 +1131,9 @@ def run_smol_stage_training(
             "mlp_oct_leaky_slope": float(model.mlp_oct_leaky_slope),
             "use_mlp_scaling": bool(model.use_mlp_scaling),
             "scale_param_mode": str(model.scale_param_mode),
+            "canonicalize_at_step": canonicalize_at_step,
+            "canonicalize_distill_steps": int(canonicalize_distill_steps),
+            "canonicalize_rotation_mode": str(canonicalize_rotation_mode),
             "scale_step_mode": str(scale_step_mode),
             "compaction_prune_interval": trainer.scheduler.config.compaction_prune_interval,
             "opacity_avg_mode": opacity_avg_mode,
@@ -1243,10 +1320,18 @@ def _check_resume_manifest(
     if "scale_param_mode" in manifest and str(manifest["scale_param_mode"]) != str(
         getattr(dataset, "smol_scale_param_mode", "unordered_log")
     ):
-        raise ValueError(
-            f"Resume scale_param_mode mismatch: {manifest['scale_param_mode']} vs "
-            f"{getattr(dataset, 'smol_scale_param_mode', 'unordered_log')}."
+        deferred_canon = (
+            config is not None
+            and config.canonicalize_at_step is not None
+            and int(config.canonicalize_at_step) > 0
+            and str(manifest["scale_param_mode"]) == "unordered_log"
+            and str(getattr(dataset, "smol_scale_param_mode", "unordered_log")) == "canonical_ordered"
         )
+        if not deferred_canon:
+            raise ValueError(
+                f"Resume scale_param_mode mismatch: {manifest['scale_param_mode']} vs "
+                f"{getattr(dataset, 'smol_scale_param_mode', 'unordered_log')}."
+            )
     if config is not None:
         if "use_prefilter" in manifest and bool(manifest["use_prefilter"]) != bool(config.use_prefilter):
             raise ValueError(

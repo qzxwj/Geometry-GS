@@ -726,6 +726,46 @@ if __name__ == "__main__":
         default=None,
         help="Optional Stage 3 compaction-only opacity pruning threshold override (default keeps --min_opacity).",
     )
+    parser.add_argument(
+        "--smol_canonicalize_at_step",
+        type=int,
+        default=0,
+        help=(
+            "Optional step (>0, e.g. 18000) to perform one-shot Sigma-invariant joint scale+rotation "
+            "canonicalization from unordered_log to canonical_ordered via pure-MLP distillation."
+        ),
+    )
+    parser.add_argument(
+        "--smol_canonicalize_distill_steps",
+        type=int,
+        default=800,
+        help="Number of pure-MLP covariance-weighted distillation steps during joint canonicalization.",
+    )
+    parser.add_argument(
+        "--smol_canonicalize_rotation_mode",
+        type=str,
+        default="canonical_qw_max",
+        choices=["canonical_qw_max", "min_angle"],
+        help="Quaternion compensation domain during joint canonicalization (default: 48-fold canonical_qw_max).",
+    )
+    parser.add_argument(
+        "--smol_scale_order_lambda",
+        type=float,
+        default=0.0,
+        help="Smooth soft scale ordering loss weight (sum of ReLU(u1-u0)^2 + ReLU(u2-u1)^2) for unordered_log.",
+    )
+    parser.add_argument(
+        "--smol_scale_order_start_step",
+        type=int,
+        default=500,
+        help="Global step at which soft scale ordering regularization activates.",
+    )
+    parser.add_argument(
+        "--smol_scale_order_ramp_steps",
+        type=int,
+        default=2000,
+        help="Linear warmup steps for soft scale ordering regularization.",
+    )
     args = parser.parse_args(sys.argv[1:])
     args.save_iterations.append(args.iterations)
 

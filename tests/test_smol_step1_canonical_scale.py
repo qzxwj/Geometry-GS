@@ -245,11 +245,16 @@ class TestSmolStep1CanonicalScale(unittest.TestCase):
             device="cpu",
         )
         model.create_from_pcd(pcd, spatial_lr_scale=1.0)
-        # Initialized as (log r0, 0, 0)
+        # Initialized as (log(0.5*r0), 0, 0), matching baseline's r0 * sigmoid(0) = 0.5 * r0
         self.assertTrue(torch.equal(model._scaling_controller.detach()[:, 1:], torch.zeros(32, 2)))
         phys0 = model.get_scaling_controller.detach()
         self.assertTrue(torch.allclose(phys0[:, 0], phys0[:, 1], atol=1e-6))
         self.assertTrue(torch.allclose(phys0[:, 1], phys0[:, 2], atol=1e-6))
+        base_ref = SmolGaussianModel(positional_encoding="octree", use_mlp_scaling=True, device="cpu")
+        base_ref.create_from_pcd(pcd, spatial_lr_scale=1.0)
+        self.assertTrue(
+            torch.allclose(phys0, 0.5 * base_ref.get_scaling_controller.detach(), rtol=1e-5, atol=1e-6)
+        )
 
         model.training_setup()
         group_names = [g["name"] for g in model.optimizer.param_groups]
@@ -425,10 +430,9 @@ class TestSmolStep1CanonicalScale(unittest.TestCase):
         cmd_in = build_train_command(rcfg_in, exp_dir="/tmp/test_step1_room")
         self.assertIn("--no_smol_use_mlp_scaling", cmd_in)
         self.assertIn("--smol_scale_param_mode", cmd_in)
-        self.assertEqual(cmd_in[cmd_in.index("--smol_scale_param_mode") + 1], "canonical_ordered")
-        self.assertEqual(cmd_in[cmd_in.index("--smol_scale_step_mode") + 1], "dual")
-        self.assertEqual(cmd_in[cmd_in.index("--smol_q_base_s1") + 1], "0.025")
-        self.assertEqual(cmd_in[cmd_in.index("--smol_q_base_delta") + 1], "0.025")
+        self.assertEqual(cmd_in[cmd_in.index("--smol_scale_param_mode") + 1], "unordered_log")
+        self.assertEqual(cmd_in[cmd_in.index("--smol_scale_step_mode") + 1], "shared")
+        self.assertEqual(cmd_in[cmd_in.index("--smol_q_base_scaling") + 1], "0.04")
         self.assertEqual(cmd_in[cmd_in.index("--smol_log_scale_max_aspect") + 1], "6.0")
 
         rcfg_out = resolve_experiment_config(
@@ -654,6 +658,210 @@ class TestSmolStep1CanonicalScale(unittest.TestCase):
             self.assertNotIn("mlp_scaling", mlp_diag)
             for req_mlp in ("mlp_oct", "mlp_opacity", "mlp_color", "mlp_rotation"):
                 self.assertIn(req_mlp, mlp_diag)
+
+    def test_octahedral_sigma_invariance_and_canonical_targets(self) -> None:
+        from utils.smol_adc import quaternion_to_rotation_matrix
+        from utils.smol_canonicalization import (
+            PERM_ORDER,
+            build_octahedral_perm_quaternions,
+            compute_canonical_scale_and_rotation_targets,
+            quat_mul,
+        )
+
+        torch.manual_seed(123)
+        perm_quats, code_to_id = build_octahedral_perm_quaternions()
+        self.assertEqual(tuple(perm_quats.shape), (6, 4, 4))
+        self.assertEqual(tuple(code_to_id.shape), (27,))
+
+        n_pts = 512
+        q_rand = torch.nn.functional.normalize(torch.randn(n_pts, 4), dim=-1)
+        log_s = torch.randn(n_pts, 3) * 1.4
+        s_phys = torch.exp(log_s)
+        rot_orig = quaternion_to_rotation_matrix(q_rand)
+        sigma_orig = rot_orig @ torch.diag_embed(s_phys ** 2) @ rot_orig.transpose(-1, -2)
+
+        s_sorted, perm_idx = torch.sort(log_s, dim=-1, descending=True)
+        pcode = perm_idx[:, 0] * 9 + perm_idx[:, 1] * 3 + perm_idx[:, 2]
+        pid = code_to_id[pcode]
+        for v_idx in range(4):
+            q_new = quat_mul(q_rand, perm_quats[pid, v_idx])
+            rot_new = quaternion_to_rotation_matrix(q_new)
+            sigma_new = rot_new @ torch.diag_embed(torch.exp(s_sorted) ** 2) @ rot_new.transpose(-1, -2)
+            rel_err = (
+                (sigma_new - sigma_orig).abs()
+                / (sigma_orig.abs().amax(dim=(-1, -2), keepdim=True) + 1e-8)
+            ).max().item()
+            self.assertLess(rel_err, 1e-5)
+
+        # Verify both rotation canonicalization modes preserve Sigma and canonical_qw_max enforces qw >= 0.5
+        for rot_mode in ("canonical_qw_max", "min_angle"):
+            out = compute_canonical_scale_and_rotation_targets(
+                raw_log_scales=log_s,
+                ref_quaternions=q_rand,
+                rotation_mode=rot_mode,
+            )
+            canon_raw = out["canonical_scales"]
+            self.assertTrue(bool((canon_raw[:, 1:] >= 0.0).all().item()))
+            canon_phys = activate_quantized_scaling_controller(
+                canon_raw, scale_param_mode="canonical_ordered"
+            )
+            self.assertTrue(bool((canon_phys[:, 0] >= canon_phys[:, 1]).all().item()))
+            self.assertTrue(bool((canon_phys[:, 1] >= canon_phys[:, 2]).all().item()))
+            q_comp_out = quat_mul(q_rand, out["q_comp"])
+            rot_comp = quaternion_to_rotation_matrix(q_comp_out)
+            sigma_comp = rot_comp @ torch.diag_embed(canon_phys ** 2) @ rot_comp.transpose(-1, -2)
+            rel_err = (
+                (sigma_comp - sigma_orig).abs()
+                / (sigma_orig.abs().amax(dim=(-1, -2), keepdim=True) + 1e-8)
+            ).max().item()
+            self.assertLess(rel_err, 1e-5)
+            if rot_mode == "canonical_qw_max":
+                self.assertAlmostEqual(out["pct_ref_qw_max"], 100.0, places=3)
+                self.assertTrue(bool((q_comp_out[:, 0] >= 0.5 - 1e-4).all().item()))
+        self.assertEqual(len(PERM_ORDER), 6)
+
+    def test_canonicalize_model_distillation_and_idempotence(self) -> None:
+        from utils.smol_canonicalization import canonicalize_model_scales_and_rotations
+
+        torch.manual_seed(9)
+        model = SmolGaussianModel(
+            positional_encoding="octree",
+            use_mlp_scaling=False,
+            scale_param_mode="unordered_log",
+            device="cpu",
+        )
+        model.create_from_pcd(_make_pcd(num_pts=32, seed=11), spatial_lr_scale=1.0)
+        model.training_setup()
+        # Give anisotropic unordered scales and artificially inflate mlp_rotation output norm
+        with torch.no_grad():
+            model._scaling_controller.data.copy_(torch.randn(32, 3) * 1.2 - 3.0)
+            rot_lins = [m for m in model.attribute_decoder.mlp_rotation.modules() if isinstance(m, torch.nn.Linear)]
+            rot_lins[-1].weight.data.mul_(100.0)
+        # Seed dummy Adam state to verify stale momentum clearing
+        for g in model.optimizer.param_groups:
+            for p in g["params"]:
+                model.optimizer.state[p] = {"step": torch.tensor(5.0), "exp_avg": torch.ones_like(p)}
+
+        cams = [_make_camera(idx=i, width=32, height=32, device="cpu") for i in range(3)]
+        res = canonicalize_model_scales_and_rotations(
+            model=model,
+            train_cameras=cams,
+            distill_steps=30,
+            batch_size=32,
+            rotation_mode="canonical_qw_max",
+            min_log=-12.0,
+            max_log=3.0,
+            max_log_aspect=6.0,
+            seed=0,
+        )
+        self.assertTrue(res["applied"])
+        self.assertEqual(model.scale_param_mode, "canonical_ordered")
+        self.assertGreater(res["old_rot_out_norm"], 10.0)
+        self.assertGreater(res["cleared_optimizer_states"], 0)
+        self.assertTrue(bool((model._scaling_controller.data[:, 1:] >= 0.0).all().item()))
+        # Stale Adam state for scaling_controller & feature was cleared; xyz stayed untouched
+        self.assertNotIn(model._scaling_controller, model.optimizer.state)
+        self.assertNotIn(model._feature, model.optimizer.state)
+        self.assertIn(model._xyz, model.optimizer.state)
+
+        # Idempotent second call must be a no-op
+        res2 = canonicalize_model_scales_and_rotations(model=model, train_cameras=cams, distill_steps=10)
+        self.assertFalse(res2["applied"])
+        self.assertEqual(res2["reason"], "already_canonical")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for deferred canonicalization trainer test")
+    def test_cuda_deferred_canonicalize_at_step_end_to_end(self) -> None:
+        torch.manual_seed(31)
+        pcd = _make_pcd(num_pts=48, seed=33)
+        cams = [_make_camera(idx=i, width=48, height=48, device="cuda") for i in range(4)]
+        pipe = _default_pipe()
+
+        model = SmolGaussianModel(
+            feat_dim=8,
+            octree_depth=16,
+            positional_encoding="octree",
+            aabb_update_mode="frozen",
+            aabb_oob_policy="clamp",
+            octree_input_centered=True,
+            mlp_oct_activation="leaky_relu",
+            mlp_oct_bias_init=0.1,
+            use_mlp_scaling=False,
+            scale_param_mode="unordered_log",
+            device="cuda",
+        )
+        model.create_from_pcd(
+            pcd,
+            spatial_lr_scale=1.0,
+            generator=torch.Generator(device="cuda").manual_seed(42),
+        )
+        model.training_setup()
+
+        schedule = SmolStageScheduleConfig(
+            warmup_end=2,
+            densification_end=5,
+            compaction_end=8,
+            feature_compression_end=11,
+            coordinate_compression_end=13,
+            densify_interval=2,
+            prune_interval=2,
+            lambda_opacity=3e-7,
+            lambda_q=5e-4,
+        )
+        hooks = SmolCoordinateCompressionHooks(
+            SmolCoordinateCompressionConfig(
+                quant_config=SmolQuantizationConfig(rate_loss_norm_mode="per_element"),
+                entropy_context_config=SmolEntropyContextConfig(
+                    mlp_config=SmolProbabilityMLPConfig(
+                        feat_dim=8,
+                        q_base_feature=0.11,
+                        q_base_scaling=0.025,
+                        scale_step_mode="dual",
+                        q_base_s1=0.025,
+                        q_base_delta=0.06,
+                    ),
+                    lr_start_step=9,
+                ),
+                feature_nll_start_step=9,
+                octree_depth=16,
+                dedup_policy="first",
+                freeze_xyz=True,
+            )
+        )
+        trainer_cfg = SmolTrainerConfig(
+            schedule=schedule,
+            use_prefilter=True,
+            seed=7,
+            log_scale_min=-12.0,
+            log_scale_max=3.0,
+            log_scale_max_aspect=6.0,
+            grad_clip_norm=2.0,
+            skip_nonfinite_grad=True,
+            canonicalize_at_step=7,
+            canonicalize_distill_steps=20,
+            canonicalize_rotation_mode="canonical_qw_max",
+        )
+        trainer = SmolStageTrainer(model, cams, pipe, config=trainer_cfg, compression_hooks=hooks)
+
+        logs_pre = trainer.train_until(6)
+        self.assertEqual(model.scale_param_mode, "unordered_log")
+        self.assertIsNone(logs_pre[-1]["canonicalization_event"])
+
+        logs_switch = trainer.train_until(8)
+        self.assertEqual(model.scale_param_mode, "canonical_ordered")
+        self.assertIsNotNone(logs_switch[0]["canonicalization_event"])
+        self.assertTrue(logs_switch[0]["canonicalization_event"]["applied"])
+        self.assertIsNone(logs_switch[1]["canonicalization_event"])
+
+        # Complete Stage 4-5 & verify canonical .zip roundtrip
+        trainer.train_until(13)
+        self.assertEqual(model.scale_param_mode, "canonical_ordered")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = os.path.join(tmpdir, "deferred_step1.zip")
+            enc_out = export_smol_package(model=model, zip_path=zip_path, mlp_dtype="float16")
+            self.assertEqual(enc_out["manifest"]["scale_param_mode"], "canonical_ordered")
+            self.assertTrue(bool((enc_out["scaling_symbols"][:, 1:] >= 0).all().item()))
+            dec_out = decode_smol_package(zip_path=zip_path, device="cuda", verify_integrity=True)
+            self.assertEqual(dec_out["model"].scale_param_mode, "canonical_ordered")
 
 
 if __name__ == "__main__":

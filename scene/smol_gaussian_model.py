@@ -532,7 +532,12 @@ class SmolGaussianModel(nn.Module):
         num_pts = fused_points.shape[0]
 
         dist2 = self._compute_initial_dist2(fused_points)
-        log_r0 = self.scaling_inverse_activation(torch.sqrt(dist2)).unsqueeze(-1)
+        init_radius = torch.sqrt(dist2)
+        if not self.use_mlp_scaling:
+            # Match Smol-GS baseline's initial rendered physical radius r0 * sigmoid(0) = 0.5 * r0
+            # when MLP_s is removed, preserving Stage 2 densification dynamics across scenes.
+            init_radius = 0.5 * init_radius
+        log_r0 = self.scaling_inverse_activation(init_radius).unsqueeze(-1)
         if self.scale_param_mode == "canonical_ordered":
             zeros_delta = torch.zeros((num_pts, 2), dtype=torch.float32, device=self.device)
             scale_ctrl = torch.cat([log_r0, zeros_delta], dim=-1)

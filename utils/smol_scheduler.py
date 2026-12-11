@@ -28,6 +28,10 @@ from utils.smol_adc import (
     densify_gaussians,
     prune_gaussians_by_criteria,
 )
+from utils.smol_canonicalization import (
+    SUPPORTED_ROTATION_CANON_MODES,
+    canonicalize_model_scales_and_rotations,
+)
 from utils.system_utils import mkdir_p
 
 
@@ -660,8 +664,39 @@ class SmolTrainerConfig:
     grad_spike_skip_norm: float = 0.0
     compaction_opacity_avg_mode: Optional[str] = None
     compaction_opacity_threshold: Optional[float] = None
+    canonicalize_at_step: Optional[int] = None
+    canonicalize_distill_steps: int = 800
+    canonicalize_rotation_mode: str = "canonical_qw_max"
+    scale_order_lambda: float = 0.0
+    scale_order_start_step: int = 500
+    scale_order_ramp_steps: int = 2000
 
     def __post_init__(self) -> None:
+        if not math.isfinite(float(self.scale_order_lambda)) or float(self.scale_order_lambda) < 0.0:
+            raise ValueError(
+                f"scale_order_lambda must be finite and >= 0.0, got {self.scale_order_lambda}."
+            )
+        if int(self.scale_order_start_step) < 0:
+            raise ValueError(
+                f"scale_order_start_step must be >= 0, got {self.scale_order_start_step}."
+            )
+        if int(self.scale_order_ramp_steps) < 0:
+            raise ValueError(
+                f"scale_order_ramp_steps must be >= 0, got {self.scale_order_ramp_steps}."
+            )
+        if self.canonicalize_at_step is not None and int(self.canonicalize_at_step) < 0:
+            raise ValueError(
+                f"canonicalize_at_step must be None or >= 0, got {self.canonicalize_at_step}."
+            )
+        if int(self.canonicalize_distill_steps) < 0:
+            raise ValueError(
+                f"canonicalize_distill_steps must be >= 0, got {self.canonicalize_distill_steps}."
+            )
+        if str(self.canonicalize_rotation_mode) not in SUPPORTED_ROTATION_CANON_MODES:
+            raise ValueError(
+                f"Unsupported canonicalize_rotation_mode {self.canonicalize_rotation_mode!r}; "
+                f"expected one of {SUPPORTED_ROTATION_CANON_MODES}."
+            )
         if self.compaction_opacity_avg_mode is not None and self.compaction_opacity_avg_mode not in (
             "visible",
             "window_steps",
@@ -981,6 +1016,32 @@ class SmolStageTrainer:
             else:
                 total_loss = loss_dict["total_loss"]
 
+            # Smooth soft ordering regularizer on direct (log s1, log s2, log s3), restricted to
+            # currently visible Gaussians so dL_order always co-acts with dL_render (allowing MLP_r
+            # to co-rotate smoothly instead of blindly squashing invisible ellipsoids).
+            if (
+                float(cfg.scale_order_lambda) > 0.0
+                and getattr(self.model, "scale_param_mode", "unordered_log") == "unordered_log"
+                and step_idx >= int(cfg.scale_order_start_step)
+            ):
+                ramp = int(cfg.scale_order_ramp_steps)
+                if ramp > 0:
+                    frac = min(1.0, float(step_idx - int(cfg.scale_order_start_step) + 1) / float(ramp))
+                else:
+                    frac = 1.0
+                eff_order_lambda = float(cfg.scale_order_lambda) * frac
+                r2a = render_pkg.get("rendered_to_abstract_idx")
+                vfilt = render_pkg.get("visibility_filter")
+                if r2a is not None and vfilt is not None and bool(vfilt.any().item()):
+                    vis_idx = r2a.detach()[vfilt.detach()].to(
+                        device=self.model._scaling_controller.device, dtype=torch.long
+                    )
+                    raw_u = self.model._scaling_controller[vis_idx]
+                    v12 = torch.relu(raw_u[:, 1] - raw_u[:, 0])
+                    v23 = torch.relu(raw_u[:, 2] - raw_u[:, 1])
+                    order_loss = eff_order_lambda * (v12.square().sum() + v23.square().sum())
+                    total_loss = total_loss + order_loss
+
             # F. Backward pass.
             total_loss.backward()
 
@@ -1282,6 +1343,25 @@ class SmolStageTrainer:
                 reset_window=True,
             )
 
+        # J2. Optional deferred Sigma-invariant joint scale + rotation canonicalization.
+        canonicalization_event: Optional[Dict[str, Any]] = None
+        if (
+            cfg.canonicalize_at_step is not None
+            and int(cfg.canonicalize_at_step) > 0
+            and int(completed_step) == int(cfg.canonicalize_at_step)
+            and getattr(self.model, "scale_param_mode", "unordered_log") != "canonical_ordered"
+        ):
+            canonicalization_event = canonicalize_model_scales_and_rotations(
+                model=self.model,
+                train_cameras=self.train_cameras,
+                distill_steps=int(cfg.canonicalize_distill_steps),
+                rotation_mode=str(cfg.canonicalize_rotation_mode),
+                min_log=float(cfg.log_scale_min),
+                max_log=float(cfg.log_scale_max),
+                max_log_aspect=float(cfg.log_scale_max_aspect),
+                seed=int(cfg.seed),
+            )
+
         # K. Geometry cache version & metadata snapshot.
         geom_version = int(self.model.geometry_cache_version)
         full_iter_time_ms = float((time.perf_counter() - t_iter0) * 1000.0)
@@ -1325,6 +1405,7 @@ class SmolStageTrainer:
                 "collect_visibility": bool(decision.collect_visibility),
             },
             "adc_event": adc_event_summary,
+            "canonicalization_event": canonicalization_event,
             "camera_index": int(cam_idx),
             "clamped_log_scales": int(n_clamped_scales),
             "skipped_nonfinite_grad": bool(skipped_nonfinite_grad),

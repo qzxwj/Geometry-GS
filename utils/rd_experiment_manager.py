@@ -397,6 +397,24 @@ def build_train_command(
         q_base_delta = _opt("smol_q_base_delta")
         if q_base_delta is not None:
             cmd.extend(["--smol_q_base_delta", str(float(q_base_delta))])
+        canon_step = _opt("smol_canonicalize_at_step")
+        if canon_step is not None and int(canon_step) > 0:
+            cmd.extend(["--smol_canonicalize_at_step", str(int(canon_step))])
+        canon_distill = _opt("smol_canonicalize_distill_steps")
+        if canon_distill is not None:
+            cmd.extend(["--smol_canonicalize_distill_steps", str(int(canon_distill))])
+        canon_rot_mode = _opt("smol_canonicalize_rotation_mode")
+        if canon_rot_mode is not None:
+            cmd.extend(["--smol_canonicalize_rotation_mode", str(canon_rot_mode)])
+        scale_order_lambda = _opt("smol_scale_order_lambda")
+        if scale_order_lambda is not None and float(scale_order_lambda) > 0.0:
+            cmd.extend(["--smol_scale_order_lambda", str(float(scale_order_lambda))])
+        scale_order_start = _opt("smol_scale_order_start_step")
+        if scale_order_start is not None:
+            cmd.extend(["--smol_scale_order_start_step", str(int(scale_order_start))])
+        scale_order_ramp = _opt("smol_scale_order_ramp_steps")
+        if scale_order_ramp is not None:
+            cmd.extend(["--smol_scale_order_ramp_steps", str(int(scale_order_ramp))])
         aabb_update_mode = _opt("smol_aabb_update_mode")
         if aabb_update_mode is not None:
             cmd.extend(["--smol_aabb_update_mode", str(aabb_update_mode)])
