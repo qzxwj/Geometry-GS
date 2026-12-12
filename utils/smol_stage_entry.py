@@ -33,6 +33,7 @@ from utils.smol_adc import (
     SmolPruningConfig,
     resolve_invisible_steps_threshold,
 )
+from utils.smol_depth_compactness import SmolDepthCompactnessConfig
 from utils.smol_scheduler import (
     SmolCameraSampler,
     SmolStageScheduleConfig,
@@ -223,6 +224,9 @@ def _json_ready_log(
         "rate_f": losses.get("rate_f"),
         "rate_s": losses.get("rate_s"),
         "weighted_rate_loss": losses.get("weighted_rate_loss"),
+        "depth_var_loss": losses.get("depth_var_loss"),
+        "weighted_depth_var_loss": losses.get("weighted_depth_var_loss"),
+        "depth_rel_sigma_p50": losses.get("depth_rel_sigma_p50"),
         "train_psnr": losses.get("train_psnr"),
         "test_psnr": test_psnr,
         "learning_rate_xyz": float(entry["learning_rates"]["xyz"]),
@@ -390,6 +394,9 @@ def _trainer_config(
     lambda_opacity: float = 3e-7,
     opacity_detach_shared_mlps: bool = False,
     opacity_reg_mode: str = "full",
+    opacity_reg_penalty: str = "l1",
+    opacity_reg_cap_tau: float = 0.20,
+    depth_compact_config: Optional[SmolDepthCompactnessConfig] = None,
     grad_clip_norm: float = 0.0,
     mlp_grad_clip_norm: float = 0.0,
     skip_nonfinite_grad: bool = False,
@@ -448,6 +455,13 @@ def _trainer_config(
             use_checkpoint=bool(opacity_use_checkpoint),
             mode=str(opacity_reg_mode),
             detach_shared_mlps=bool(opacity_detach_shared_mlps),
+            penalty=str(opacity_reg_penalty),
+            cap_tau=float(opacity_reg_cap_tau),
+        ),
+        depth_compact=(
+            depth_compact_config
+            if depth_compact_config is not None
+            else SmolDepthCompactnessConfig()
         ),
         use_prefilter=bool(use_prefilter),
         grad_space="viewspace",
@@ -581,6 +595,17 @@ def run_smol_stage_training(
     opacity_ckpt = bool(cli_args.smol_opacity_use_checkpoint)
     opacity_reg_mode = str(getattr(cli_args, "smol_opacity_reg_mode", "full"))
     opacity_detach_shared = bool(getattr(cli_args, "smol_opacity_reg_detach_shared_mlps", False))
+    opacity_reg_penalty = str(getattr(cli_args, "smol_opacity_reg_penalty", "l1"))
+    opacity_reg_cap_tau = float(getattr(cli_args, "smol_opacity_reg_cap_tau", 0.20))
+    depth_compact_config = SmolDepthCompactnessConfig(
+        lambda_depth_var=float(getattr(cli_args, "smol_depth_var_lambda", 0.0)),
+        start_step=int(getattr(cli_args, "smol_depth_var_start_step", 15000)),
+        end_step=int(getattr(cli_args, "smol_depth_var_end_step", 30000)),
+        ramp_steps=int(getattr(cli_args, "smol_depth_var_ramp_steps", 500)),
+        eps_rel=float(getattr(cli_args, "smol_depth_var_eps_rel", 0.05)),
+        alpha_min=float(getattr(cli_args, "smol_depth_var_alpha_min", 0.90)),
+        edge_sigma=float(getattr(cli_args, "smol_depth_var_edge_sigma", 0.10)),
+    )
     grad_clip_norm = float(getattr(cli_args, "smol_grad_clip_norm", 0.0))
     mlp_grad_clip_norm = float(getattr(cli_args, "smol_mlp_grad_clip_norm", 0.0))
     skip_nonfinite_grad = bool(getattr(cli_args, "smol_skip_nonfinite_grad", False))
@@ -670,6 +695,9 @@ def run_smol_stage_training(
         lambda_opacity=lambda_opacity,
         opacity_detach_shared_mlps=opacity_detach_shared,
         opacity_reg_mode=opacity_reg_mode,
+        opacity_reg_penalty=opacity_reg_penalty,
+        opacity_reg_cap_tau=opacity_reg_cap_tau,
+        depth_compact_config=depth_compact_config,
         grad_clip_norm=grad_clip_norm,
         mlp_grad_clip_norm=mlp_grad_clip_norm,
         skip_nonfinite_grad=skip_nonfinite_grad,

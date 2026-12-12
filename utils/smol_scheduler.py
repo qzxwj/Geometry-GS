@@ -32,6 +32,10 @@ from utils.smol_canonicalization import (
     SUPPORTED_ROTATION_CANON_MODES,
     canonicalize_model_scales_and_rotations,
 )
+from utils.smol_depth_compactness import (
+    SmolDepthCompactnessConfig,
+    compute_ray_depth_compactness_loss,
+)
 from utils.system_utils import mkdir_p
 
 
@@ -670,6 +674,9 @@ class SmolTrainerConfig:
     scale_order_lambda: float = 0.0
     scale_order_start_step: int = 500
     scale_order_ramp_steps: int = 2000
+    depth_compact: SmolDepthCompactnessConfig = field(
+        default_factory=SmolDepthCompactnessConfig
+    )
 
     def __post_init__(self) -> None:
         if not math.isfinite(float(self.scale_order_lambda)) or float(self.scale_order_lambda) < 0.0:
@@ -927,8 +934,25 @@ class SmolStageTrainer:
             use_checkpoint=cfg.opacity_reg.use_checkpoint,
             mode=cfg.opacity_reg.mode,
             detach_shared_mlps=bool(cfg.opacity_reg.detach_shared_mlps),
+            penalty=str(cfg.opacity_reg.penalty),
+            cap_tau=float(cfg.opacity_reg.cap_tau),
         )
         gt_img = cam.original_image.to(render_pkg["render"].device)
+        eff_depth_lam = cfg.depth_compact.effective_lambda(step_idx)
+        depth_compact_info: Optional[Dict[str, Any]] = None
+        if eff_depth_lam > 0.0 and int(render_pkg.get("num_rendered", 0)) > 0:
+            depth_compact_info = compute_ray_depth_compactness_loss(
+                viewpoint_camera=cam,
+                means3d=render_pkg["means3D"],
+                opacity=render_pkg["opacity"],
+                scales=render_pkg["scales"],
+                rotations=render_pkg["rotations"],
+                gt_image=gt_img,
+                pipe=self.pipe,
+                config=cfg.depth_compact,
+                effective_lambda=eff_depth_lam,
+            )
+
         if (
             decision.enable_opacity_reg
             and effective_opa_cfg.detach_shared_mlps
@@ -946,7 +970,10 @@ class SmolStageTrainer:
                 render_pkg=render_pkg,
                 config=recon_cfg,
             )
-            loss_dict["recon_loss"].backward()
+            recon_plus_depth = loss_dict["recon_loss"]
+            if depth_compact_info is not None:
+                recon_plus_depth = recon_plus_depth + depth_compact_info["weighted_depth_var_loss"]
+            recon_plus_depth.backward()
 
             octree_code = render_pkg.get("octree_code", None)
             if octree_code is not None:
@@ -975,7 +1002,7 @@ class SmolStageTrainer:
             loss_dict["weighted_opacity_loss"] = opa_reg_info["weighted_opacity_loss"]
             loss_dict["opacity_reg_info"] = opa_reg_info
             total_loss = (
-                loss_dict["recon_loss"].detach()
+                recon_plus_depth.detach()
                 + opa_reg_info["weighted_opacity_loss"].detach()
             )
             rate_info = None
@@ -1015,6 +1042,9 @@ class SmolStageTrainer:
                 total_loss = loss_dict["recon_loss"] + rate_info["weighted_rate_loss"]
             else:
                 total_loss = loss_dict["total_loss"]
+
+            if depth_compact_info is not None:
+                total_loss = total_loss + depth_compact_info["weighted_depth_var_loss"]
 
             # Smooth soft ordering regularizer on direct (log s1, log s2, log s3), restricted to
             # currently visible Gaussians so dL_order always co-acts with dL_render (allowing MLP_r
@@ -1202,6 +1232,21 @@ class SmolStageTrainer:
                     else None
                 ),
                 "rate_unit": "bits/splat",
+                "depth_var_loss": (
+                    float(depth_compact_info["depth_var_loss"].detach().item())
+                    if depth_compact_info is not None
+                    else None
+                ),
+                "weighted_depth_var_loss": (
+                    float(depth_compact_info["weighted_depth_var_loss"].detach().item())
+                    if depth_compact_info is not None
+                    else None
+                ),
+                "depth_rel_sigma_p50": (
+                    float(depth_compact_info["rel_sigma_p50"])
+                    if depth_compact_info is not None
+                    else None
+                ),
             }
 
         compression_metrics: Optional[Dict[str, Any]] = None
@@ -1226,7 +1271,7 @@ class SmolStageTrainer:
                 "gpu_memory_peak_mb": mem_peak_mb,
             }
 
-        del loss_dict, render_pkg, comp_batch, rate_info, total_loss
+        del loss_dict, render_pkg, comp_batch, rate_info, depth_compact_info, total_loss
 
         # J. Execute ADC densification / pruning events strictly after step & zero_grad.
         completed_step = step_idx + 1

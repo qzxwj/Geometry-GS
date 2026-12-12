@@ -618,6 +618,61 @@ if __name__ == "__main__":
         help="Freeze mlp_opacity and mlp_oct during Stage 3 L_o backward so Eq. (8) updates only per-Gaussian leaf parameters.",
     )
     parser.add_argument(
+        "--smol_opacity_reg_penalty",
+        type=str,
+        choices=["l1", "exp_cap", "bimodal"],
+        default="l1",
+        help="Stage 3 opacity penalty shape ('l1' = original Eq. 8, 'exp_cap' = tau*(1-exp(-o/tau)), 'bimodal' = o*(1-o)).",
+    )
+    parser.add_argument(
+        "--smol_opacity_reg_cap_tau",
+        type=float,
+        default=0.20,
+        help="Saturation scale tau for --smol_opacity_reg_penalty=exp_cap (default 0.20).",
+    )
+    parser.add_argument(
+        "--smol_depth_var_lambda",
+        type=float,
+        default=0.0,
+        help="Weight for differentiable edge-aware log-depth ray variance loss (0 disables).",
+    )
+    parser.add_argument(
+        "--smol_depth_var_start_step",
+        type=int,
+        default=15000,
+        help="Global step to enable ray depth compactness loss (default 15000 = Stage 3).",
+    )
+    parser.add_argument(
+        "--smol_depth_var_end_step",
+        type=int,
+        default=30000,
+        help="Global step to stop ray depth compactness loss (default 30000 = end of Stage 4; 0 = run to end).",
+    )
+    parser.add_argument(
+        "--smol_depth_var_ramp_steps",
+        type=int,
+        default=500,
+        help="Linear warmup steps for ray depth compactness loss (default 500).",
+    )
+    parser.add_argument(
+        "--smol_depth_var_eps_rel",
+        type=float,
+        default=0.05,
+        help="Robust log1p transition scale eps_rel for relative ray thickness (default 0.05).",
+    )
+    parser.add_argument(
+        "--smol_depth_var_alpha_min",
+        type=float,
+        default=0.90,
+        help="Minimum accumulated pixel alpha to apply ray depth compactness loss (default 0.90).",
+    )
+    parser.add_argument(
+        "--smol_depth_var_edge_sigma",
+        type=float,
+        default=0.10,
+        help="GT RGB gradient edge-downweighting scale exp(-||grad I||/sigma) (0 disables).",
+    )
+    parser.add_argument(
         "--smol_grad_clip_norm",
         type=float,
         default=0.0,

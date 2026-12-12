@@ -887,6 +887,34 @@ def densify_and_prune_gaussians(
     }
 
 
+SUPPORTED_OPACITY_REG_PENALTIES: Tuple[str, ...] = ("l1", "exp_cap", "bimodal")
+
+
+def apply_opacity_penalty(
+    opacity: torch.Tensor,
+    penalty: str = "l1",
+    cap_tau: float = 0.20,
+) -> torch.Tensor:
+    """Apply element-wise opacity regularization penalty to predicted opacities.
+
+    - 'l1'      : |o|  (Smol-GS original Eq. 8, constant downward gradient +1)
+    - 'exp_cap' : tau * (1 - exp(-|o| / tau))  (gradient exp(-|o|/tau): preserves pruning
+                  near 0 while releasing solid surface splats as o -> 1)
+    - 'bimodal' : |o| * (1 - |o|)  (gradient 1 - 2|o|: pushes <0.5 to 0 and >0.5 to 1)
+    """
+    o = torch.abs(opacity)
+    if penalty == "l1":
+        return o
+    if penalty == "exp_cap":
+        tau = float(cap_tau)
+        return tau * (1.0 - torch.exp(-o / tau))
+    if penalty == "bimodal":
+        return o * (1.0 - o)
+    raise ValueError(
+        f"Unsupported opacity penalty {penalty!r}; expected one of {SUPPORTED_OPACITY_REG_PENALTIES}."
+    )
+
+
 @dataclass
 class SmolOpacityRegularizationConfig:
     """Configuration for Smol-GS Opacity Regularization (Sec. 3.5 & Eq. 8)."""
@@ -896,6 +924,8 @@ class SmolOpacityRegularizationConfig:
     use_checkpoint: bool = False
     mode: str = "full"
     detach_shared_mlps: bool = False
+    penalty: str = "l1"
+    cap_tau: float = 0.20
 
     def __post_init__(self) -> None:
         if self.lambda_opacity < 0.0:
@@ -911,16 +941,25 @@ class SmolOpacityRegularizationConfig:
                 f"Unsupported opacity regularization mode {self.mode!r}; "
                 "expected 'full' or 'visible_only'."
             )
+        if self.penalty not in SUPPORTED_OPACITY_REG_PENALTIES:
+            raise ValueError(
+                f"Unsupported opacity regularization penalty {self.penalty!r}; "
+                f"expected one of {SUPPORTED_OPACITY_REG_PENALTIES}."
+            )
+        if not math.isfinite(float(self.cap_tau)) or float(self.cap_tau) <= 0.0:
+            raise ValueError(f"cap_tau must be finite and > 0.0, got {self.cap_tau}.")
 
 
 def compute_opacity_regularization_from_tensor(
     opacity: torch.Tensor,
     lambda_opacity: float = 3e-7,
+    penalty: str = "l1",
+    cap_tau: float = 0.20,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Compute Eq. (8) opacity sum regularization and weighted scalar from predicted opacities."""
+    """Compute opacity sum regularization and weighted scalar from predicted opacities."""
     if lambda_opacity < 0.0:
         raise ValueError(f"lambda_opacity must be non-negative, got {lambda_opacity}")
-    opacity_loss = torch.abs(opacity).sum()
+    opacity_loss = apply_opacity_penalty(opacity, penalty=penalty, cap_tau=cap_tau).sum()
     weighted_opacity_loss = float(lambda_opacity) * opacity_loss
     return opacity_loss, weighted_opacity_loss
 
@@ -935,8 +974,10 @@ def _eval_opacity_sum_chunked(
     chunk_size: Optional[int] = 262144,
     use_checkpoint: bool = False,
     validate_binary_code: bool = False,
+    penalty: str = "l1",
+    cap_tau: float = 0.20,
 ) -> torch.Tensor:
-    """Differentiably evaluate sum(|MLP_o(f*)|) over Gaussians with optional chunking/checkpointing."""
+    """Differentiably evaluate sum(phi(|MLP_o(f*)|)) over Gaussians with chunking/checkpointing."""
     num_pts = int(xyz.shape[0])
     if num_pts == 0:
         return torch.zeros((), dtype=abstract_feature.dtype, device=abstract_feature.device)
@@ -976,7 +1017,9 @@ def _eval_opacity_sum_chunked(
                 view_distance=view_dist,
                 octree_embedding=oct_emb,
             )
-            return torch.abs(decoder.mlp_opacity(aug)).sum()
+            return apply_opacity_penalty(
+                decoder.mlp_opacity(aug), penalty=penalty, cap_tau=cap_tau
+            ).sum()
 
         if use_checkpoint and torch.is_grad_enabled() and (xyz_chunk.requires_grad or feat_chunk.requires_grad):
             chunk_sum = cp.checkpoint(_chunk_fn, xyz_chunk, feat_chunk, use_reentrant=False)
@@ -1050,6 +1093,8 @@ def compute_opacity_regularization(
             chunk_size=cfg.chunk_size,
             use_checkpoint=cfg.use_checkpoint,
             validate_binary_code=validate_binary_code,
+            penalty=cfg.penalty,
+            cap_tau=cfg.cap_tau,
         )
         num_reused = 0
         num_unseen = num_total
@@ -1077,7 +1122,9 @@ def compute_opacity_regularization(
                 f"active_mask true count ({num_reused})."
             )
 
-        visible_sum = torch.abs(render_opacity).sum()
+        visible_sum = apply_opacity_penalty(
+            render_opacity, penalty=cfg.penalty, cap_tau=cfg.cap_tau
+        ).sum()
         unseen_mask = ~active_mask
         num_unseen = int(unseen_mask.sum().item())
 
@@ -1106,6 +1153,8 @@ def compute_opacity_regularization(
                 chunk_size=cfg.chunk_size,
                 use_checkpoint=cfg.use_checkpoint,
                 validate_binary_code=validate_binary_code,
+                penalty=cfg.penalty,
+                cap_tau=cfg.cap_tau,
             )
             opacity_loss = visible_sum + unseen_sum
 
@@ -1114,6 +1163,8 @@ def compute_opacity_regularization(
         "opacity_loss": opacity_loss,
         "weighted_opacity_loss": weighted_opacity_loss,
         "lambda_opacity": float(cfg.lambda_opacity),
+        "penalty": cfg.penalty,
+        "cap_tau": float(cfg.cap_tau),
         "num_total": num_total,
         "num_reused_from_render": num_reused,
         "num_computed_unseen": num_unseen,
