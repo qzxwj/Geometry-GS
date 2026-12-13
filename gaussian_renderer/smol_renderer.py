@@ -206,6 +206,7 @@ def decode_abstract_gaussians(
     override_xyz: Optional[torch.Tensor] = None,
     override_feature: Optional[torch.Tensor] = None,
     override_scaling_controller: Optional[torch.Tensor] = None,
+    override_rotation: Optional[torch.Tensor] = None,
     validate_inputs: bool = False,
     validate_binary_code: bool = False,
     return_debug: bool = False,
@@ -224,6 +225,24 @@ def decode_abstract_gaussians(
         "override_scaling_controller",
         (num_total, 3),
     )
+    rot_all: Optional[torch.Tensor] = None
+    if pc.use_explicit_rotation:
+        base_rot = pc.get_rotation_raw
+        if base_rot is None:
+            raise RuntimeError("pc._explicit_rotation is None while pc.use_explicit_rotation=True.")
+        rot_all = _resolve_override_tensor(
+            override_rotation,
+            base_rot,
+            "override_rotation",
+            (num_total, pc.explicit_rotation_dim),
+        )
+    elif override_rotation is not None:
+        rot_all = _resolve_override_tensor(
+            override_rotation,
+            xyz_all.new_empty((num_total, 4)),
+            "override_rotation",
+            (num_total, 4),
+        )
     raw_mode = pc.pos_encoding_mode if positional_encoding is None and pos_encoding_mode is None else (
         positional_encoding if positional_encoding is not None else pos_encoding_mode
     )
@@ -248,6 +267,7 @@ def decode_abstract_gaussians(
     xyz_vis = xyz_all[visible_mask_bool]
     feat_vis = feat_all[visible_mask_bool]
     s_ctrl_vis = s_ctrl_all[visible_mask_bool]
+    rot_vis = rot_all[visible_mask_bool] if rot_all is not None else None
     num_vis = int(xyz_vis.shape[0])
 
     octree_code_vis = _slice_optional_per_gaussian_tensor(
@@ -279,6 +299,7 @@ def decode_abstract_gaussians(
         validate_scaling_controller=validate_inputs,
         validate_binary_code=validate_binary_code,
         return_debug=return_debug,
+        explicit_rotation=rot_vis,
     )
 
     colors = decoded["color"]
@@ -335,6 +356,7 @@ def render_smol(
     override_xyz: Optional[torch.Tensor] = None,
     override_feature: Optional[torch.Tensor] = None,
     override_scaling_controller: Optional[torch.Tensor] = None,
+    override_rotation: Optional[torch.Tensor] = None,
     retain_grad: bool = False,
     validate_inputs: bool = False,
     validate_binary_code: bool = False,
@@ -364,6 +386,7 @@ def render_smol(
         override_xyz=override_xyz,
         override_feature=override_feature,
         override_scaling_controller=override_scaling_controller,
+        override_rotation=override_rotation,
         validate_inputs=validate_inputs,
         validate_binary_code=validate_binary_code,
         return_debug=return_debug,
@@ -487,6 +510,7 @@ def render_smol_explicit(
     octree_code: Optional[torch.Tensor] = None,
     scaling_modifier: float = 1.0,
     validate_inputs: bool = False,
+    explicit_rotation: Optional[torch.Tensor] = None,
 ) -> Dict[str, Any]:
     """Read-only evaluation helper rendering explicit per-Gaussian tensors without mutating a model."""
     mode = normalize_pos_encoding_mode(positional_encoding)
@@ -515,6 +539,7 @@ def render_smol_explicit(
         scaling_controller_is_log=False,
         validate_scaling_controller=validate_inputs,
         validate_binary_code=validate_inputs,
+        explicit_rotation=explicit_rotation,
     )
     if validate_inputs:
         _validate_rasterizer_inputs(

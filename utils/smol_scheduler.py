@@ -899,6 +899,7 @@ class SmolStageTrainer:
             )
             override_feature = comp_batch.quantized_feature
             override_scaling = comp_batch.effective_scaling_controller
+            override_rotation = comp_batch.quantized_rotation
         elif decision.enable_feature_compression:
             comp_batch = self.scheduler.compression_hooks.prepare_feature_compression_step(
                 self.model,
@@ -908,9 +909,11 @@ class SmolStageTrainer:
             )
             override_feature = comp_batch.quantized_feature
             override_scaling = comp_batch.effective_scaling_controller
+            override_rotation = comp_batch.quantized_rotation
         else:
             override_feature = None
             override_scaling = None
+            override_rotation = None
 
         need_octree_reuse = decision.enable_opacity_reg and (
             normalize_pos_encoding_mode(self.model.pos_encoding_mode) == "octree_code"
@@ -925,6 +928,7 @@ class SmolStageTrainer:
             return_octree_code=need_octree_reuse,
             override_feature=override_feature,
             override_scaling_controller=override_scaling,
+            override_rotation=override_rotation,
         )
 
         # E. Compute stage-specific loss.
@@ -1219,6 +1223,11 @@ class SmolStageTrainer:
                 "rate_s": (
                     float(rate_info["rate_s"].detach().item())
                     if rate_info is not None
+                    else None
+                ),
+                "rate_r": (
+                    float(rate_info["rate_r"].detach().item())
+                    if (rate_info is not None and rate_info.get("rate_r") is not None)
                     else None
                 ),
                 "rate_loss": (

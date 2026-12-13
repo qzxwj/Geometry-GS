@@ -159,10 +159,10 @@ def sample_new_centers_from_covariance(
 
 
 def _require_finite_gaussian_params(model: SmolGaussianModel) -> None:
-    for name in ("_xyz", "_feature", "_scaling_controller"):
-        tensor = getattr(model, name)
-        if tensor.numel() > 0 and not bool(torch.isfinite(tensor).all().item()):
-            raise RuntimeError(f"{name} contains non-finite values before densification.")
+    for attr_name in model.active_param_attr_map.values():
+        tensor = getattr(model, attr_name)
+        if tensor is not None and tensor.numel() > 0 and not bool(torch.isfinite(tensor).all().item()):
+            raise RuntimeError(f"{attr_name} contains non-finite values before densification.")
 
 
 def _drop_unsampleable_parents(
@@ -307,6 +307,11 @@ def decode_parent_render_attributes(
             "predicted_rotation": torch.empty((0, 4), device=device, dtype=dtype),
             "predicted_opacity": torch.empty((0, 1), device=device, dtype=dtype),
             "predicted_color": torch.empty((0, 3), device=device, dtype=dtype),
+            "rotation_parent": (
+                torch.empty((0, 4), device=device, dtype=dtype)
+                if model.use_explicit_rotation
+                else None
+            ),
             "octree_code": None,
             "pos_encoding_mode": mode,
         }
@@ -318,6 +323,11 @@ def decode_parent_render_attributes(
         scaling_controller_log_parent,
         clamp_deltas_nonneg=True,
         check_finite=False,
+    )
+    rotation_parent: Optional[torch.Tensor] = (
+        model._explicit_rotation[parent_indices].detach()
+        if model.use_explicit_rotation and model._explicit_rotation is not None
+        else None
     )
 
     octree_code: Optional[torch.Tensor] = None
@@ -340,6 +350,7 @@ def decode_parent_render_attributes(
         validate_scaling_controller=validate_inputs,
         validate_binary_code=validate_inputs,
         return_debug=False,
+        explicit_rotation=rotation_parent,
     )
 
     return {
@@ -347,6 +358,7 @@ def decode_parent_render_attributes(
         "feature_parent": feature_parent,
         "scaling_controller_log_parent": scaling_controller_log_parent,
         "scaling_controller_parent": scaling_controller_parent,
+        "rotation_parent": rotation_parent,
         "predicted_scale": decoded["scaling"].detach(),
         "predicted_rotation": decoded["rotation"].detach(),
         "predicted_opacity": decoded["opacity"].detach(),
@@ -481,6 +493,11 @@ def densify_gaussians(
     # parent Gaussians are left completely unmodified (no scale shrinking or split).
     new_feature = parent_attrs["feature_parent"].detach().clone()
     new_scaling_controller = parent_attrs["scaling_controller_log_parent"].detach().clone()
+    new_rotation = (
+        parent_attrs["rotation_parent"].detach().clone()
+        if model.use_explicit_rotation and parent_attrs.get("rotation_parent") is not None
+        else None
+    )
 
     append_out = model.append_gaussians(
         new_xyz=xyz_new,
@@ -488,6 +505,7 @@ def densify_gaussians(
         new_scaling_controller=new_scaling_controller,
         metadata=None,
         refresh_aabb=refresh_aabb,
+        new_rotation=new_rotation,
     )
 
     if reset_grad_stats:
@@ -791,6 +809,7 @@ def densify_and_prune_gaussians(
     xyz_new: Optional[torch.Tensor] = None
     new_feature: Optional[torch.Tensor] = None
     new_scaling_controller: Optional[torch.Tensor] = None
+    new_rotation: Optional[torch.Tensor] = None
     parent_gaussian_ids = torch.empty((0,), device=model.device, dtype=torch.long)
     offset_norms = torch.empty((0,), device=model.device, dtype=torch.float32)
     predicted_scales = torch.empty((0, 3), device=model.device, dtype=torch.float32)
@@ -818,6 +837,11 @@ def densify_and_prune_gaussians(
             )
             new_feature = parent_attrs["feature_parent"].detach().clone()
             new_scaling_controller = parent_attrs["scaling_controller_log_parent"].detach().clone()
+            new_rotation = (
+                parent_attrs["rotation_parent"].detach().clone()
+                if model.use_explicit_rotation and parent_attrs.get("rotation_parent") is not None
+                else None
+            )
             offset_norms = torch.linalg.norm(offset_world, dim=-1)
             predicted_scales = parent_attrs["predicted_scale"]
 
@@ -835,6 +859,7 @@ def densify_and_prune_gaussians(
             new_scaling_controller=new_scaling_controller,
             metadata=None,
             refresh_aabb=refresh_aabb,
+            new_rotation=new_rotation,
         )
     else:
         append_out = {

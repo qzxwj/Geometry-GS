@@ -727,6 +727,12 @@ if __name__ == "__main__":
         help="NLL rate loss normalization ('per_splat' = sum/N or 'per_element' = sum/(N*(C+3))).",
     )
     parser.add_argument(
+        "--smol_rate_loss_ref_channels",
+        type=int,
+        default=None,
+        help="Optional reference channel count denominator for --smol_rate_loss_norm_mode=per_element (e.g. 11 to match baseline C=8 + 3 scales).",
+    )
+    parser.add_argument(
         "--smol_feature_nll_start_step",
         type=int,
         default=None,
@@ -743,6 +749,19 @@ if __name__ == "__main__":
         type=float,
         default=None,
         help="Optional Q_base override for log-space _scaling_controller in Stage 4-5 MLP_h (default keeps 0.1).",
+    )
+    parser.add_argument(
+        "--smol_q_base_rotation",
+        type=float,
+        default=None,
+        help="Optional Q_base override for explicit Classical Rodrigues rotation v_rp in Stage 4-5 MLP_h (default keeps 0.08).",
+    )
+    parser.add_argument(
+        "--smol_rotation_canon_domain",
+        type=str,
+        choices=["o24", "d2"],
+        default="o24",
+        help="Symmetry canonicalization domain at Stage 4 quat -> Classical RP v_rp conversion ('o24': 24-fold Liu et al. 2025; 'd2': 4-fold sign-flip).",
     )
     parser.add_argument(
         "--smol_scale_step_mode",

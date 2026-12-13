@@ -86,6 +86,7 @@ class SmolCoordinateCompressionConfig(SmolFeatureCompressionConfig):
             chunk_size=base.chunk_size,
             detach_coords=base.detach_coords,
             feature_nll_start_step=base.feature_nll_start_step,
+            rotation_canon_domain=base.rotation_canon_domain,
             octree_depth=int(data.get("octree_depth", 16)),
             dedup_policy=str(data.get("dedup_policy", "first")),
             freeze_xyz=bool(data.get("freeze_xyz", True)),
@@ -211,6 +212,7 @@ class SmolCoordinateCompressionHooks(SmolFeatureCompressionHooks):
                 chunk_size=base_cfg.chunk_size,
                 detach_coords=base_cfg.detach_coords,
                 feature_nll_start_step=base_cfg.feature_nll_start_step,
+                rotation_canon_domain=base_cfg.rotation_canon_domain,
                 octree_depth=int(self.config.octree_depth),
                 dedup_policy=str(self.config.dedup_policy),
                 freeze_xyz=bool(self.config.freeze_xyz),
@@ -249,6 +251,8 @@ def _build_eval_proxy_model(
         mlp_oct_activation=source_model.mlp_oct_activation,
         mlp_oct_leaky_slope=source_model.mlp_oct_leaky_slope,
         use_mlp_scaling=source_model.use_mlp_scaling,
+        use_explicit_rotation=source_model.use_explicit_rotation,
+        rotation_param_mode=source_model.rotation_param_mode,
         scale_param_mode=source_model.scale_param_mode,
         device=source_model.device,
     )
@@ -257,6 +261,10 @@ def _build_eval_proxy_model(
     proxy._xyz = nn.Parameter(xyz.detach().clone(), requires_grad=False)
     proxy._feature = nn.Parameter(raw_feature.detach().clone(), requires_grad=False)
     proxy._scaling_controller = nn.Parameter(raw_log_scaling.detach().clone(), requires_grad=False)
+    if source_model.use_explicit_rotation and source_model._explicit_rotation is not None:
+        proxy._explicit_rotation = nn.Parameter(
+            source_model._explicit_rotation.detach().clone(), requires_grad=False
+        )
     proxy._aabb = frozen_aabb
     proxy.geometry_committed = True
     proxy.xyz_frozen = True

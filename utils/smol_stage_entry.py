@@ -223,6 +223,7 @@ def _json_ready_log(
         "rate_loss": losses.get("rate_loss"),
         "rate_f": losses.get("rate_f"),
         "rate_s": losses.get("rate_s"),
+        "rate_r": losses.get("rate_r"),
         "weighted_rate_loss": losses.get("weighted_rate_loss"),
         "depth_var_loss": losses.get("depth_var_loss"),
         "weighted_depth_var_loss": losses.get("weighted_depth_var_loss"),
@@ -276,6 +277,7 @@ def _evaluate_test_psnr_preserving_rng(
         trainer.model.attribute_decoder.eval()
         override_f = None
         override_s = None
+        override_r = None
         if (
             trainer.global_step > int(trainer.config.schedule.compaction_end)
             and ctx is not None
@@ -291,6 +293,7 @@ def _evaluate_test_psnr_preserving_rng(
             )
             override_f = batch.quantized_feature
             override_s = batch.effective_scaling_controller
+            override_r = batch.quantized_rotation
 
         psnr_vals: List[float] = []
         for cam in test_cams:
@@ -302,6 +305,7 @@ def _evaluate_test_psnr_preserving_rng(
                 use_prefilter=bool(use_prefilter),
                 override_feature=override_f,
                 override_scaling_controller=override_s,
+                override_rotation=override_r,
                 retain_grad=False,
             )
             rendered = torch.clamp(pkg["render"], 0.0, 1.0)
@@ -339,6 +343,7 @@ def build_stage123_model(
     mlp_oct_activation = str(getattr(dataset, "smol_mlp_oct_activation", "relu"))
     mlp_oct_leaky_slope = float(getattr(dataset, "smol_mlp_oct_leaky_slope", 0.01))
     use_mlp_scaling = bool(getattr(dataset, "smol_use_mlp_scaling", True))
+    use_explicit_rotation = bool(getattr(dataset, "smol_use_explicit_rotation", False))
     scale_param_mode = str(getattr(dataset, "smol_scale_param_mode", "unordered_log"))
     init_scale_param_mode = (
         "unordered_log"
@@ -374,6 +379,7 @@ def build_stage123_model(
         mlp_oct_activation=mlp_oct_activation,
         mlp_oct_leaky_slope=mlp_oct_leaky_slope,
         use_mlp_scaling=use_mlp_scaling,
+        use_explicit_rotation=use_explicit_rotation,
         scale_param_mode=init_scale_param_mode,
         device="cuda",
     )
@@ -626,12 +632,18 @@ def run_smol_stage_training(
     compaction_prune_interval = None if raw_cpi is None else int(raw_cpi)
     opacity_avg_mode = str(getattr(cli_args, "smol_opacity_avg_mode", "visible"))
     rate_loss_norm_mode = str(getattr(cli_args, "smol_rate_loss_norm_mode", "per_splat"))
+    raw_ref_ch = getattr(cli_args, "smol_rate_loss_ref_channels", None)
+    rate_loss_ref_channels = None if raw_ref_ch is None else int(raw_ref_ch)
     raw_nll_start = getattr(cli_args, "smol_feature_nll_start_step", None)
     feature_nll_start_step = None if raw_nll_start is None else int(raw_nll_start)
     raw_q_f = getattr(cli_args, "smol_q_base_feature", None)
     q_base_feature = None if raw_q_f is None else float(raw_q_f)
     raw_q_s = getattr(cli_args, "smol_q_base_scaling", None)
     q_base_scaling = None if raw_q_s is None else float(raw_q_s)
+    raw_q_r = getattr(cli_args, "smol_q_base_rotation", None)
+    q_base_rotation = None if raw_q_r is None else float(raw_q_r)
+    rotation_canon_domain = str(getattr(cli_args, "smol_rotation_canon_domain", "o24"))
+    use_explicit_rotation = bool(getattr(dataset, "smol_use_explicit_rotation", False))
     scale_step_mode = str(getattr(cli_args, "smol_scale_step_mode", "shared"))
     raw_q_s1 = getattr(cli_args, "smol_q_base_s1", None)
     q_base_s1 = None if raw_q_s1 is None else float(raw_q_s1)
@@ -724,6 +736,7 @@ def run_smol_stage_training(
         )
         from utils.smol_entropy_model import (
             DEFAULT_Q_BASE_FEATURE,
+            DEFAULT_Q_BASE_ROTATION,
             DEFAULT_Q_BASE_SCALING,
             SmolEntropyContextConfig,
             SmolProbabilityMLPConfig,
@@ -736,6 +749,9 @@ def run_smol_stage_training(
         resolved_q_s = (
             DEFAULT_Q_BASE_SCALING if q_base_scaling is None else float(q_base_scaling)
         )
+        resolved_q_r = (
+            DEFAULT_Q_BASE_ROTATION if q_base_rotation is None else float(q_base_rotation)
+        )
         resolved_lr_start = (
             max(int(config.schedule.compaction_end), int(feature_nll_start_step))
             if feature_nll_start_step is not None
@@ -745,6 +761,7 @@ def run_smol_stage_training(
             SmolCoordinateCompressionConfig(
                 quant_config=SmolQuantizationConfig(
                     rate_loss_norm_mode=rate_loss_norm_mode,
+                    rate_loss_ref_channels=rate_loss_ref_channels,
                 ),
                 entropy_context_config=SmolEntropyContextConfig(
                     mlp_config=SmolProbabilityMLPConfig(
@@ -754,10 +771,13 @@ def run_smol_stage_training(
                         scale_step_mode=scale_step_mode,
                         q_base_s1=q_base_s1,
                         q_base_delta=q_base_delta,
+                        rotation_dim=(3 if use_explicit_rotation else 0),
+                        q_base_rotation=resolved_q_r,
                     ),
                     lr_start_step=resolved_lr_start,
                 ),
                 feature_nll_start_step=feature_nll_start_step,
+                rotation_canon_domain=rotation_canon_domain,
                 octree_depth=int(dataset.smol_octree_depth),
                 dedup_policy=dedup_policy,
                 freeze_xyz=True,
@@ -1158,6 +1178,9 @@ def run_smol_stage_training(
             "mlp_oct_activation": str(model.mlp_oct_activation),
             "mlp_oct_leaky_slope": float(model.mlp_oct_leaky_slope),
             "use_mlp_scaling": bool(model.use_mlp_scaling),
+            "use_explicit_rotation": bool(model.use_explicit_rotation),
+            "rotation_param_mode": str(model.rotation_param_mode),
+            "rotation_canon_domain": str(rotation_canon_domain),
             "scale_param_mode": str(model.scale_param_mode),
             "canonicalize_at_step": canonicalize_at_step,
             "canonicalize_distill_steps": int(canonicalize_distill_steps),
@@ -1167,9 +1190,11 @@ def run_smol_stage_training(
             "opacity_avg_mode": opacity_avg_mode,
             "compaction_min_opacity": compaction_min_opacity,
             "rate_loss_norm_mode": rate_loss_norm_mode,
+            "rate_loss_ref_channels": rate_loss_ref_channels,
             "feature_nll_start_step": feature_nll_start_step,
             "q_base_feature": q_base_feature,
             "q_base_scaling": q_base_scaling,
+            "q_base_rotation": q_base_rotation,
             "q_base_s1": q_base_s1,
             "q_base_delta": q_base_delta,
             "use_prefilter": bool(config.use_prefilter),
@@ -1344,6 +1369,13 @@ def _check_resume_manifest(
         raise ValueError(
             f"Resume use_mlp_scaling mismatch: {manifest['use_mlp_scaling']} vs "
             f"{getattr(dataset, 'smol_use_mlp_scaling', True)}."
+        )
+    if "use_explicit_rotation" in manifest and bool(manifest["use_explicit_rotation"]) != bool(
+        getattr(dataset, "smol_use_explicit_rotation", False)
+    ):
+        raise ValueError(
+            f"Resume use_explicit_rotation mismatch: {manifest['use_explicit_rotation']} vs "
+            f"{getattr(dataset, 'smol_use_explicit_rotation', False)}."
         )
     if "scale_param_mode" in manifest and str(manifest["scale_param_mode"]) != str(
         getattr(dataset, "smol_scale_param_mode", "unordered_log")
