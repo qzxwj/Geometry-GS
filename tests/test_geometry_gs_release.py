@@ -178,6 +178,61 @@ class TestGeometryGSRelease(unittest.TestCase):
         self.assertIn("room", args.scenes)
         self.assertIn("bicycle", args.scenes)
 
+    def test_export_training_curve_csv_records_loss_psnr_and_gaussians(self) -> None:
+        import csv
+        import json
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "stage_log.jsonl"
+            out_csv = Path(td) / "training_curve.csv"
+            samples = [
+                {
+                    "global_step": 50,
+                    "current_stage": "WARMUP",
+                    "total_loss": 0.25,
+                    "recon_loss": 0.25,
+                    "l1_loss": 0.20,
+                    "ssim_loss": 0.45,
+                    "train_psnr": 14.5,
+                    "test_psnr": None,
+                    "num_gaussians": 100000,
+                    "num_added": 0,
+                    "num_pruned": 0,
+                    "iter_time_ms": 35.0,
+                },
+                {
+                    "global_step": 2500,
+                    "current_stage": "DENSIFICATION",
+                    "total_loss": 0.05,
+                    "recon_loss": 0.048,
+                    "l1_loss": 0.03,
+                    "ssim_loss": 0.12,
+                    "weighted_opacity_loss": 0.002,
+                    "train_psnr": 27.1,
+                    "test_psnr": 26.8,
+                    "num_gaussians": 320000,
+                    "num_added": 12000,
+                    "num_pruned": 500,
+                    "iter_time_ms": 50.0,
+                },
+            ]
+            with open(log_path, "w", encoding="utf-8") as fh:
+                for s in samples:
+                    fh.write(json.dumps(s) + "\n")
+            rows = run_mipnerf360_geometry_gs.export_training_curve_csv(log_path, out_csv)
+            self.assertEqual(len(rows), 2)
+            with open(out_csv, "r", encoding="utf-8", newline="") as fh:
+                parsed = list(csv.DictReader(fh))
+            self.assertEqual(len(parsed), 2)
+            self.assertEqual(parsed[0]["iteration"], "50")
+            self.assertEqual(parsed[0]["num_gaussians"], "100000")
+            self.assertEqual(parsed[0]["test_psnr"], "")
+            self.assertEqual(parsed[1]["iteration"], "2500")
+            self.assertEqual(parsed[1]["test_psnr"], "26.8")
+            self.assertEqual(parsed[1]["num_gaussians"], "320000")
+
 
 if __name__ == "__main__":
     unittest.main()
