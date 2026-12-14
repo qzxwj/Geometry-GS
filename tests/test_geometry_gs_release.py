@@ -221,7 +221,9 @@ class TestGeometryGSRelease(unittest.TestCase):
             with open(log_path, "w", encoding="utf-8") as fh:
                 for s in samples:
                     fh.write(json.dumps(s) + "\n")
-            rows = run_mipnerf360_geometry_gs.export_training_curve_csv(log_path, out_csv)
+            rows = run_mipnerf360_geometry_gs.export_training_curve_csv(
+                log_path, out_csv, total_train_time_sec=1234.5
+            )
             self.assertEqual(len(rows), 2)
             with open(out_csv, "r", encoding="utf-8", newline="") as fh:
                 parsed = list(csv.DictReader(fh))
@@ -229,9 +231,11 @@ class TestGeometryGSRelease(unittest.TestCase):
             self.assertEqual(parsed[0]["iteration"], "50")
             self.assertEqual(parsed[0]["num_gaussians"], "100000")
             self.assertEqual(parsed[0]["test_psnr"], "")
+            self.assertEqual(parsed[0]["total_train_time_sec"], "1234.5")
             self.assertEqual(parsed[1]["iteration"], "2500")
             self.assertEqual(parsed[1]["test_psnr"], "26.8")
             self.assertEqual(parsed[1]["num_gaussians"], "320000")
+            self.assertEqual(parsed[1]["total_train_time_sec"], "1234.5")
 
 
 if __name__ == "__main__":

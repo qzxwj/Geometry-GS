@@ -97,11 +97,15 @@ TRAINING_CURVE_FIELDS = [
     "num_added",
     "num_pruned",
     "iter_time_ms",
+    "total_train_time_sec",
 ]
 
 
-def _extract_training_curve_rows(stage_log_path: Path) -> List[Dict[str, Any]]:
-    """Extract iteration-wise loss, PSNR, Gaussian count, and step timing from stage_log.jsonl."""
+def _extract_training_curve_rows(
+    stage_log_path: Path,
+    total_train_time_sec: float | None = None,
+) -> List[Dict[str, Any]]:
+    """Extract iteration-wise loss, PSNR, Gaussian count, and total train time from stage_log.jsonl."""
     rows: List[Dict[str, Any]] = []
     if not stage_log_path.is_file():
         return rows
@@ -128,15 +132,20 @@ def _extract_training_curve_rows(stage_log_path: Path) -> List[Dict[str, Any]]:
                     "num_added": int(rec.get("num_added", 0) or 0),
                     "num_pruned": int(rec.get("num_pruned", 0) or 0),
                     "iter_time_ms": rec.get("iter_time_ms"),
+                    "total_train_time_sec": total_train_time_sec,
                 }
             )
     rows.sort(key=lambda r: int(r["iteration"]))
     return rows
 
 
-def export_training_curve_csv(stage_log_path: Path, out_csv_path: Path) -> List[Dict[str, Any]]:
-    """Export per-iteration loss, PSNR, and Gaussian count curve from stage_log.jsonl to CSV."""
-    rows = _extract_training_curve_rows(stage_log_path)
+def export_training_curve_csv(
+    stage_log_path: Path,
+    out_csv_path: Path,
+    total_train_time_sec: float | None = None,
+) -> List[Dict[str, Any]]:
+    """Export per-scene iteration curve (loss, PSNR, num_gaussians, total_train_time_sec) to CSV."""
+    rows = _extract_training_curve_rows(stage_log_path, total_train_time_sec=total_train_time_sec)
     out_csv_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_csv = Path(str(out_csv_path) + ".tmp")
     with open(tmp_csv, "w", encoding="utf-8", newline="") as handle:
@@ -161,7 +170,11 @@ def _collect_record(scene: str, exp_dir: Path, rcfg: Dict[str, Any]) -> Dict[str
     rp = rcfg["method_config"]["rate_params"]
     elapsed_sec = float(manifest.get("elapsed_sec") or 0.0)
     curve_csv_path = exp_dir / "metrics/training_curve.csv"
-    curve_rows = export_training_curve_csv(exp_dir / "stage_log.jsonl", curve_csv_path)
+    curve_rows = export_training_curve_csv(
+        exp_dir / "stage_log.jsonl",
+        curve_csv_path,
+        total_train_time_sec=elapsed_sec,
+    )
 
     def _opt(key: str) -> Any:
         return rp[key] if key in rp else fp.get(key)
@@ -192,7 +205,6 @@ def _collect_record(scene: str, exp_dir: Path, rcfg: Dict[str, Any]) -> Dict[str
         "lpips_vgg_norm_true_u8": float(em["lpips_vgg_norm_true_u8"]),
         "rendering_fps": float(em["rendering_fps"]),
         "train_time_sec": elapsed_sec,
-        "train_time_min": elapsed_sec / 60.0,
         "training_curve_csv": str(curve_csv_path),
         "training_curve_points": len(curve_rows),
         "skipped_nonfinite_grad_steps": int(manifest.get("skipped_nonfinite_grad_steps", 0)),
@@ -224,10 +236,6 @@ def _group_avg(records: Dict[str, Dict[str, Any]], names: List[str]) -> Dict[str
         "inria_lpips_f32": mean([r["inria_lpips_vgg_f32"] for r in recs]),
         "lpips_vgg_norm_true_f32": mean([r["lpips_vgg_norm_true_f32"] for r in recs]),
         "rendering_fps": mean([r["rendering_fps"] for r in recs]),
-        "train_time_sec": mean([r["train_time_sec"] for r in recs]),
-        "train_time_min": mean([r["train_time_min"] for r in recs]),
-        "total_train_time_sec": float(sum(r["train_time_sec"] for r in recs)),
-        "total_train_time_min": float(sum(r["train_time_min"] for r in recs)),
     }
     ref = {
         "psnr": mean([SMOL_V3_REPRO_REF[n]["psnr"] for n in present]),
@@ -278,7 +286,7 @@ def _write_summary(exp_root: Path, records: Dict[str, Dict[str, Any]], rate_poin
         "scene", "kind", "images", "rate_point", "gmm_components", "stage3_prune_mode",
         "stage3_d1_threshold", "lambda_q", "num_gaussians", "size_mb_decimal", "bps",
         "psnr_f32", "psnr_u8", "ssim_f32", "inria_lpips_vgg_f32",
-        "lpips_vgg_norm_true_f32", "rendering_fps", "train_time_sec", "train_time_min",
+        "lpips_vgg_norm_true_f32", "rendering_fps",
     ]
     tmp_csv = Path(str(csv_path) + ".tmp")
     with open(tmp_csv, "w", encoding="utf-8", newline="") as handle:
@@ -289,28 +297,15 @@ def _write_summary(exp_root: Path, records: Dict[str, Dict[str, Any]], rate_poin
                 writer.writerow({k: records[sc][k] for k in fields})
     os.replace(tmp_csv, csv_path)
 
-    # Mirror per-scene training curves and write combined multi-scene training_curves_all.csv
+    # Mirror per-scene training curves to <exp_root>/training_curves/<scene>_training_curve.csv
     curves_dir = exp_root / "training_curves"
     curves_dir.mkdir(parents=True, exist_ok=True)
-    combined_csv = exp_root / "training_curves_all.csv"
-    combined_fields = ["scene"] + TRAINING_CURVE_FIELDS
-    tmp_combined = Path(str(combined_csv) + ".tmp")
-    with open(tmp_combined, "w", encoding="utf-8", newline="") as ch:
-        cwriter = csv.DictWriter(ch, fieldnames=combined_fields)
-        cwriter.writeheader()
-        for sc in DEFAULT_SCENES:
-            if sc not in records:
-                continue
-            src_curve = Path(records[sc]["training_curve_csv"])
-            if not src_curve.is_file():
-                continue
-            dst_curve = curves_dir / f"{sc}_training_curve.csv"
-            shutil.copyfile(src_curve, dst_curve)
-            with open(src_curve, "r", encoding="utf-8", newline="") as sh:
-                for row in csv.DictReader(sh):
-                    row["scene"] = sc
-                    cwriter.writerow({k: row.get(k, "") for k in combined_fields})
-    os.replace(tmp_combined, combined_csv)
+    for sc in DEFAULT_SCENES:
+        if sc not in records:
+            continue
+        src_curve = Path(records[sc]["training_curve_csv"])
+        if src_curve.is_file():
+            shutil.copyfile(src_curve, curves_dir / f"{sc}_training_curve.csv")
 
 
 def build_parser() -> argparse.ArgumentParser:
