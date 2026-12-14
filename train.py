@@ -764,30 +764,42 @@ if __name__ == "__main__":
         help="Symmetry canonicalization domain at Stage 4 quat -> Classical RP v_rp conversion ('o24': 24-fold Liu et al. 2025; 'd2': 4-fold sign-flip).",
     )
     parser.add_argument(
-        "--smol_feat_geom_ctx",
-        action="store_true",
-        default=False,
-        help="Condition MLP_h feature entropy head on decoded/quantized self geometry (sorted log_s + normalized ellipsoid tensor tilde_Sigma).",
-    )
-    parser.add_argument(
-        "--smol_feat_geom_ctx_mode",
-        type=str,
-        choices=["film", "res_mlp", "split_film"],
-        default="film",
-        help="Conditioning architecture when --smol_feat_geom_ctx is enabled ('film': Pre-ReLU FiLM on shared pre_h2; 'res_mlp': detached residual head on [h2.detach(), g_self]; 'split_film': decoupled 64/64 fc2+fc3 branches with Pre-ReLU FiLM on the 64-dim feature branch only).",
-    )
-    parser.add_argument(
-        "--smol_feat_geom_ctx_hidden",
-        type=int,
-        default=32,
-        help="Hidden width of the geometry conditioning head when --smol_feat_geom_ctx is enabled (default 32 -> +17.1 KB fp16 for film, +9.7 KB fp16 for res_mlp).",
-    )
-    parser.add_argument(
         "--smol_gmm_components",
         type=int,
         choices=[1, 2],
         default=1,
         help="Number of Gaussian mixture components per channel in MLP_h entropy model (1: single Gaussian baseline; 2: 2-Component GMM across scales, rotations, and features).",
+    )
+    parser.add_argument(
+        "--smol_stage3_prune_mode",
+        type=str,
+        choices=["opacity", "d_l1_rel", "d_l1_abs"],
+        default="opacity",
+        help="Stage 3 compaction pruning criterion ('opacity': baseline avg_opacity; 'd_l1_rel': exact CUDA D_L1 / train_L1 < threshold; 'd_l1_abs': exact CUDA D_L1 < threshold).",
+    )
+    parser.add_argument(
+        "--smol_stage3_d1_threshold",
+        type=float,
+        default=0.0,
+        help="Dimensionless threshold for Stage 3 CUDA D_L1 pruning (used when --smol_stage3_prune_mode != 'opacity').",
+    )
+    parser.add_argument(
+        "--smol_stage3_d1_max_round_frac",
+        type=float,
+        default=0.35,
+        help="Maximum fraction of active Gaussians pruned per Stage 3 round (co-redundancy guard; dead/zero-impact splats are always removed).",
+    )
+    parser.add_argument(
+        "--smol_stage3_d1_stop_step",
+        type=int,
+        default=19500,
+        help="Last completed step at which Stage 3 D_L1 pruning runs (steps between stop_step and 20000 act as clean polish before Stage 4).",
+    )
+    parser.add_argument(
+        "--smol_stage3_d1_dead_eps",
+        type=float,
+        default=1e-10,
+        help="Unconditional zero-impact D_L1 / W_sum dead-splat threshold in Stage 3 D_L1 pruning.",
     )
     parser.add_argument(
         "--smol_scale_step_mode",

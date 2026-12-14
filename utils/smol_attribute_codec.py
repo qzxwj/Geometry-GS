@@ -1071,31 +1071,20 @@ def encode_model_attributes_bundle(
     )
 
     # 3. Deterministic inference with TF32=False, autocast=False, fixed chunk_size
-    use_feat_geom_ctx = bool(ser_ctx.config.mlp_config.feat_geom_ctx)
     ep: EntropyParameters = ser_ctx.predict_entropy_parameters(
         xyz=canonical_xyz,
         mode="encode",
         detach_coords=True,
         chunk_size=int(context_batch_size),
-        return_pre_h2=use_feat_geom_ctx,
     )
 
-    # 4. Hard quantization -> int32 symbols (causal order: scale first, then optional Pass 2 -> feature)
+    # 4. Hard quantization -> int32 symbols
     quantized_log_scaling, scaling_symbols = hard_quantization(
         raw=canonical_log_scaling,
         step=ep.scaling_step,
         max_abs_symbol=MAX_ABS_SYMBOL,
         check_bounds=True,
     )
-    if use_feat_geom_ctx:
-        ep = ser_ctx.predict_feature_entropy_parameters(
-            base_params=ep,
-            quantized_log_scaling=quantized_log_scaling,
-            quantized_rotation=None,
-            scale_param_mode=resolved_scale_mode,
-            chunk_size=int(context_batch_size),
-            mode="encode",
-        )
     quantized_feature, feature_symbols = hard_quantization(
         raw=canonical_feature,
         step=ep.feature_step,
@@ -1255,7 +1244,6 @@ def decode_model_attributes_bundle(
     )
 
     # 2. Deterministic context prediction using the exact same mode/batch size/dtype settings
-    use_feat_geom_ctx = bool(ser_ctx.config.mlp_config.feat_geom_ctx)
     decoded_scale_mode = validate_scale_param_mode(
         meta.get("scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
     )
@@ -1264,10 +1252,9 @@ def decode_model_attributes_bundle(
         mode="decode",
         detach_coords=True,
         chunk_size=context_batch_size,
-        return_pre_h2=use_feat_geom_ctx,
     )
 
-    # 3. Decode scaling stream first (causal when feat_geom_ctx=True), then feature stream
+    # 3. Decode scaling stream and feature stream
     scaling_symbols, quantized_log_scaling, scaling_decode_stats = decode_attributes(
         payload=scaling_bytes,
         mean=ep.scaling_mean,
@@ -1280,15 +1267,6 @@ def decode_model_attributes_bundle(
         std2=ep.scaling_std2,
         weight1=ep.scaling_weight1,
     )
-    if use_feat_geom_ctx:
-        ep = ser_ctx.predict_feature_entropy_parameters(
-            base_params=ep,
-            quantized_log_scaling=quantized_log_scaling,
-            quantized_rotation=None,
-            scale_param_mode=decoded_scale_mode,
-            chunk_size=context_batch_size,
-            mode="decode",
-        )
     feature_symbols, quantized_feature, feature_decode_stats = decode_attributes(
         payload=feature_bytes,
         mean=ep.feature_mean,

@@ -34,6 +34,7 @@ from utils.smol_adc import (
     resolve_invisible_steps_threshold,
 )
 from utils.smol_depth_compactness import SmolDepthCompactnessConfig
+from utils.smol_stage3_pruning import SmolStage3D1PruningConfig
 from utils.smol_scheduler import (
     SmolCameraSampler,
     SmolStageScheduleConfig,
@@ -246,6 +247,7 @@ def _json_ready_log(
         "skipped_grad_spike": bool(entry.get("skipped_grad_spike", False)),
         "grad_clipped_groups": int(entry.get("grad_clipped_groups", 0)),
         "out_of_bounds_pruned": int(adc.get("prune_stats", {}).get("out_of_bounds_count", 0)),
+        "stage3_d1_prune_event": adc.get("stage3_d1_prune_event"),
         "geometry_cache_version": int(entry["geometry_cache_version"]),
     }
 
@@ -403,6 +405,7 @@ def _trainer_config(
     opacity_reg_penalty: str = "l1",
     opacity_reg_cap_tau: float = 0.20,
     depth_compact_config: Optional[SmolDepthCompactnessConfig] = None,
+    stage3_d1_prune_config: Optional[SmolStage3D1PruningConfig] = None,
     grad_clip_norm: float = 0.0,
     mlp_grad_clip_norm: float = 0.0,
     skip_nonfinite_grad: bool = False,
@@ -468,6 +471,11 @@ def _trainer_config(
             depth_compact_config
             if depth_compact_config is not None
             else SmolDepthCompactnessConfig()
+        ),
+        stage3_d1_prune=(
+            stage3_d1_prune_config
+            if stage3_d1_prune_config is not None
+            else SmolStage3D1PruningConfig()
         ),
         use_prefilter=bool(use_prefilter),
         grad_space="viewspace",
@@ -612,6 +620,13 @@ def run_smol_stage_training(
         alpha_min=float(getattr(cli_args, "smol_depth_var_alpha_min", 0.90)),
         edge_sigma=float(getattr(cli_args, "smol_depth_var_edge_sigma", 0.10)),
     )
+    stage3_d1_prune_config = SmolStage3D1PruningConfig(
+        mode=str(getattr(cli_args, "smol_stage3_prune_mode", "opacity")),
+        threshold=float(getattr(cli_args, "smol_stage3_d1_threshold", 0.0)),
+        max_round_prune_frac=float(getattr(cli_args, "smol_stage3_d1_max_round_frac", 0.35)),
+        stop_step=int(getattr(cli_args, "smol_stage3_d1_stop_step", 19500)),
+        dead_d_l1_eps=float(getattr(cli_args, "smol_stage3_d1_dead_eps", 1e-10)),
+    )
     grad_clip_norm = float(getattr(cli_args, "smol_grad_clip_norm", 0.0))
     mlp_grad_clip_norm = float(getattr(cli_args, "smol_mlp_grad_clip_norm", 0.0))
     skip_nonfinite_grad = bool(getattr(cli_args, "smol_skip_nonfinite_grad", False))
@@ -642,9 +657,6 @@ def run_smol_stage_training(
     q_base_scaling = None if raw_q_s is None else float(raw_q_s)
     raw_q_r = getattr(cli_args, "smol_q_base_rotation", None)
     q_base_rotation = None if raw_q_r is None else float(raw_q_r)
-    feat_geom_ctx = bool(getattr(cli_args, "smol_feat_geom_ctx", False))
-    feat_geom_ctx_mode = str(getattr(cli_args, "smol_feat_geom_ctx_mode", "film"))
-    feat_geom_ctx_hidden = int(getattr(cli_args, "smol_feat_geom_ctx_hidden", 32))
     gmm_components = int(getattr(cli_args, "smol_gmm_components", 1))
     rotation_canon_domain = str(getattr(cli_args, "smol_rotation_canon_domain", "o24"))
     use_explicit_rotation = bool(getattr(dataset, "smol_use_explicit_rotation", False))
@@ -714,6 +726,7 @@ def run_smol_stage_training(
         opacity_reg_penalty=opacity_reg_penalty,
         opacity_reg_cap_tau=opacity_reg_cap_tau,
         depth_compact_config=depth_compact_config,
+        stage3_d1_prune_config=stage3_d1_prune_config,
         grad_clip_norm=grad_clip_norm,
         mlp_grad_clip_norm=mlp_grad_clip_norm,
         skip_nonfinite_grad=skip_nonfinite_grad,
@@ -777,9 +790,6 @@ def run_smol_stage_training(
                         q_base_delta=q_base_delta,
                         rotation_dim=(3 if use_explicit_rotation else 0),
                         q_base_rotation=resolved_q_r,
-                        feat_geom_ctx=feat_geom_ctx,
-                        feat_geom_ctx_mode=feat_geom_ctx_mode,
-                        feat_geom_ctx_hidden=feat_geom_ctx_hidden,
                         gmm_components=gmm_components,
                     ),
                     lr_start_step=resolved_lr_start,
@@ -1111,6 +1121,28 @@ def run_smol_stage_training(
                     float(canon_evt.get("final_opacity_loss", 0.0)),
                     float(canon_evt.get("elapsed_sec", 0.0)),
                 )
+            s3_prune_evt = entry.get("adc_event", {}).get("stage3_d1_prune_event")
+            if isinstance(s3_prune_evt, dict) and s3_prune_evt.get("triggered"):
+                logger.info(
+                    "step %d/%d [STAGE3_D1_PRUNE] mode=%s thr=%.3e N: %d -> %d (-%d: dead=%d, active=%d/%d cap=%s) "
+                    "train_l1=%.5f train_psnr=%.3f kept_score(p10=%.2e,p50=%.2e) scan=%.1fs",
+                    step,
+                    target_steps,
+                    s3_prune_evt.get("mode"),
+                    float(s3_prune_evt.get("threshold", 0.0)),
+                    int(s3_prune_evt.get("num_before", 0)),
+                    int(s3_prune_evt.get("num_after", 0)),
+                    int(s3_prune_evt.get("num_pruned", 0)),
+                    int(s3_prune_evt.get("dead_pruned", 0)),
+                    int(s3_prune_evt.get("active_pruned", 0)),
+                    int(s3_prune_evt.get("active_below_threshold", 0)),
+                    bool(s3_prune_evt.get("cap_hit", False)),
+                    float(s3_prune_evt.get("train_l1", 0.0)),
+                    float(s3_prune_evt.get("train_psnr", 0.0)),
+                    float(s3_prune_evt.get("score_p10_kept", 0.0)),
+                    float(s3_prune_evt.get("score_p50_kept", 0.0)),
+                    float(s3_prune_evt.get("scan_seconds", 0.0)),
+                )
             should_log = (
                 "total_loss" in losses
                 and (
@@ -1203,9 +1235,6 @@ def run_smol_stage_training(
             "q_base_feature": q_base_feature,
             "q_base_scaling": q_base_scaling,
             "q_base_rotation": q_base_rotation,
-            "feat_geom_ctx": bool(feat_geom_ctx),
-            "feat_geom_ctx_mode": str(feat_geom_ctx_mode),
-            "feat_geom_ctx_hidden": int(feat_geom_ctx_hidden),
             "gmm_components": int(gmm_components),
             "q_base_s1": q_base_s1,
             "q_base_delta": q_base_delta,

@@ -36,6 +36,10 @@ from utils.smol_depth_compactness import (
     SmolDepthCompactnessConfig,
     compute_ray_depth_compactness_loss,
 )
+from utils.smol_stage3_pruning import (
+    SmolStage3D1PruningConfig,
+    execute_stage3_d1_pruning,
+)
 from utils.system_utils import mkdir_p
 
 
@@ -676,6 +680,9 @@ class SmolTrainerConfig:
     scale_order_ramp_steps: int = 2000
     depth_compact: SmolDepthCompactnessConfig = field(
         default_factory=SmolDepthCompactnessConfig
+    )
+    stage3_d1_prune: SmolStage3D1PruningConfig = field(
+        default_factory=SmolStage3D1PruningConfig
     )
 
     def __post_init__(self) -> None:
@@ -1370,32 +1377,87 @@ class SmolStageTrainer:
                 reset_window=True,
             )
         elif did_prune:
-            res = prune_gaussians_by_criteria(
-                model=self.model,
-                config=effective_prune_cfg,
-                reset_opacity_stats=True,
-                reset_visibility_window=True,
-                window_steps=window_steps,
-            )
-            adc_event_summary.update(
-                {
-                    "num_after": int(res["num_after"]),
-                    "num_pruned": int(res["num_pruned"]),
-                    "prune_stats": {
-                        "low_opacity_only_count": res["low_opacity_only_count"],
-                        "invisible_only_count": res["invisible_only_count"],
-                        "both_conditions_count": res["both_conditions_count"],
-                        "out_of_bounds_count": int(res["out_of_bounds_count"]),
-                    },
-                    "aabb_changed": bool(res["aabb_changed"]),
-                }
-            )
-            self.scheduler.mark_adc_executed(
-                completed_step=completed_step,
-                did_densify=False,
-                did_prune=True,
-                reset_window=True,
-            )
+            if (
+                decision.stage == SmolTrainingStage.COMPACTION
+                and cfg.stage3_d1_prune.enabled
+            ):
+                if (
+                    int(cfg.stage3_d1_prune.stop_step) > 0
+                    and int(completed_step) > int(cfg.stage3_d1_prune.stop_step)
+                ):
+                    adc_event_summary.update(
+                        {
+                            "triggered": False,
+                            "did_prune": False,
+                            "stage3_d1_polish_skip": True,
+                        }
+                    )
+                    self.scheduler.mark_adc_executed(
+                        completed_step=completed_step,
+                        did_densify=False,
+                        did_prune=True,
+                        reset_window=True,
+                    )
+                else:
+                    res_s3 = execute_stage3_d1_pruning(
+                        model=self.model,
+                        train_cameras=self.train_cameras,
+                        pipe=self.pipe,
+                        bg_color=self.bg_color,
+                        config=cfg.stage3_d1_prune,
+                        base_prune_config=effective_prune_cfg,
+                        use_prefilter=bool(cfg.use_prefilter),
+                        completed_step=completed_step,
+                        reset_opacity_stats=True,
+                        reset_visibility_window=True,
+                    )
+                    adc_event_summary.update(
+                        {
+                            "num_after": int(res_s3["num_after"]),
+                            "num_pruned": int(res_s3["num_pruned"]),
+                            "stage3_d1_prune_event": res_s3,
+                            "prune_stats": {
+                                "out_of_bounds_count": int(res_s3.get("oob_count", 0)),
+                                "invisible_only_count": int(res_s3.get("invisible_count", 0)),
+                                "dead_pruned": int(res_s3.get("dead_pruned", 0)),
+                                "active_pruned": int(res_s3.get("active_pruned", 0)),
+                            },
+                            "aabb_changed": False,
+                        }
+                    )
+                    self.scheduler.mark_adc_executed(
+                        completed_step=completed_step,
+                        did_densify=False,
+                        did_prune=True,
+                        reset_window=True,
+                    )
+            else:
+                res = prune_gaussians_by_criteria(
+                    model=self.model,
+                    config=effective_prune_cfg,
+                    reset_opacity_stats=True,
+                    reset_visibility_window=True,
+                    window_steps=window_steps,
+                )
+                adc_event_summary.update(
+                    {
+                        "num_after": int(res["num_after"]),
+                        "num_pruned": int(res["num_pruned"]),
+                        "prune_stats": {
+                            "low_opacity_only_count": res["low_opacity_only_count"],
+                            "invisible_only_count": res["invisible_only_count"],
+                            "both_conditions_count": res["both_conditions_count"],
+                            "out_of_bounds_count": int(res["out_of_bounds_count"]),
+                        },
+                        "aabb_changed": bool(res["aabb_changed"]),
+                    }
+                )
+                self.scheduler.mark_adc_executed(
+                    completed_step=completed_step,
+                    did_densify=False,
+                    did_prune=True,
+                    reset_window=True,
+                )
 
         # J2. Optional deferred Sigma-invariant joint scale + rotation canonicalization.
         canonicalization_event: Optional[Dict[str, Any]] = None

@@ -220,89 +220,73 @@ class TestSmolGMM2Entropy(unittest.TestCase):
             g_norm = float(out_layer.weight.grad[a:b].abs().sum().item())
             self.assertGreater(g_norm, 0.0, f"Zero gradient for GMM2 head slice {key}")
 
-    def test_gmm2_package_float16_roundtrip_pure_and_with_feat_geom_ctx(self) -> None:
-        for use_ctx, ctx_mode in (
-            (False, "film"),
-            (True, "film"),
-            (True, "res_mlp"),
-            (True, "split_film"),
-        ):
-            with self.subTest(use_ctx=use_ctx, ctx_mode=ctx_mode):
-                model = SmolGaussianModel(
-                    feat_dim=8,
-                    octree_depth=12,
-                    octree_embedding_dim=8,
-                    mlp_hidden_dim=32,
-                    octree_hidden_dim=16,
-                    mlp_num_layers=3,
-                    positional_encoding="octree",
-                    use_mlp_scaling=False,
-                    use_explicit_rotation=True,
-                    device="cuda",
-                )
-                model.create_from_pcd(_make_pcd(64), spatial_lr_scale=1.0)
-                hooks = SmolCoordinateCompressionHooks(
-                    SmolCoordinateCompressionConfig(
-                        quant_config=SmolQuantizationConfig(rate_loss_norm_mode="per_splat"),
-                        entropy_context_config=SmolEntropyContextConfig(
-                            mlp_config=SmolProbabilityMLPConfig(
-                                feat_dim=8,
-                                rotation_dim=3,
-                                q_base_rotation=0.08,
-                                feat_geom_ctx=use_ctx,
-                                feat_geom_ctx_mode=ctx_mode,
-                                feat_geom_ctx_hidden=16,
-                                gmm_components=2,
-                            ),
-                        ),
-                        octree_depth=12,
-                    )
-                )
-                hooks.on_enter_feature_compression(model, global_step=20_000)
-                hooks.on_enter_coordinate_compression(model, global_step=30_000)
-                assert model.entropy_context is not None
-                with torch.no_grad():
-                    if model.entropy_context.mlp_h.geom_mod is not None:
-                        model.entropy_context.mlp_h.geom_mod[-1].weight.normal_(0.0, 0.1)
-                    if model.entropy_context.mlp_h.geom_res is not None:
-                        model.entropy_context.mlp_h.geom_res[-1].weight.normal_(0.0, 0.1)
+    def test_gmm2_package_float16_roundtrip(self) -> None:
+        model = SmolGaussianModel(
+            feat_dim=8,
+            octree_depth=12,
+            octree_embedding_dim=8,
+            mlp_hidden_dim=32,
+            octree_hidden_dim=16,
+            mlp_num_layers=3,
+            positional_encoding="octree",
+            use_mlp_scaling=False,
+            use_explicit_rotation=True,
+            device="cuda",
+        )
+        model.create_from_pcd(_make_pcd(64), spatial_lr_scale=1.0)
+        hooks = SmolCoordinateCompressionHooks(
+            SmolCoordinateCompressionConfig(
+                quant_config=SmolQuantizationConfig(rate_loss_norm_mode="per_splat"),
+                entropy_context_config=SmolEntropyContextConfig(
+                    mlp_config=SmolProbabilityMLPConfig(
+                        feat_dim=8,
+                        rotation_dim=3,
+                        q_base_rotation=0.08,
+                        gmm_components=2,
+                    ),
+                ),
+                octree_depth=12,
+            )
+        )
+        hooks.on_enter_feature_compression(model, global_step=20_000)
+        hooks.on_enter_coordinate_compression(model, global_step=30_000)
 
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    zip_path = os.path.join(tmpdir, f"gmm2_{use_ctx}_{ctx_mode}.zip")
-                    enc = export_smol_package(
-                        model=model,
-                        zip_path=zip_path,
-                        mlp_dtype="float16",
-                        context_batch_size=19,
-                        return_int_cdf_hashes=True,
-                    )
-                    dec = decode_smol_package(
-                        zip_path=zip_path,
-                        device="cuda",
-                        verify_integrity=True,
-                        return_int_cdf_hashes=True,
-                    )
-                    self.assertEqual(
-                        enc["manifest"]["probability_model_config"]["mlp_h"]["gmm_components"], 2
-                    )
-                    self.assertEqual(
-                        enc["feature_stats"].int_cdf_hashes,
-                        dec["feature_decode_stats"].int_cdf_hashes,
-                    )
-                    self.assertEqual(
-                        enc["scaling_stats"].int_cdf_hashes,
-                        dec["scaling_decode_stats"].int_cdf_hashes,
-                    )
-                    self.assertEqual(
-                        enc["rotation_stats"].int_cdf_hashes,
-                        dec["rotation_decode_stats"].int_cdf_hashes,
-                    )
-                    self.assertTrue(torch.equal(enc["feature_symbols"], dec["feature_symbols"]))
-                    self.assertTrue(torch.equal(enc["scaling_symbols"], dec["scaling_symbols"]))
-                    self.assertTrue(torch.equal(enc["rotation_symbols"], dec["rotation_symbols"]))
-                    self.assertTrue(torch.equal(enc["quantized_feature"], dec["quantized_feature"]))
-                    self.assertTrue(torch.equal(enc["quantized_log_scaling"], dec["quantized_log_scaling"]))
-                    self.assertTrue(torch.equal(enc["quantized_rotation"], dec["quantized_rotation"]))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = os.path.join(tmpdir, "gmm2_fp16.zip")
+            enc = export_smol_package(
+                model=model,
+                zip_path=zip_path,
+                mlp_dtype="float16",
+                context_batch_size=19,
+                return_int_cdf_hashes=True,
+            )
+            dec = decode_smol_package(
+                zip_path=zip_path,
+                device="cuda",
+                verify_integrity=True,
+                return_int_cdf_hashes=True,
+            )
+            self.assertEqual(
+                enc["manifest"]["probability_model_config"]["mlp_h"]["gmm_components"], 2
+            )
+            self.assertEqual(
+                enc["feature_stats"].int_cdf_hashes,
+                dec["feature_decode_stats"].int_cdf_hashes,
+            )
+            self.assertEqual(
+                enc["scaling_stats"].int_cdf_hashes,
+                dec["scaling_decode_stats"].int_cdf_hashes,
+            )
+            self.assertEqual(
+                enc["rotation_stats"].int_cdf_hashes,
+                dec["rotation_decode_stats"].int_cdf_hashes,
+            )
+            self.assertTrue(torch.equal(enc["feature_symbols"], dec["feature_symbols"]))
+            self.assertTrue(torch.equal(enc["scaling_symbols"], dec["scaling_symbols"]))
+            self.assertTrue(torch.equal(enc["rotation_symbols"], dec["rotation_symbols"]))
+            self.assertTrue(torch.equal(enc["quantized_feature"], dec["quantized_feature"]))
+            self.assertTrue(torch.equal(enc["quantized_log_scaling"], dec["quantized_log_scaling"]))
+            self.assertTrue(torch.equal(enc["quantized_rotation"], dec["quantized_rotation"]))
 
 
 if __name__ == "__main__":

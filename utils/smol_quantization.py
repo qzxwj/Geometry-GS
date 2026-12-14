@@ -973,16 +973,12 @@ def prepare_compression_batch(
     scale_param_mode = validate_scale_param_mode(
         getattr(model, "scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
     )
-    use_feat_geom_ctx = bool(
-        model.entropy_context is not None and model.entropy_context.mlp_h.config.feat_geom_ctx
-    )
     entropy_params = model.predict_entropy_parameters(
         xyz=xyz,
         mode=entropy_mode,
         detach_coords=detach_coords,
         chunk_size=chunk_size,
         return_stats=return_stats,
-        return_pre_h2=use_feat_geom_ctx,
     )
 
     scaling_step = entropy_params.scaling_step
@@ -1036,48 +1032,17 @@ def prepare_compression_batch(
                 raise RuntimeError("model.get_rotation_raw is None when use_explicit_rotation=True.")
         return _quant_or_decode(raw_rot, rotation_step, rotation_symbols)
 
-    if not use_feat_geom_ctx:
-        # Preserve exact baseline RNG draw order (feature -> scaling -> rotation) when disabled.
-        quantized_feature, out_feature_symbols = _quant_or_decode(
-            (model.get_feature if norm_mode != "decode" else None),
-            entropy_params.feature_step,
-            feature_symbols,
-        )
-        quantized_log_scaling, out_scaling_symbols = _quant_or_decode(
-            (model.get_scaling_controller_raw if norm_mode != "decode" else None),
-            scaling_step,
-            scaling_symbols,
-        )
-        quantized_rotation, out_rotation_symbols = _quant_or_decode_rotation()
-    else:
-        # Strictly causal order: scale & rotation -> Pass 2 feature entropy -> feature.
-        quantized_log_scaling, out_scaling_symbols = _quant_or_decode(
-            (model.get_scaling_controller_raw if norm_mode != "decode" else None),
-            scaling_step,
-            scaling_symbols,
-        )
-        quantized_rotation, out_rotation_symbols = _quant_or_decode_rotation()
-        # Detach geometry inputs in train mode so feature rate loss never distorts explicit 3D geometry.
-        q_s_ctx = quantized_log_scaling.detach() if norm_mode == "train" else quantized_log_scaling
-        q_r_ctx = (
-            (quantized_rotation.detach() if norm_mode == "train" else quantized_rotation)
-            if (has_explicit_rot and quantized_rotation is not None)
-            else None
-        )
-        assert model.entropy_context is not None
-        entropy_params = model.entropy_context.predict_feature_entropy_parameters(
-            base_params=entropy_params,
-            quantized_log_scaling=q_s_ctx,
-            quantized_rotation=q_r_ctx,
-            scale_param_mode=scale_param_mode,
-            chunk_size=chunk_size,
-            mode=entropy_mode,
-        )
-        quantized_feature, out_feature_symbols = _quant_or_decode(
-            (model.get_feature if norm_mode != "decode" else None),
-            entropy_params.feature_step,
-            feature_symbols,
-        )
+    quantized_feature, out_feature_symbols = _quant_or_decode(
+        (model.get_feature if norm_mode != "decode" else None),
+        entropy_params.feature_step,
+        feature_symbols,
+    )
+    quantized_log_scaling, out_scaling_symbols = _quant_or_decode(
+        (model.get_scaling_controller_raw if norm_mode != "decode" else None),
+        scaling_step,
+        scaling_symbols,
+    )
+    quantized_rotation, out_rotation_symbols = _quant_or_decode_rotation()
 
     effective_scaling_controller = activate_quantized_scaling_controller(
         quantized_log_scaling,

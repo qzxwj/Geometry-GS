@@ -384,7 +384,6 @@ def export_smol_package(
             context_config=model.entropy_context.config,
             device=device,
         )
-        use_feat_geom_ctx = bool(ser_ctx.config.mlp_config.feat_geom_ctx)
         scale_param_mode = validate_scale_param_mode(
             getattr(model, "scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
         )
@@ -393,7 +392,6 @@ def export_smol_package(
             mode="encode",
             detach_coords=True,
             chunk_size=int(context_batch_size),
-            return_pre_h2=use_feat_geom_ctx,
         )
         quantized_log_scaling, scaling_symbols = hard_quantization(
             raw=model._scaling_controller.detach(),
@@ -415,15 +413,6 @@ def export_smol_package(
                 step=ep.rotation_step,
                 max_abs_symbol=MAX_ABS_SYMBOL,
                 check_bounds=True,
-            )
-        if use_feat_geom_ctx:
-            ep = ser_ctx.predict_feature_entropy_parameters(
-                base_params=ep,
-                quantized_log_scaling=quantized_log_scaling,
-                quantized_rotation=(quantized_rotation if use_explicit_rotation else None),
-                scale_param_mode=scale_param_mode,
-                chunk_size=int(context_batch_size),
-                mode="encode",
             )
         quantized_feature, feature_symbols = hard_quantization(
             raw=model._feature.detach(),
@@ -1017,7 +1006,6 @@ def decode_smol_package(
         context_config=ctx_cfg,
         device=target_dev,
     )
-    use_feat_geom_ctx = bool(ser_ctx.config.mlp_config.feat_geom_ctx)
     decoded_scale_mode = validate_scale_param_mode(
         manifest.get("scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
     )
@@ -1026,12 +1014,11 @@ def decode_smol_package(
         mode="decode",
         detach_coords=True,
         chunk_size=context_batch_size,
-        return_pre_h2=use_feat_geom_ctx,
     )
     _sync_if_cuda(target_dev)
     context_reconstruct_ms = (time.perf_counter() - t_ctx0) * 1000.0
 
-    # Step G & H: Causal decode order: scales & rotations -> optional Pass 2 feature CDF -> features
+    # Step G & H: Decode scales, optional rotations, and features
     _sync_if_cuda(target_dev)
     t_attr0 = time.perf_counter()
     scaling_symbols, quantized_log_scaling, scaling_decode_stats = decode_attributes(
@@ -1063,15 +1050,6 @@ def decode_smol_package(
             mean2=ep.rotation_mean2,
             std2=ep.rotation_std2,
             weight1=ep.rotation_weight1,
-        )
-    if use_feat_geom_ctx:
-        ep = ser_ctx.predict_feature_entropy_parameters(
-            base_params=ep,
-            quantized_log_scaling=quantized_log_scaling,
-            quantized_rotation=(quantized_rotation if rot_dim > 0 else None),
-            scale_param_mode=decoded_scale_mode,
-            chunk_size=context_batch_size,
-            mode="decode",
         )
     feature_symbols, quantized_feature, feature_decode_stats = decode_attributes(
         payload=blobs["features.smolac"],

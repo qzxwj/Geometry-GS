@@ -46,17 +46,10 @@ DEFAULT_ROTATION_DIM: int = 0
 DEFAULT_SCALE_DOMAIN: str = "log"
 SUPPORTED_SCALE_STEP_MODES: Tuple[str, ...] = ("shared", "dual")
 DEFAULT_SCALE_STEP_MODE: str = "shared"
-DEFAULT_FEAT_GEOM_CTX: bool = False
-SUPPORTED_FEAT_GEOM_CTX_MODES: Tuple[str, ...] = ("film", "res_mlp", "split_film")
-DEFAULT_FEAT_GEOM_CTX_MODE: str = "film"
-DEFAULT_FEAT_GEOM_CTX_HIDDEN: int = 32
 SUPPORTED_GMM_COMPONENTS: Tuple[int, ...] = (1, 2)
 DEFAULT_GMM_COMPONENTS: int = 1
 GMM2_TAIL_STD_RAW_BIAS_INIT: float = 1.0
 GMM2_CORE_WEIGHT_RAW_BIAS_INIT: float = 0.85
-FEAT_GEOM_CTX_SCALE_CLAMP_MIN: float = -12.0
-FEAT_GEOM_CTX_SCALE_CLAMP_MAX: float = 6.0
-FEAT_GEOM_CTX_SCALE_FACTOR: float = 0.25
 
 DEFAULT_HASH_LR_INIT: float = 0.005
 DEFAULT_HASH_LR_FINAL: float = 1e-5
@@ -91,76 +84,6 @@ def _validate_positive_int(name: str, value: Any, min_val: int = 1) -> int:
     return int(value)
 
 
-def compute_self_geometry_context(
-    log_scales: torch.Tensor,
-    rotation_v_rp: Optional[torch.Tensor] = None,
-    scale_param_mode: str = "unordered_log",
-) -> torch.Tensor:
-    """Compute strictly O24/D2-invariant per-Gaussian self-geometry context [N, 9] (or [N, 3] without rot).
-
-    Features:
-      - 3 dims: 0.25 * clamp(sort_desc(log_scales), -12, 6)  (preserves absolute area & anisotropy)
-      - 6 dims (when rotation_v_rp is provided): upper-triangular elements of
-            tilde_Sigma = R(v_rp) diag(softmax(2 * log_scales)) R(v_rp)^T in [-1, 1]^6
-        which is strictly invariant to O24 axis permutations, D2 sign flips, and circular spin.
-    """
-    if not isinstance(log_scales, torch.Tensor):
-        raise TypeError(f"log_scales must be a torch.Tensor, got {type(log_scales).__name__}.")
-    if log_scales.ndim != 2 or log_scales.shape[1] != 3:
-        raise ValueError(f"log_scales must have shape [N, 3], got {tuple(log_scales.shape)}.")
-    n_pts = int(log_scales.shape[0])
-    out_dim = 9 if rotation_v_rp is not None else 3
-    if rotation_v_rp is not None:
-        if not isinstance(rotation_v_rp, torch.Tensor):
-            raise TypeError(
-                f"rotation_v_rp must be a torch.Tensor, got {type(rotation_v_rp).__name__}."
-            )
-        if rotation_v_rp.ndim != 2 or tuple(rotation_v_rp.shape) != (n_pts, 3):
-            raise ValueError(
-                f"rotation_v_rp must have shape ({n_pts}, 3), got {tuple(rotation_v_rp.shape)}."
-            )
-        if rotation_v_rp.device != log_scales.device:
-            raise ValueError(
-                f"Device mismatch: log_scales on {log_scales.device}, rotation_v_rp on {rotation_v_rp.device}."
-            )
-    if n_pts == 0:
-        return torch.empty((0, out_dim), dtype=torch.float32, device=log_scales.device)
-
-    with torch.cuda.amp.autocast(enabled=False):
-        ls = log_scales.float()
-        if str(scale_param_mode) == "canonical_ordered":
-            from utils.smol_quantization import canonical_scale_raw_to_log_scales
-
-            ls = canonical_scale_raw_to_log_scales(ls, clamp_deltas_nonneg=True)
-        s_clamped = ls.clamp(FEAT_GEOM_CTX_SCALE_CLAMP_MIN, FEAT_GEOM_CTX_SCALE_CLAMP_MAX)
-        s_ord = torch.sort(s_clamped, dim=-1, descending=True).values
-        s_feat = s_ord * FEAT_GEOM_CTX_SCALE_FACTOR
-
-        if rotation_v_rp is None:
-            return s_feat.contiguous()
-
-        from utils.general_utils import build_rotation
-        from utils.smol_quantization import v_rp_to_quaternion
-
-        q_unit = v_rp_to_quaternion(rotation_v_rp.float())
-        r_mat = build_rotation(q_unit)
-        # Note: w_eig uses s_clamped in the SAME axis order as r_mat columns for exact O24 invariance.
-        w_eig = torch.softmax(2.0 * s_clamped, dim=-1)
-        s_mat = torch.bmm(r_mat * w_eig.unsqueeze(1), r_mat.transpose(1, 2))
-        sigma_tilde_6 = torch.stack(
-            (
-                s_mat[:, 0, 0],
-                s_mat[:, 0, 1],
-                s_mat[:, 0, 2],
-                s_mat[:, 1, 1],
-                s_mat[:, 1, 2],
-                s_mat[:, 2, 2],
-            ),
-            dim=-1,
-        )
-        return torch.cat((s_feat, sigma_tilde_6), dim=-1).contiguous()
-
-
 @dataclass(frozen=True)
 class SmolProbabilityMLPConfig:
     """Architecture and parameterization configuration for Smol-GS MLP_h (Table A6)."""
@@ -179,9 +102,6 @@ class SmolProbabilityMLPConfig:
     q_base_delta: Optional[float] = None
     rotation_dim: int = DEFAULT_ROTATION_DIM
     q_base_rotation: float = DEFAULT_Q_BASE_ROTATION
-    feat_geom_ctx: bool = DEFAULT_FEAT_GEOM_CTX
-    feat_geom_ctx_mode: str = DEFAULT_FEAT_GEOM_CTX_MODE
-    feat_geom_ctx_hidden: int = DEFAULT_FEAT_GEOM_CTX_HIDDEN
     gmm_components: int = DEFAULT_GMM_COMPONENTS
 
     def __post_init__(self) -> None:
@@ -259,29 +179,6 @@ class SmolProbabilityMLPConfig:
         object.__setattr__(self, "rotation_dim", r_dim)
         object.__setattr__(self, "q_base_rotation", q_br)
 
-        fg_ctx = bool(self.feat_geom_ctx)
-        fg_mode = str(self.feat_geom_ctx_mode)
-        if fg_mode not in SUPPORTED_FEAT_GEOM_CTX_MODES:
-            raise ValueError(
-                f"Unsupported feat_geom_ctx_mode {self.feat_geom_ctx_mode!r}; "
-                f"expected one of {SUPPORTED_FEAT_GEOM_CTX_MODES}."
-            )
-        fg_hid = _validate_positive_int(
-            "feat_geom_ctx_hidden", int(self.feat_geom_ctx_hidden), min_val=1
-        )
-        fg_mode_resolved = fg_mode if fg_ctx else DEFAULT_FEAT_GEOM_CTX_MODE
-        if fg_ctx and fg_mode_resolved == "split_film" and h_dim < 2:
-            raise ValueError(
-                f"hidden_dim must be >= 2 for feat_geom_ctx_mode='split_film', got {h_dim}."
-            )
-        object.__setattr__(self, "feat_geom_ctx", fg_ctx)
-        object.__setattr__(self, "feat_geom_ctx_mode", fg_mode_resolved)
-        object.__setattr__(
-            self,
-            "feat_geom_ctx_hidden",
-            (fg_hid if fg_ctx else DEFAULT_FEAT_GEOM_CTX_HIDDEN),
-        )
-
         gmm_k = _validate_positive_int("gmm_components", self.gmm_components, min_val=1)
         if gmm_k not in SUPPORTED_GMM_COMPONENTS:
             raise ValueError(
@@ -293,12 +190,6 @@ class SmolProbabilityMLPConfig:
     def dist_params_per_channel(self) -> int:
         # K=1: (mean, std_raw) -> 2; K=2: (mean1, std1_raw, mean2, std2_raw, weight1_raw) -> 5
         return 3 * self.gmm_components - 1
-
-    @property
-    def feat_geom_ctx_input_dim(self) -> int:
-        if not self.feat_geom_ctx:
-            return 0
-        return 9 if self.rotation_dim > 0 else 3
 
     @property
     def effective_q_base_s1(self) -> float:
@@ -377,10 +268,6 @@ class SmolProbabilityMLPConfig:
         if self.rotation_dim > 0:
             out["rotation_dim"] = int(self.rotation_dim)
             out["q_base_rotation"] = float(self.q_base_rotation)
-        if self.feat_geom_ctx:
-            out["feat_geom_ctx"] = True
-            out["feat_geom_ctx_mode"] = str(self.feat_geom_ctx_mode)
-            out["feat_geom_ctx_hidden"] = int(self.feat_geom_ctx_hidden)
         if self.gmm_components != DEFAULT_GMM_COMPONENTS:
             out["gmm_components"] = int(self.gmm_components)
         return out
@@ -404,13 +291,6 @@ class SmolProbabilityMLPConfig:
             q_base_delta=(None if raw_delta is None else float(raw_delta)),
             rotation_dim=int(data.get("rotation_dim", DEFAULT_ROTATION_DIM)),
             q_base_rotation=float(data.get("q_base_rotation", DEFAULT_Q_BASE_ROTATION)),
-            feat_geom_ctx=bool(data.get("feat_geom_ctx", DEFAULT_FEAT_GEOM_CTX)),
-            feat_geom_ctx_mode=str(
-                data.get("feat_geom_ctx_mode", DEFAULT_FEAT_GEOM_CTX_MODE)
-            ),
-            feat_geom_ctx_hidden=int(
-                data.get("feat_geom_ctx_hidden", DEFAULT_FEAT_GEOM_CTX_HIDDEN)
-            ),
             gmm_components=int(data.get("gmm_components", DEFAULT_GMM_COMPONENTS)),
         )
 
@@ -505,7 +385,6 @@ class EntropyParameters:
     rotation_weight1: Optional[torch.Tensor] = None
     hash_feature: Optional[torch.Tensor] = None
     raw_logits: Optional[torch.Tensor] = None
-    pre_h2: Optional[torch.Tensor] = None
     norm_stats: Optional[Dict[str, Any]] = None
     mode: str = "train"
     scale_domain: str = DEFAULT_SCALE_DOMAIN
@@ -574,7 +453,6 @@ def _concat_entropy_parameter_chunks(
 
     has_hf = all(c.hash_feature is not None for c in chunks)
     has_raw = all(c.raw_logits is not None for c in chunks)
-    has_pre_h2 = all(c.pre_h2 is not None for c in chunks)
     has_rot = all(c.rotation_mean is not None for c in chunks)
     has_gmm_f = all(c.feature_mean2 is not None for c in chunks)
     has_gmm_s = all(c.scaling_mean2 is not None for c in chunks)
@@ -622,7 +500,6 @@ def _concat_entropy_parameter_chunks(
         rotation_weight1=(torch.cat([c.rotation_weight1 for c in chunks], dim=0) if has_gmm_r else None),  # type: ignore[arg-type]
         hash_feature=(torch.cat([c.hash_feature for c in chunks], dim=0) if has_hf else None),  # type: ignore[arg-type]
         raw_logits=(torch.cat([c.raw_logits for c in chunks], dim=0) if has_raw else None),  # type: ignore[arg-type]
-        pre_h2=(torch.cat([c.pre_h2 for c in chunks], dim=0) if has_pre_h2 else None),  # type: ignore[arg-type]
         norm_stats=merged_stats,
         mode=mode,
         scale_domain=chunks[0].scale_domain,
@@ -663,112 +540,33 @@ def _parameterize_quant_step(
     return q_min + (q_base - q_min) * (1.0 + torch.tanh(raw_q))
 
 
-@torch.no_grad()
-def _zero_init_final_linear(seq: Optional[nn.Sequential], name: str) -> None:
-    """Zero-init the final nn.Linear of a conditioning head so step 0 == exact identity."""
-    if seq is None:
-        return
-    last = seq[-1]
-    if not isinstance(last, nn.Linear):
-        raise RuntimeError(f"Expected final module of {name} to be nn.Linear.")
-    last.weight.zero_()
-    if last.bias is not None:
-        last.bias.zero_()
-
-
 class SmolProbabilityMLP(nn.Module):
     """Smol-GS MLP_h predicting Gaussian / 2-GMM distribution parameters and quantization steps.
 
     Architecture (Smol-GS v3 Appendix A.4 Table A6):
       Linear(96, 128) -> ReLU -> Linear(128, 128) -> ReLU -> Linear(128, output_dim)
     No output-layer activation; positivity/mixture constraints are applied post-split.
-    Optionally supports 2-Component GMM across all coded streams (gmm_components=2) and
-    causal Pass-2 self-geometry conditioning for features (film / res_mlp / split_film).
+    Optionally supports 2-Component GMM across all coded streams (gmm_components=2).
     """
 
     def __init__(self, config: Optional[SmolProbabilityMLPConfig] = None) -> None:
         super().__init__()
         self.config = config if config is not None else SmolProbabilityMLPConfig()
         cfg = self.config
-        is_split_film = bool(cfg.feat_geom_ctx and cfg.feat_geom_ctx_mode == "split_film")
-        self._split_geom_dim: int = cfg.hidden_dim // 2
-        self._split_feat_dim: int = cfg.hidden_dim - self._split_geom_dim
-        self.fc3_geom: Optional[nn.Linear] = None
-        self.fc3_feat: Optional[nn.Linear] = None
-        self.geom_mod: Optional[nn.Sequential] = None
-        self.geom_res: Optional[nn.Sequential] = None
-
-        if is_split_film:
-            self.net = nn.Sequential(
-                nn.Linear(cfg.input_dim, cfg.hidden_dim),
-                nn.ReLU(inplace=True),
-                nn.Linear(cfg.hidden_dim, cfg.hidden_dim),
-                nn.ReLU(inplace=True),
-            )
-            d = cfg.dist_params_per_channel
-            feat_out_dim = d * cfg.feat_dim + 1
-            geom_out_dim = cfg.output_dim - feat_out_dim
-            self.fc3_geom = nn.Linear(self._split_geom_dim, geom_out_dim)
-            self.fc3_feat = nn.Linear(self._split_feat_dim, feat_out_dim)
-            self.geom_mod = nn.Sequential(
-                nn.Linear(cfg.feat_geom_ctx_input_dim, cfg.feat_geom_ctx_hidden),
-                nn.ReLU(inplace=True),
-                nn.Linear(cfg.feat_geom_ctx_hidden, 2 * self._split_feat_dim),
-            )
-            self._init_gmm_component_biases()
-            self._init_step_adjustment_rows_zero()
-            _zero_init_final_linear(self.geom_mod, "geom_mod")
-        else:
-            self.net = nn.Sequential(
-                nn.Linear(cfg.input_dim, cfg.hidden_dim),
-                nn.ReLU(inplace=True),
-                nn.Linear(cfg.hidden_dim, cfg.hidden_dim),
-                nn.ReLU(inplace=True),
-                nn.Linear(cfg.hidden_dim, cfg.output_dim),
-            )
-            self._init_gmm_component_biases()
-            self._init_step_adjustment_rows_zero()
-            if cfg.feat_geom_ctx:
-                if cfg.feat_geom_ctx_mode == "film":
-                    self.geom_mod = nn.Sequential(
-                        nn.Linear(cfg.feat_geom_ctx_input_dim, cfg.feat_geom_ctx_hidden),
-                        nn.ReLU(inplace=True),
-                        nn.Linear(cfg.feat_geom_ctx_hidden, 2 * cfg.hidden_dim),
-                    )
-                    _zero_init_final_linear(self.geom_mod, "geom_mod")
-                elif cfg.feat_geom_ctx_mode == "res_mlp":
-                    d = cfg.dist_params_per_channel
-                    self.geom_res = nn.Sequential(
-                        nn.Linear(
-                            cfg.hidden_dim + cfg.feat_geom_ctx_input_dim,
-                            cfg.feat_geom_ctx_hidden,
-                        ),
-                        nn.ReLU(inplace=True),
-                        nn.Linear(cfg.feat_geom_ctx_hidden, d * cfg.feat_dim + 1),
-                    )
-                    _zero_init_final_linear(self.geom_res, "geom_res")
-                else:
-                    raise ValueError(f"Unsupported feat_geom_ctx_mode {cfg.feat_geom_ctx_mode!r}.")
+        self.net = nn.Sequential(
+            nn.Linear(cfg.input_dim, cfg.hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(cfg.hidden_dim, cfg.hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(cfg.hidden_dim, cfg.output_dim),
+        )
+        self._init_gmm_component_biases()
+        self._init_step_adjustment_rows_zero()
 
     @torch.no_grad()
     def _init_gmm_component_biases(self) -> None:
         """Break component symmetry at step 0 when gmm_components == 2 (core vs broader tail)."""
         if self.config.gmm_components != 2:
-            return
-        c = self.config.feat_dim
-        r = self.config.rotation_dim
-        if self.fc3_geom is not None and self.fc3_feat is not None:
-            if self.fc3_feat.bias is not None:
-                self.fc3_feat.bias[3 * c : 4 * c].fill_(GMM2_TAIL_STD_RAW_BIAS_INIT)
-                self.fc3_feat.bias[4 * c : 5 * c].fill_(GMM2_CORE_WEIGHT_RAW_BIAS_INIT)
-            if self.fc3_geom.bias is not None:
-                # scaling: [0..15] -> std2 [9:12], w1 [12:15]
-                self.fc3_geom.bias[9:12].fill_(GMM2_TAIL_STD_RAW_BIAS_INIT)
-                self.fc3_geom.bias[12:15].fill_(GMM2_CORE_WEIGHT_RAW_BIAS_INIT)
-                if r > 0:
-                    off = 15
-                    self.fc3_geom.bias[off + 3 * r : off + 4 * r].fill_(GMM2_TAIL_STD_RAW_BIAS_INIT)
-                    self.fc3_geom.bias[off + 4 * r : off + 5 * r].fill_(GMM2_CORE_WEIGHT_RAW_BIAS_INIT)
             return
         out_layer = self.net[-1]
         if not isinstance(out_layer, nn.Linear) or out_layer.bias is None:
@@ -788,16 +586,6 @@ class SmolProbabilityMLP(nn.Module):
     def _init_step_adjustment_rows_zero(self) -> None:
         """Zero-init the final step-adjustment output rows so initial step equals Q_base."""
         d = self.config.dist_params_per_channel
-        if self.fc3_geom is not None and self.fc3_feat is not None:
-            c = self.config.feat_dim
-            g_q_start = d * (3 + self.config.rotation_dim)
-            self.fc3_feat.weight[d * c : d * c + 1].zero_()
-            if self.fc3_feat.bias is not None:
-                self.fc3_feat.bias[d * c : d * c + 1].zero_()
-            self.fc3_geom.weight[g_q_start:].zero_()
-            if self.fc3_geom.bias is not None:
-                self.fc3_geom.bias[g_q_start:].zero_()
-            return
         out_layer = self.net[-1]
         if not isinstance(out_layer, nn.Linear):
             raise RuntimeError("Expected final module of MLP_h to be nn.Linear.")
@@ -820,33 +608,21 @@ class SmolProbabilityMLP(nn.Module):
         total_params = 0
         total_tensors = 0
 
-        def _append_linear(layer_index: Union[int, str], layer: nn.Linear) -> None:
-            nonlocal total_params, total_tensors
-            w_num = int(layer.weight.numel())
-            b_num = int(layer.bias.numel()) if layer.bias is not None else 0
-            layer_params = w_num + b_num
-            total_params += layer_params
-            total_tensors += 2 if layer.bias is not None else 1
-            layer_stats.append(
-                {
-                    "layer_index": layer_index,
-                    "in_features": int(layer.in_features),
-                    "out_features": int(layer.out_features),
-                    "params": layer_params,
-                }
-            )
-
         for idx, layer in enumerate(self.net):
             if isinstance(layer, nn.Linear):
-                _append_linear(idx, layer)
-        for prefix, layer in (("fc3_geom", self.fc3_geom), ("fc3_feat", self.fc3_feat)):
-            if layer is not None:
-                _append_linear(prefix, layer)
-        for prefix, submod in (("geom_mod", self.geom_mod), ("geom_res", self.geom_res)):
-            if submod is not None:
-                for idx, layer in enumerate(submod):
-                    if isinstance(layer, nn.Linear):
-                        _append_linear(f"{prefix}.{idx}", layer)
+                w_num = int(layer.weight.numel())
+                b_num = int(layer.bias.numel()) if layer.bias is not None else 0
+                layer_params = w_num + b_num
+                total_params += layer_params
+                total_tensors += 2 if layer.bias is not None else 1
+                layer_stats.append(
+                    {
+                        "layer_index": idx,
+                        "in_features": int(layer.in_features),
+                        "out_features": int(layer.out_features),
+                        "params": layer_params,
+                    }
+                )
         return {
             "num_linear_layers": len(layer_stats),
             "num_tensors": total_tensors,
@@ -879,24 +655,6 @@ class SmolProbabilityMLP(nn.Module):
             )
         return net_dev
 
-    def _assemble_split_raw_logits(
-        self,
-        feat_logits: torch.Tensor,
-        geom_logits: torch.Tensor,
-    ) -> torch.Tensor:
-        c = self.config.feat_dim
-        d = self.config.dist_params_per_channel
-        g_ms_dim = d * (3 + self.config.rotation_dim)
-        return torch.cat(
-            (
-                feat_logits[:, 0 : d * c],
-                geom_logits[:, 0 : g_ms_dim],
-                feat_logits[:, d * c : d * c + 1],
-                geom_logits[:, g_ms_dim:],
-            ),
-            dim=-1,
-        )
-
     def _parameterize_scaling_steps(
         self,
         raw_q_parts: List[torch.Tensor],
@@ -912,163 +670,17 @@ class SmolProbabilityMLP(nn.Module):
         raw_q_s = raw_q_parts[0]
         return _parameterize_quant_step(raw_q_s, cfg.q_base_scaling, cfg.q_min), raw_q_s
 
-    def forward_raw_with_pre_h2(
-        self, hash_feature: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Compute unconstrained raw logits and pre-ReLU 2nd hidden state pre_h2 [N, hidden_dim]."""
-        self._validate_hash_feature(hash_feature)
-
-        with torch.cuda.amp.autocast(enabled=False):
-            if hash_feature.shape[0] == 0:
-                return (
-                    torch.empty(
-                        (0, self.config.output_dim),
-                        dtype=torch.float32,
-                        device=hash_feature.device,
-                    ),
-                    torch.empty(
-                        (0, self.config.hidden_dim),
-                        dtype=torch.float32,
-                        device=hash_feature.device,
-                    ),
-                )
-            h1 = self.net[1](self.net[0](hash_feature))
-            pre_h2 = self.net[2](h1)
-            if self.fc3_geom is not None and self.fc3_feat is not None:
-                h_g = self._split_geom_dim
-                geom_logits = self.fc3_geom(F.relu(pre_h2[:, :h_g]))
-                feat_logits = self.fc3_feat(F.relu(pre_h2[:, h_g:]))
-                return self._assemble_split_raw_logits(feat_logits, geom_logits), pre_h2
-            h2 = F.relu(pre_h2)
-            raw_logits = self.net[4](h2)
-            return raw_logits, pre_h2
-
     def forward_raw(self, hash_feature: torch.Tensor) -> torch.Tensor:
         """Compute unconstrained [N, output_dim] raw logits from [N, 96] hash_feature."""
-        raw_logits, _ = self.forward_raw_with_pre_h2(hash_feature)
-        return raw_logits
-
-    def _forward_feature_from_pre_h2_full(
-        self,
-        pre_h2: torch.Tensor,
-        geom_ctx: torch.Tensor,
-    ) -> Tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        Optional[torch.Tensor],
-        Optional[torch.Tensor],
-        Optional[torch.Tensor],
-    ]:
-        """Predict feature distribution + step (supports both 1-Gaussian and 2-Component GMM)."""
-        if not self.config.feat_geom_ctx or (self.geom_mod is None and self.geom_res is None):
-            raise RuntimeError("forward_feature_from_pre_h2 requires feat_geom_ctx=True.")
-        if not isinstance(pre_h2, torch.Tensor) or not isinstance(geom_ctx, torch.Tensor):
-            raise TypeError("pre_h2 and geom_ctx must be torch.Tensor instances.")
-        if pre_h2.ndim != 2 or pre_h2.shape[1] != self.config.hidden_dim:
-            raise ValueError(
-                f"pre_h2 must have shape [N, {self.config.hidden_dim}], got {tuple(pre_h2.shape)}."
-            )
-        if geom_ctx.ndim != 2 or geom_ctx.shape != (pre_h2.shape[0], self.config.feat_geom_ctx_input_dim):
-            raise ValueError(
-                f"geom_ctx must have shape ({pre_h2.shape[0]}, {self.config.feat_geom_ctx_input_dim}), "
-                f"got {tuple(geom_ctx.shape)}."
-            )
-        if pre_h2.dtype != torch.float32 or geom_ctx.dtype != torch.float32:
-            raise ValueError(
-                f"pre_h2 and geom_ctx must be float32, got {pre_h2.dtype} and {geom_ctx.dtype}."
-            )
-        net_dev = self.net[0].weight.device
-        if pre_h2.device != net_dev or geom_ctx.device != net_dev:
-            raise ValueError(
-                f"Device mismatch: pre_h2={pre_h2.device}, geom_ctx={geom_ctx.device}, MLP_h={net_dev}."
-            )
-        if not torch.isfinite(pre_h2).all() or not torch.isfinite(geom_ctx).all():
-            raise ValueError("pre_h2 or geom_ctx contains NaN or Inf values.")
-
-        cfg = self.config
-        c = cfg.feat_dim
-        d = cfg.dist_params_per_channel
-        f_dist_dim = d * c
+        self._validate_hash_feature(hash_feature)
         with torch.cuda.amp.autocast(enabled=False):
-            if pre_h2.shape[0] == 0:
-                empty_f = torch.empty((0, c), dtype=torch.float32, device=net_dev)
-                empty_q = torch.empty((0, 1), dtype=torch.float32, device=net_dev)
-                if cfg.gmm_components == 2:
-                    return empty_f, empty_f, empty_q, empty_q, empty_f, empty_f, empty_f
-                return empty_f, empty_f, empty_q, empty_q, None, None, None
-
-            if cfg.feat_geom_ctx_mode == "split_film":
-                if self.geom_mod is None or self.fc3_feat is None:
-                    raise RuntimeError(
-                        "geom_mod and fc3_feat must be initialized under feat_geom_ctx_mode='split_film'."
-                    )
-                pre_h2_feat = pre_h2[:, self._split_geom_dim :]
-                mod = self.geom_mod(geom_ctx)
-                raw_gamma, beta = torch.chunk(mod, 2, dim=-1)
-                h2_feat = F.relu(pre_h2_feat * (1.0 + torch.tanh(raw_gamma)) + beta)
-                feat_logits = self.fc3_feat(h2_feat)
-                f_ms = feat_logits[:, 0:f_dist_dim]
-                raw_q_f = feat_logits[:, f_dist_dim : f_dist_dim + 1]
-            else:
-                out_layer = self.net[-1]
-                if not isinstance(out_layer, nn.Linear):
-                    raise RuntimeError("Expected final module of MLP_h to be nn.Linear.")
-                q_f_idx = d * (c + 3 + cfg.rotation_dim)
-                bias = out_layer.bias
-
-                if cfg.feat_geom_ctx_mode == "film":
-                    if self.geom_mod is None:
-                        raise RuntimeError("geom_mod is None under feat_geom_ctx_mode='film'.")
-                    mod = self.geom_mod(geom_ctx)
-                    raw_gamma, beta = torch.chunk(mod, 2, dim=-1)
-                    h2_feat = F.relu(pre_h2 * (1.0 + torch.tanh(raw_gamma)) + beta)
-                    f_ms = F.linear(
-                        h2_feat,
-                        out_layer.weight[0:f_dist_dim],
-                        (bias[0:f_dist_dim] if bias is not None else None),
-                    )
-                    raw_q_f = F.linear(
-                        h2_feat,
-                        out_layer.weight[q_f_idx : q_f_idx + 1],
-                        (bias[q_f_idx : q_f_idx + 1] if bias is not None else None),
-                    )
-                elif cfg.feat_geom_ctx_mode == "res_mlp":
-                    if self.geom_res is None:
-                        raise RuntimeError("geom_res is None under feat_geom_ctx_mode='res_mlp'.")
-                    h2 = F.relu(pre_h2)
-                    f_ms_base = F.linear(
-                        h2,
-                        out_layer.weight[0:f_dist_dim],
-                        (bias[0:f_dist_dim] if bias is not None else None),
-                    )
-                    raw_q_f_base = F.linear(
-                        h2,
-                        out_layer.weight[q_f_idx : q_f_idx + 1],
-                        (bias[q_f_idx : q_f_idx + 1] if bias is not None else None),
-                    )
-                    res_in = torch.cat((h2.detach(), geom_ctx), dim=-1)
-                    res = self.geom_res(res_in)
-                    f_ms = f_ms_base + res[:, 0:f_dist_dim]
-                    raw_q_f = raw_q_f_base + res[:, f_dist_dim : f_dist_dim + 1]
-                else:
-                    raise ValueError(f"Unsupported feat_geom_ctx_mode {cfg.feat_geom_ctx_mode!r}.")
-
-            f_mean, f_std, f_mean2, f_std2, f_w1 = _parameterize_stream_logits(
-                f_ms, dim=c, sigma_min=cfg.sigma_min, gmm_components=cfg.gmm_components
-            )
-            feature_step = _parameterize_quant_step(raw_q_f, cfg.q_base_feature, cfg.q_min)
-            return f_mean, f_std, raw_q_f, feature_step, f_mean2, f_std2, f_w1
-
-    def forward_feature_from_pre_h2(
-        self,
-        pre_h2: torch.Tensor,
-        geom_ctx: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Predict primary feature (mean, std, raw_q_f, step) conditioned on decoded self geometry."""
-        fm, fs, rq, fst, _, _, _ = self._forward_feature_from_pre_h2_full(pre_h2, geom_ctx)
-        return fm, fs, rq, fst
+            if hash_feature.shape[0] == 0:
+                return torch.empty(
+                    (0, self.config.output_dim),
+                    dtype=torch.float32,
+                    device=hash_feature.device,
+                )
+            return self.net(hash_feature)
 
     def split_and_parameterize(
         self,
@@ -1077,7 +689,6 @@ class SmolProbabilityMLP(nn.Module):
         norm_stats: Optional[Dict[str, Any]] = None,
         mode: str = "train",
         return_raw_logits: bool = False,
-        pre_h2: Optional[torch.Tensor] = None,
     ) -> EntropyParameters:
         """Split raw logits and apply positivity/mixture parameterizations."""
         if not isinstance(raw_logits, torch.Tensor):
@@ -1164,7 +775,6 @@ class SmolProbabilityMLP(nn.Module):
             rotation_weight1=rotation_weight1,
             hash_feature=hash_feature,
             raw_logits=(raw_logits if return_raw_logits else None),
-            pre_h2=pre_h2,
             norm_stats=norm_stats,
             mode=mode,
             scale_domain=cfg.scale_domain,
@@ -1180,128 +790,14 @@ class SmolProbabilityMLP(nn.Module):
         mode: str = "train",
         return_hash_feature: bool = False,
         return_raw_logits: bool = False,
-        return_pre_h2: bool = False,
     ) -> EntropyParameters:
-        if self.fc3_geom is not None and self.fc3_feat is not None:
-            net_dev = self._validate_hash_feature(hash_feature)
-            cfg = self.config
-            c = cfg.feat_dim
-            r = cfg.rotation_dim
-            d = cfg.dist_params_per_channel
-            with torch.cuda.amp.autocast(enabled=False):
-                if hash_feature.shape[0] == 0:
-                    empty_raw = torch.empty(
-                        (0, cfg.output_dim), dtype=torch.float32, device=net_dev
-                    )
-                    empty_pre = torch.empty(
-                        (0, cfg.hidden_dim), dtype=torch.float32, device=net_dev
-                    )
-                    return self.split_and_parameterize(
-                        raw_logits=empty_raw,
-                        hash_feature=(hash_feature if return_hash_feature else None),
-                        norm_stats=norm_stats,
-                        mode=mode,
-                        return_raw_logits=return_raw_logits,
-                        pre_h2=(empty_pre if return_pre_h2 else None),
-                    )
-                h1 = self.net[1](self.net[0](hash_feature))
-                pre_h2 = self.net[2](h1)
-                h_g = self._split_geom_dim
-                # Keep geom_logits and feat_logits unconcatenated so autograd branches stay decoupled.
-                geom_logits = self.fc3_geom(F.relu(pre_h2[:, :h_g]))
-                feat_logits = self.fc3_feat(F.relu(pre_h2[:, h_g:]))
-                if not torch.isfinite(geom_logits).all() or not torch.isfinite(feat_logits).all():
-                    raise ValueError("split_film logits contain NaN or Inf values.")
-
-                feature_mean, feature_std, feature_mean2, feature_std2, feature_weight1 = _parameterize_stream_logits(
-                    feat_logits[:, 0 : d * c],
-                    dim=c,
-                    sigma_min=cfg.sigma_min,
-                    gmm_components=cfg.gmm_components,
-                )
-                raw_q_f = feat_logits[:, d * c : d * c + 1]
-                feature_step = _parameterize_quant_step(raw_q_f, cfg.q_base_feature, cfg.q_min)
-
-                g_sections: List[int] = [d * 3]
-                if r > 0:
-                    g_sections.append(d * r)
-                num_q_s = 2 if cfg.scale_step_mode == "dual" else 1
-                g_sections.extend([1] * num_q_s)
-                if r > 0:
-                    g_sections.append(1)
-                g_parts = list(torch.split(geom_logits, split_size_or_sections=g_sections, dim=-1))
-                g_idx = 0
-                scaling_mean, scaling_std, scaling_mean2, scaling_std2, scaling_weight1 = _parameterize_stream_logits(
-                    g_parts[g_idx], dim=3, sigma_min=cfg.sigma_min, gmm_components=cfg.gmm_components
-                )
-                g_idx += 1
-                rotation_mean: Optional[torch.Tensor] = None
-                rotation_std: Optional[torch.Tensor] = None
-                rotation_mean2: Optional[torch.Tensor] = None
-                rotation_std2: Optional[torch.Tensor] = None
-                rotation_weight1: Optional[torch.Tensor] = None
-                raw_q_r: Optional[torch.Tensor] = None
-                rotation_step: Optional[torch.Tensor] = None
-                if r > 0:
-                    rotation_mean, rotation_std, rotation_mean2, rotation_std2, rotation_weight1 = _parameterize_stream_logits(
-                        g_parts[g_idx], dim=r, sigma_min=cfg.sigma_min, gmm_components=cfg.gmm_components
-                    )
-                    g_idx += 1
-                scaling_step, raw_q_s = self._parameterize_scaling_steps(
-                    g_parts[g_idx : g_idx + num_q_s]
-                )
-                g_idx += num_q_s
-                if r > 0:
-                    raw_q_r = g_parts[g_idx]
-                    rotation_step = _parameterize_quant_step(raw_q_r, cfg.q_base_rotation, cfg.q_min)
-
-                assembled_raw = (
-                    self._assemble_split_raw_logits(feat_logits, geom_logits)
-                    if return_raw_logits
-                    else None
-                )
-
-                return EntropyParameters(
-                    feature_mean=feature_mean,
-                    feature_std=feature_std,
-                    scaling_mean=scaling_mean,
-                    scaling_std=scaling_std,
-                    feature_quant_adjustment=raw_q_f,
-                    scaling_quant_adjustment=raw_q_s,
-                    feature_step=feature_step,
-                    scaling_step=scaling_step,
-                    rotation_mean=rotation_mean,
-                    rotation_std=rotation_std,
-                    rotation_quant_adjustment=raw_q_r,
-                    rotation_step=rotation_step,
-                    feature_mean2=feature_mean2,
-                    feature_std2=feature_std2,
-                    feature_weight1=feature_weight1,
-                    scaling_mean2=scaling_mean2,
-                    scaling_std2=scaling_std2,
-                    scaling_weight1=scaling_weight1,
-                    rotation_mean2=rotation_mean2,
-                    rotation_std2=rotation_std2,
-                    rotation_weight1=rotation_weight1,
-                    hash_feature=(hash_feature if return_hash_feature else None),
-                    raw_logits=assembled_raw,
-                    pre_h2=(pre_h2 if return_pre_h2 else None),
-                    norm_stats=norm_stats,
-                    mode=mode,
-                    scale_domain=cfg.scale_domain,
-                    std_parameterization="standard_deviation",
-                    scale_step_mode=cfg.scale_step_mode,
-                    gmm_components=int(cfg.gmm_components),
-                )
-
-        raw_logits, pre_h2 = self.forward_raw_with_pre_h2(hash_feature)
+        raw_logits = self.forward_raw(hash_feature)
         return self.split_and_parameterize(
             raw_logits=raw_logits,
             hash_feature=(hash_feature if return_hash_feature else None),
             norm_stats=norm_stats,
             mode=mode,
             return_raw_logits=return_raw_logits,
-            pre_h2=(pre_h2 if return_pre_h2 else None),
         )
 
 
@@ -1368,7 +864,6 @@ class SmolEntropyContextModel(nn.Module):
         return_hash_feature: bool,
         return_raw_logits: bool,
         return_stats: bool,
-        return_pre_h2: bool = False,
     ) -> EntropyParameters:
         hash_res = self.hash_grid(
             xyz_chunk,
@@ -1390,7 +885,6 @@ class SmolEntropyContextModel(nn.Module):
             mode=mode,
             return_hash_feature=return_hash_feature,
             return_raw_logits=return_raw_logits,
-            return_pre_h2=return_pre_h2,
         )
 
     def predict_entropy_parameters(
@@ -1404,7 +898,6 @@ class SmolEntropyContextModel(nn.Module):
         return_hash_feature: bool = False,
         return_raw_logits: bool = False,
         return_stats: bool = False,
-        return_pre_h2: bool = False,
     ) -> EntropyParameters:
         """Single unified probability and step predictor shared by train, encode, and decode."""
         if mode not in _VALID_PREDICT_MODES:
@@ -1436,7 +929,6 @@ class SmolEntropyContextModel(nn.Module):
                         return_hash_feature=return_hash_feature,
                         return_raw_logits=return_raw_logits,
                         return_stats=return_stats,
-                        return_pre_h2=return_pre_h2,
                     )
 
                 chunks: List[EntropyParameters] = []
@@ -1452,7 +944,6 @@ class SmolEntropyContextModel(nn.Module):
                             return_hash_feature=return_hash_feature,
                             return_raw_logits=return_raw_logits,
                             return_stats=return_stats,
-                            return_pre_h2=return_pre_h2,
                         )
                     )
                 return _concat_entropy_parameter_chunks(chunks, mode=mode)
@@ -1460,152 +951,6 @@ class SmolEntropyContextModel(nn.Module):
             if deterministic_matmul and xyz.is_cuda:
                 torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
                 torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
-
-    def predict_feature_entropy_parameters(
-        self,
-        base_params: EntropyParameters,
-        quantized_log_scaling: torch.Tensor,
-        quantized_rotation: Optional[torch.Tensor] = None,
-        scale_param_mode: str = "unordered_log",
-        chunk_size: Optional[int] = None,
-        mode: str = "train",
-        keep_pre_h2: bool = False,
-    ) -> EntropyParameters:
-        """Causal Pass 2: condition feature distribution (1-Gaussian or 2-GMM) and Q_f on decoded self geometry."""
-        if mode not in _VALID_PREDICT_MODES:
-            raise ValueError(
-                f"Unsupported mode {mode!r}; expected one of {sorted(_VALID_PREDICT_MODES)}."
-            )
-        if not self.mlp_h.config.feat_geom_ctx:
-            return base_params
-        if base_params.pre_h2 is None:
-            raise RuntimeError(
-                "base_params.pre_h2 is None; call predict_entropy_parameters(..., return_pre_h2=True) first."
-            )
-        if chunk_size is not None:
-            _validate_positive_int("chunk_size", chunk_size, min_val=1)
-        use_rot = self.mlp_h.config.rotation_dim > 0
-        if use_rot and quantized_rotation is None:
-            raise ValueError(
-                "quantized_rotation must be provided when feat_geom_ctx=True and rotation_dim > 0."
-            )
-
-        pre_h2 = base_params.pre_h2
-        num_pts = int(pre_h2.shape[0])
-        if int(quantized_log_scaling.shape[0]) != num_pts:
-            raise ValueError(
-                f"quantized_log_scaling length {int(quantized_log_scaling.shape[0])} != pre_h2 length {num_pts}."
-            )
-        if use_rot and quantized_rotation is not None and int(quantized_rotation.shape[0]) != num_pts:
-            raise ValueError(
-                f"quantized_rotation length {int(quantized_rotation.shape[0])} != pre_h2 length {num_pts}."
-            )
-
-        def _run_slice(
-            pre_slice: torch.Tensor,
-            scale_slice: torch.Tensor,
-            rot_slice: Optional[torch.Tensor],
-        ) -> Tuple[
-            torch.Tensor,
-            torch.Tensor,
-            torch.Tensor,
-            torch.Tensor,
-            Optional[torch.Tensor],
-            Optional[torch.Tensor],
-            Optional[torch.Tensor],
-        ]:
-            geom_ctx = compute_self_geometry_context(
-                log_scales=scale_slice,
-                rotation_v_rp=(rot_slice if use_rot else None),
-                scale_param_mode=scale_param_mode,
-            )
-            return self.mlp_h._forward_feature_from_pre_h2_full(
-                pre_h2=pre_slice,
-                geom_ctx=geom_ctx,
-            )
-
-        deterministic_matmul = mode in ("eval", "encode", "decode")
-        prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
-        prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
-        if deterministic_matmul and pre_h2.is_cuda:
-            torch.backends.cuda.matmul.allow_tf32 = False
-            torch.backends.cudnn.allow_tf32 = False
-
-        try:
-            with torch.cuda.amp.autocast(enabled=False):
-                if chunk_size is None or num_pts <= int(chunk_size):
-                    f_mean, f_std, raw_q_f, f_step, f_mean2, f_std2, f_w1 = _run_slice(
-                        pre_h2,
-                        quantized_log_scaling,
-                        quantized_rotation,
-                    )
-                else:
-                    f_means: List[torch.Tensor] = []
-                    f_stds: List[torch.Tensor] = []
-                    raw_q_fs: List[torch.Tensor] = []
-                    f_steps: List[torch.Tensor] = []
-                    f_mean2s: List[torch.Tensor] = []
-                    f_std2s: List[torch.Tensor] = []
-                    f_w1s: List[torch.Tensor] = []
-                    for start in range(0, num_pts, int(chunk_size)):
-                        end = min(start + int(chunk_size), num_pts)
-                        fm, fs, rq, fst, fm2, fs2, fw1 = _run_slice(
-                            pre_h2[start:end],
-                            quantized_log_scaling[start:end],
-                            (quantized_rotation[start:end] if quantized_rotation is not None else None),
-                        )
-                        f_means.append(fm)
-                        f_stds.append(fs)
-                        raw_q_fs.append(rq)
-                        f_steps.append(fst)
-                        if fm2 is not None and fs2 is not None and fw1 is not None:
-                            f_mean2s.append(fm2)
-                            f_std2s.append(fs2)
-                            f_w1s.append(fw1)
-                    f_mean = torch.cat(f_means, dim=0)
-                    f_std = torch.cat(f_stds, dim=0)
-                    raw_q_f = torch.cat(raw_q_fs, dim=0)
-                    f_step = torch.cat(f_steps, dim=0)
-                    f_mean2 = torch.cat(f_mean2s, dim=0) if f_mean2s else None
-                    f_std2 = torch.cat(f_std2s, dim=0) if f_std2s else None
-                    f_w1 = torch.cat(f_w1s, dim=0) if f_w1s else None
-        finally:
-            if deterministic_matmul and pre_h2.is_cuda:
-                torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
-                torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
-
-        return EntropyParameters(
-            feature_mean=f_mean,
-            feature_std=f_std,
-            scaling_mean=base_params.scaling_mean,
-            scaling_std=base_params.scaling_std,
-            feature_quant_adjustment=raw_q_f,
-            scaling_quant_adjustment=base_params.scaling_quant_adjustment,
-            feature_step=f_step,
-            scaling_step=base_params.scaling_step,
-            rotation_mean=base_params.rotation_mean,
-            rotation_std=base_params.rotation_std,
-            rotation_quant_adjustment=base_params.rotation_quant_adjustment,
-            rotation_step=base_params.rotation_step,
-            feature_mean2=f_mean2,
-            feature_std2=f_std2,
-            feature_weight1=f_w1,
-            scaling_mean2=base_params.scaling_mean2,
-            scaling_std2=base_params.scaling_std2,
-            scaling_weight1=base_params.scaling_weight1,
-            rotation_mean2=base_params.rotation_mean2,
-            rotation_std2=base_params.rotation_std2,
-            rotation_weight1=base_params.rotation_weight1,
-            hash_feature=base_params.hash_feature,
-            raw_logits=base_params.raw_logits,
-            pre_h2=(base_params.pre_h2 if keep_pre_h2 else None),
-            norm_stats=base_params.norm_stats,
-            mode=mode,
-            scale_domain=base_params.scale_domain,
-            std_parameterization=base_params.std_parameterization,
-            scale_step_mode=base_params.scale_step_mode,
-            gmm_components=int(base_params.gmm_components),
-        )
 
     def forward(
         self,
