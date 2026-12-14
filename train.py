@@ -897,8 +897,13 @@ if __name__ == "__main__":
         logger.info(f'using GPU {args.gpu}')
 
     representation = str(getattr(args, "representation", "hac")).lower()
+    if representation in ("geometry_gs", "geometry-gs"):
+        representation = "smol"
     if representation not in ("hac", "smol"):
-        raise ValueError(f"Unsupported representation {args.representation!r}. Expected 'hac' or 'smol'.")
+        raise ValueError(
+            f"Unsupported representation {args.representation!r}. "
+            "Expected 'geometry_gs', 'smol', or 'hac'."
+        )
     if representation == "smol":
         safe_state(args.quiet)
         torch.autograd.set_detect_anomaly(args.detect_anomaly)

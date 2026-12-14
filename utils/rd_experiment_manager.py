@@ -29,8 +29,8 @@ import yaml
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_CONFIG_DIR = os.path.join(REPO_ROOT, "configs", "rd_protocol")
-SUPPORTED_METHODS = ("hac_plus", "smol_gs", "geometry_gs_step1")
-SMOL_LIKE_METHODS = ("smol_gs", "geometry_gs_step1")
+SUPPORTED_METHODS = ("hac_plus", "smol_gs", "geometry_gs_step1", "geometry_gs")
+SMOL_LIKE_METHODS = ("smol_gs", "geometry_gs_step1", "geometry_gs")
 EXPERIMENT_SUBDIRS = ("checkpoints", "compressed", "metrics", "logs", "renders")
 
 
@@ -69,6 +69,9 @@ def load_rd_protocol(config_dir: str = DEFAULT_CONFIG_DIR) -> Dict[str, Any]:
     step1_yaml = os.path.join(abs_dir, "methods", "geometry_gs_step1.yaml")
     if os.path.isfile(step1_yaml):
         methods_map["geometry_gs_step1"] = _read_yaml(step1_yaml)
+    geom_yaml = os.path.join(abs_dir, "methods", "geometry_gs.yaml")
+    if os.path.isfile(geom_yaml):
+        methods_map["geometry_gs"] = _read_yaml(geom_yaml)
 
     datasets = datasets_doc.get("datasets")
     if not isinstance(datasets, dict) or not datasets:
@@ -439,6 +442,52 @@ def build_train_command(
             cmd.extend(["--densify_grad_threshold", str(float(densify_grad_threshold))])
         if _opt("smol_no_export_zip"):
             cmd.append("--smol_no_export_zip")
+        if _opt("smol_use_explicit_rotation"):
+            cmd.append("--smol_use_explicit_rotation")
+        rot_canon_domain = _opt("smol_rotation_canon_domain")
+        if rot_canon_domain is not None:
+            cmd.extend(["--smol_rotation_canon_domain", str(rot_canon_domain)])
+        q_base_rotation = _opt("smol_q_base_rotation")
+        if q_base_rotation is not None:
+            cmd.extend(["--smol_q_base_rotation", str(float(q_base_rotation))])
+        rate_loss_ref_ch = _opt("smol_rate_loss_ref_channels")
+        if rate_loss_ref_ch is not None:
+            cmd.extend(["--smol_rate_loss_ref_channels", str(int(rate_loss_ref_ch))])
+        opacity_reg_penalty = _opt("smol_opacity_reg_penalty")
+        if opacity_reg_penalty is not None:
+            cmd.extend(["--smol_opacity_reg_penalty", str(opacity_reg_penalty)])
+        opacity_reg_cap_tau = _opt("smol_opacity_reg_cap_tau")
+        if opacity_reg_cap_tau is not None:
+            cmd.extend(["--smol_opacity_reg_cap_tau", str(float(opacity_reg_cap_tau))])
+        depth_var_lambda = _opt("smol_depth_var_lambda")
+        if depth_var_lambda is not None and float(depth_var_lambda) > 0.0:
+            cmd.extend(["--smol_depth_var_lambda", str(float(depth_var_lambda))])
+            for dv_key, dv_cast in (
+                ("smol_depth_var_start_step", int),
+                ("smol_depth_var_end_step", int),
+                ("smol_depth_var_ramp_steps", int),
+                ("smol_depth_var_eps_rel", float),
+                ("smol_depth_var_alpha_min", float),
+                ("smol_depth_var_edge_sigma", float),
+            ):
+                dv_val = _opt(dv_key)
+                if dv_val is not None:
+                    cmd.extend([f"--{dv_key}", str(dv_cast(dv_val))])
+        gmm_components = _opt("smol_gmm_components")
+        if gmm_components is not None and int(gmm_components) > 1:
+            cmd.extend(["--smol_gmm_components", str(int(gmm_components))])
+        stage3_prune_mode = _opt("smol_stage3_prune_mode")
+        if stage3_prune_mode is not None and str(stage3_prune_mode) != "opacity":
+            cmd.extend(["--smol_stage3_prune_mode", str(stage3_prune_mode)])
+            for s3_key, s3_cast in (
+                ("smol_stage3_d1_threshold", float),
+                ("smol_stage3_d1_max_round_frac", float),
+                ("smol_stage3_d1_stop_step", int),
+                ("smol_stage3_d1_dead_eps", float),
+            ):
+                s3_val = _opt(s3_key)
+                if s3_val is not None:
+                    cmd.extend([f"--{s3_key}", str(s3_cast(s3_val))])
         if mc.get("start_checkpoint"):
             cmd.extend(["--start_checkpoint", str(mc["start_checkpoint"])])
 
