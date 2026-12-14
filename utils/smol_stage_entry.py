@@ -642,6 +642,10 @@ def run_smol_stage_training(
     q_base_scaling = None if raw_q_s is None else float(raw_q_s)
     raw_q_r = getattr(cli_args, "smol_q_base_rotation", None)
     q_base_rotation = None if raw_q_r is None else float(raw_q_r)
+    feat_geom_ctx = bool(getattr(cli_args, "smol_feat_geom_ctx", False))
+    feat_geom_ctx_mode = str(getattr(cli_args, "smol_feat_geom_ctx_mode", "film"))
+    feat_geom_ctx_hidden = int(getattr(cli_args, "smol_feat_geom_ctx_hidden", 32))
+    gmm_components = int(getattr(cli_args, "smol_gmm_components", 1))
     rotation_canon_domain = str(getattr(cli_args, "smol_rotation_canon_domain", "o24"))
     use_explicit_rotation = bool(getattr(dataset, "smol_use_explicit_rotation", False))
     scale_step_mode = str(getattr(cli_args, "smol_scale_step_mode", "shared"))
@@ -773,6 +777,10 @@ def run_smol_stage_training(
                         q_base_delta=q_base_delta,
                         rotation_dim=(3 if use_explicit_rotation else 0),
                         q_base_rotation=resolved_q_r,
+                        feat_geom_ctx=feat_geom_ctx,
+                        feat_geom_ctx_mode=feat_geom_ctx_mode,
+                        feat_geom_ctx_hidden=feat_geom_ctx_hidden,
+                        gmm_components=gmm_components,
                     ),
                     lr_start_step=resolved_lr_start,
                 ),
@@ -1195,6 +1203,10 @@ def run_smol_stage_training(
             "q_base_feature": q_base_feature,
             "q_base_scaling": q_base_scaling,
             "q_base_rotation": q_base_rotation,
+            "feat_geom_ctx": bool(feat_geom_ctx),
+            "feat_geom_ctx_mode": str(feat_geom_ctx_mode),
+            "feat_geom_ctx_hidden": int(feat_geom_ctx_hidden),
+            "gmm_components": int(gmm_components),
             "q_base_s1": q_base_s1,
             "q_base_delta": q_base_delta,
             "use_prefilter": bool(config.use_prefilter),

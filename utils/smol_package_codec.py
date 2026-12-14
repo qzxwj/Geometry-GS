@@ -384,17 +384,16 @@ def export_smol_package(
             context_config=model.entropy_context.config,
             device=device,
         )
+        use_feat_geom_ctx = bool(ser_ctx.config.mlp_config.feat_geom_ctx)
+        scale_param_mode = validate_scale_param_mode(
+            getattr(model, "scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
+        )
         ep: EntropyParameters = ser_ctx.predict_entropy_parameters(
             xyz=canonical_xyz,
             mode="encode",
             detach_coords=True,
             chunk_size=int(context_batch_size),
-        )
-        quantized_feature, feature_symbols = hard_quantization(
-            raw=model._feature.detach(),
-            step=ep.feature_step,
-            max_abs_symbol=MAX_ABS_SYMBOL,
-            check_bounds=True,
+            return_pre_h2=use_feat_geom_ctx,
         )
         quantized_log_scaling, scaling_symbols = hard_quantization(
             raw=model._scaling_controller.detach(),
@@ -417,8 +416,20 @@ def export_smol_package(
                 max_abs_symbol=MAX_ABS_SYMBOL,
                 check_bounds=True,
             )
-        scale_param_mode = validate_scale_param_mode(
-            getattr(model, "scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
+        if use_feat_geom_ctx:
+            ep = ser_ctx.predict_feature_entropy_parameters(
+                base_params=ep,
+                quantized_log_scaling=quantized_log_scaling,
+                quantized_rotation=(quantized_rotation if use_explicit_rotation else None),
+                scale_param_mode=scale_param_mode,
+                chunk_size=int(context_batch_size),
+                mode="encode",
+            )
+        quantized_feature, feature_symbols = hard_quantization(
+            raw=model._feature.detach(),
+            step=ep.feature_step,
+            max_abs_symbol=MAX_ABS_SYMBOL,
+            check_bounds=True,
         )
         effective_scaling = activate_quantized_scaling_controller(
             quantized_log_scaling,
@@ -462,6 +473,9 @@ def export_smol_package(
             max_span=MAX_SYMBOL_SPAN,
             cuda_chunk_size=int(cuda_chunk_size),
             return_int_cdf_hashes=bool(return_int_cdf_hashes),
+            mean2=ep.feature_mean2,
+            std2=ep.feature_std2,
+            weight1=ep.feature_weight1,
         )
         _sync_if_cuda(device)
         feature_encode_ms = (time.perf_counter() - t_f0) * 1000.0
@@ -477,6 +491,9 @@ def export_smol_package(
             max_span=MAX_SYMBOL_SPAN,
             cuda_chunk_size=int(cuda_chunk_size),
             return_int_cdf_hashes=bool(return_int_cdf_hashes),
+            mean2=ep.scaling_mean2,
+            std2=ep.scaling_std2,
+            weight1=ep.scaling_weight1,
         )
         _sync_if_cuda(device)
         scaling_encode_ms = (time.perf_counter() - t_s0) * 1000.0
@@ -498,6 +515,9 @@ def export_smol_package(
                 max_span=MAX_SYMBOL_SPAN,
                 cuda_chunk_size=int(cuda_chunk_size),
                 return_int_cdf_hashes=bool(return_int_cdf_hashes),
+                mean2=ep.rotation_mean2,
+                std2=ep.rotation_std2,
+                weight1=ep.rotation_weight1,
             )
             _sync_if_cuda(device)
             rotation_encode_ms = (time.perf_counter() - t_r0) * 1000.0
@@ -997,27 +1017,23 @@ def decode_smol_package(
         context_config=ctx_cfg,
         device=target_dev,
     )
+    use_feat_geom_ctx = bool(ser_ctx.config.mlp_config.feat_geom_ctx)
+    decoded_scale_mode = validate_scale_param_mode(
+        manifest.get("scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
+    )
     ep: EntropyParameters = ser_ctx.predict_entropy_parameters(
         xyz=canonical_xyz,
         mode="decode",
         detach_coords=True,
         chunk_size=context_batch_size,
+        return_pre_h2=use_feat_geom_ctx,
     )
     _sync_if_cuda(target_dev)
     context_reconstruct_ms = (time.perf_counter() - t_ctx0) * 1000.0
 
-    # Step G & H: Decode Feature & Scaling Controller streams -> hard symbols & dequantized tensors
+    # Step G & H: Causal decode order: scales & rotations -> optional Pass 2 feature CDF -> features
     _sync_if_cuda(target_dev)
     t_attr0 = time.perf_counter()
-    feature_symbols, quantized_feature, feature_decode_stats = decode_attributes(
-        payload=blobs["features.smolac"],
-        mean=ep.feature_mean,
-        std=ep.feature_std,
-        step=ep.feature_step,
-        expected_shape=(num_pts, feat_dim),
-        max_cdf_bytes=max_cdf_bytes,
-        return_int_cdf_hashes=bool(return_int_cdf_hashes),
-    )
     scaling_symbols, quantized_log_scaling, scaling_decode_stats = decode_attributes(
         payload=blobs["scales.smolac"],
         mean=ep.scaling_mean,
@@ -1026,6 +1042,9 @@ def decode_smol_package(
         expected_shape=(num_pts, scaling_dim),
         max_cdf_bytes=max_cdf_bytes,
         return_int_cdf_hashes=bool(return_int_cdf_hashes),
+        mean2=ep.scaling_mean2,
+        std2=ep.scaling_std2,
+        weight1=ep.scaling_weight1,
     )
     rotation_symbols: Optional[torch.Tensor] = None
     quantized_rotation: Optional[torch.Tensor] = None
@@ -1041,9 +1060,30 @@ def decode_smol_package(
             expected_shape=(num_pts, rot_dim),
             max_cdf_bytes=max_cdf_bytes,
             return_int_cdf_hashes=bool(return_int_cdf_hashes),
+            mean2=ep.rotation_mean2,
+            std2=ep.rotation_std2,
+            weight1=ep.rotation_weight1,
         )
-    decoded_scale_mode = validate_scale_param_mode(
-        manifest.get("scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
+    if use_feat_geom_ctx:
+        ep = ser_ctx.predict_feature_entropy_parameters(
+            base_params=ep,
+            quantized_log_scaling=quantized_log_scaling,
+            quantized_rotation=(quantized_rotation if rot_dim > 0 else None),
+            scale_param_mode=decoded_scale_mode,
+            chunk_size=context_batch_size,
+            mode="decode",
+        )
+    feature_symbols, quantized_feature, feature_decode_stats = decode_attributes(
+        payload=blobs["features.smolac"],
+        mean=ep.feature_mean,
+        std=ep.feature_std,
+        step=ep.feature_step,
+        expected_shape=(num_pts, feat_dim),
+        max_cdf_bytes=max_cdf_bytes,
+        return_int_cdf_hashes=bool(return_int_cdf_hashes),
+        mean2=ep.feature_mean2,
+        std2=ep.feature_std2,
+        weight1=ep.feature_weight1,
     )
     effective_scaling = activate_quantized_scaling_controller(
         quantized_log_scaling,

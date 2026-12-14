@@ -550,13 +550,18 @@ def compute_gaussian_likelihood(
     p_min: float = 1e-6,
     interval_half_width_scale: float = 0.5,
     check_inputs: bool = False,
+    mean2: Optional[torch.Tensor] = None,
+    std2: Optional[torch.Tensor] = None,
+    weight1: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Compute interval-integrated Gaussian likelihood using symmetric left-tail erfc.
+    """Compute interval-integrated 1-Gaussian or 2-Component GMM likelihood via symmetric left-tail erfc.
 
     For centered = values - mean and h = interval_half_width_scale * step:
         upper = (-|centered| + h) / std
         lower = (-|centered| - h) / std
         p_raw = 0.5 * erfc(-upper / sqrt(2)) - 0.5 * erfc(-lower / sqrt(2))
+        When (mean2, std2, weight1) are provided (2-Component GMM):
+        p_raw = weight1 * p_raw_1 + (1 - weight1) * p_raw_2
         p     = ProbabilityLowerBound(p_raw, p_min)
 
     By symmetry around 0, folding centered to -|centered| avoids right-tail
@@ -566,6 +571,13 @@ def compute_gaussian_likelihood(
     _validate_2d_pair(values, mean, "values", "mean", allow_second_col_broadcast=False)
     _validate_2d_pair(values, std, "values", "std", allow_second_col_broadcast=False)
     _validate_2d_pair(values, step, "values", "step", allow_second_col_broadcast=True)
+    is_gmm2 = (mean2 is not None) or (std2 is not None) or (weight1 is not None)
+    if is_gmm2:
+        if mean2 is None or std2 is None or weight1 is None:
+            raise ValueError("mean2, std2, and weight1 must all be provided together for 2-GMM.")
+        _validate_2d_pair(values, mean2, "values", "mean2", allow_second_col_broadcast=False)
+        _validate_2d_pair(values, std2, "values", "std2", allow_second_col_broadcast=False)
+        _validate_2d_pair(values, weight1, "values", "weight1", allow_second_col_broadcast=False)
 
     p_min_val = float(p_min)
     half_scale = float(interval_half_width_scale)
@@ -582,18 +594,28 @@ def compute_gaussian_likelihood(
 
     step_full = _expand_step(step, (values.shape[0], values.shape[1]))
     if check_inputs:
-        for name, tensor in (
+        checks = [
             ("values", values),
             ("mean", mean),
             ("std", std),
             ("step", step_full),
-        ):
+        ]
+        if is_gmm2:
+            assert mean2 is not None and std2 is not None and weight1 is not None
+            checks.extend([("mean2", mean2), ("std2", std2), ("weight1", weight1)])
+        for name, tensor in checks:
             if not bool(torch.isfinite(tensor.detach()).all().item()):
                 raise ValueError(f"{name} contains non-finite values in compute_gaussian_likelihood.")
         if not bool((std.detach() > 0.0).all().item()):
             raise ValueError("std must be strictly positive in compute_gaussian_likelihood.")
         if not bool((step_full.detach() > 0.0).all().item()):
             raise ValueError("step must be strictly positive in compute_gaussian_likelihood.")
+        if is_gmm2:
+            assert std2 is not None and weight1 is not None
+            if not bool((std2.detach() > 0.0).all().item()):
+                raise ValueError("std2 must be strictly positive in compute_gaussian_likelihood.")
+            if not bool(((weight1.detach() >= 0.0) & (weight1.detach() <= 1.0)).all().item()):
+                raise ValueError("weight1 must be in [0, 1] in compute_gaussian_likelihood.")
 
     centered = values - mean
     neg_abs_centered = -torch.abs(centered)
@@ -605,6 +627,13 @@ def compute_gaussian_likelihood(
     cdf_upper = 0.5 * torch.erfc(-upper * _INV_SQRT2)
     cdf_lower = 0.5 * torch.erfc(-lower * _INV_SQRT2)
     likelihood_raw = cdf_upper - cdf_lower
+    if is_gmm2:
+        assert mean2 is not None and std2 is not None and weight1 is not None
+        neg_abs_c2 = -torch.abs(values - mean2)
+        upper2 = (neg_abs_c2 + half_width) / std2
+        lower2 = (neg_abs_c2 - half_width) / std2
+        raw2 = 0.5 * torch.erfc(-upper2 * _INV_SQRT2) - 0.5 * torch.erfc(-lower2 * _INV_SQRT2)
+        likelihood_raw = weight1 * likelihood_raw + (1.0 - weight1) * raw2
     likelihood = probability_lower_bound(likelihood_raw, p_min=p_min_val)
     return likelihood, likelihood_raw
 
@@ -717,6 +746,9 @@ def compute_gaussian_nll_rate_loss(
         step=feature_step,
         p_min=p_min,
         interval_half_width_scale=0.5,
+        mean2=entropy_params.feature_mean2,
+        std2=entropy_params.feature_std2,
+        weight1=entropy_params.feature_weight1,
     )
     likelihood_s, raw_likelihood_s = compute_gaussian_likelihood(
         values=scaling_values,
@@ -725,6 +757,9 @@ def compute_gaussian_nll_rate_loss(
         step=scaling_step,
         p_min=p_min,
         interval_half_width_scale=0.5,
+        mean2=entropy_params.scaling_mean2,
+        std2=entropy_params.scaling_std2,
+        weight1=entropy_params.scaling_weight1,
     )
 
     bits_f = -torch.log2(likelihood_f)
@@ -745,6 +780,9 @@ def compute_gaussian_nll_rate_loss(
             step=rotation_step,
             p_min=p_min,
             interval_half_width_scale=0.5,
+            mean2=entropy_params.rotation_mean2,
+            std2=entropy_params.rotation_std2,
+            weight1=entropy_params.rotation_weight1,
         )
         bits_r = -torch.log2(likelihood_r)
 
@@ -793,6 +831,9 @@ def compute_gaussian_nll_rate_loss(
                 step=feature_step.detach(),
                 p_min=p_min,
                 interval_half_width_scale=1.0,
+                mean2=(entropy_params.feature_mean2.detach() if entropy_params.feature_mean2 is not None else None),
+                std2=(entropy_params.feature_std2.detach() if entropy_params.feature_std2 is not None else None),
+                weight1=(entropy_params.feature_weight1.detach() if entropy_params.feature_weight1 is not None else None),
             )
             p_s_eq7, _ = compute_gaussian_likelihood(
                 values=scaling_values.detach(),
@@ -801,6 +842,9 @@ def compute_gaussian_nll_rate_loss(
                 step=scaling_step.detach(),
                 p_min=p_min,
                 interval_half_width_scale=1.0,
+                mean2=(entropy_params.scaling_mean2.detach() if entropy_params.scaling_mean2 is not None else None),
+                std2=(entropy_params.scaling_std2.detach() if entropy_params.scaling_std2 is not None else None),
+                weight1=(entropy_params.scaling_weight1.detach() if entropy_params.scaling_weight1 is not None else None),
             )
             eq7_rate_f = float((-torch.log2(p_f_eq7)).sum().item() / splat_denom)
             eq7_rate_s = float((-torch.log2(p_s_eq7)).sum().item() / splat_denom)
@@ -814,6 +858,9 @@ def compute_gaussian_nll_rate_loss(
                     step=rotation_step.detach(),
                     p_min=p_min,
                     interval_half_width_scale=1.0,
+                    mean2=(entropy_params.rotation_mean2.detach() if entropy_params.rotation_mean2 is not None else None),
+                    std2=(entropy_params.rotation_std2.detach() if entropy_params.rotation_std2 is not None else None),
+                    weight1=(entropy_params.rotation_weight1.detach() if entropy_params.rotation_weight1 is not None else None),
                 )
                 eq7_rate_r = float((-torch.log2(p_r_eq7)).sum().item() / splat_denom)
             eq7_rate_total = eq7_rate_f + eq7_rate_s + eq7_rate_r
@@ -923,15 +970,21 @@ def prepare_compression_batch(
 
     xyz = model.get_xyz if override_xyz is None else override_xyz
     entropy_mode = "train" if norm_mode == "train" else ("eval" if norm_mode == "eval_hard" else norm_mode)
+    scale_param_mode = validate_scale_param_mode(
+        getattr(model, "scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
+    )
+    use_feat_geom_ctx = bool(
+        model.entropy_context is not None and model.entropy_context.mlp_h.config.feat_geom_ctx
+    )
     entropy_params = model.predict_entropy_parameters(
         xyz=xyz,
         mode=entropy_mode,
         detach_coords=detach_coords,
         chunk_size=chunk_size,
         return_stats=return_stats,
+        return_pre_h2=use_feat_geom_ctx,
     )
 
-    feature_step = entropy_params.feature_step
     scaling_step = entropy_params.scaling_step
     has_explicit_rot = bool(getattr(model, "use_explicit_rotation", False)) and (
         entropy_params.rotation_step is not None
@@ -941,82 +994,91 @@ def prepare_compression_batch(
     quantized_rotation: Optional[torch.Tensor] = None
     out_rotation_symbols: Optional[torch.Tensor] = None
 
-    if norm_mode == "train":
-        if feature_symbols is not None or scaling_symbols is not None or rotation_symbols is not None:
-            raise ValueError("Symbols cannot be passed in mode='train'.")
-        raw_feature = model.get_feature
-        raw_log_scaling = model.get_scaling_controller_raw
-        quantized_feature = training_quantization(raw_feature, feature_step, generator=generator)
-        quantized_log_scaling = training_quantization(
-            raw_log_scaling, scaling_step, generator=generator
-        )
-        out_feature_symbols: Optional[torch.Tensor] = None
-        out_scaling_symbols: Optional[torch.Tensor] = None
-        if has_explicit_rot:
-            assert rotation_step is not None
-            raw_rot = model.get_rotation_raw
-            if raw_rot is None:
-                raise RuntimeError("model.get_rotation_raw is None when use_explicit_rotation=True.")
-            quantized_rotation = training_quantization(raw_rot, rotation_step, generator=generator)
-    elif norm_mode in ("eval_hard", "encode"):
-        if feature_symbols is not None or scaling_symbols is not None or rotation_symbols is not None:
+    if norm_mode == "decode":
+        if feature_symbols is None or scaling_symbols is None:
+            raise ValueError("feature_symbols and scaling_symbols must be provided in mode='decode'.")
+        if has_explicit_rot and rotation_symbols is None:
             raise ValueError(
-                f"Symbols cannot be passed in mode={mode!r}."
+                "rotation_symbols must be provided in mode='decode' when rotation coding is active."
             )
-        raw_feature = model.get_feature
-        raw_log_scaling = model.get_scaling_controller_raw
-        quantized_feature, out_feature_symbols = hard_quantization(
-            raw=raw_feature,
-            step=feature_step,
-            max_abs_symbol=max_abs_symbol,
-            check_bounds=check_symbol_bounds,
-        )
-        quantized_log_scaling, out_scaling_symbols = hard_quantization(
-            raw=raw_log_scaling,
-            step=scaling_step,
-            max_abs_symbol=max_abs_symbol,
-            check_bounds=check_symbol_bounds,
-        )
-        if has_explicit_rot:
-            assert rotation_step is not None
-            raw_rot = model.get_rotation_raw
-            if raw_rot is None:
-                raise RuntimeError("model.get_rotation_raw is None when use_explicit_rotation=True.")
-            quantized_rotation, out_rotation_symbols = hard_quantization(
-                raw=raw_rot,
-                step=rotation_step,
+    elif feature_symbols is not None or scaling_symbols is not None or rotation_symbols is not None:
+        if norm_mode == "train":
+            raise ValueError("Symbols cannot be passed in mode='train'.")
+        raise ValueError(f"Symbols cannot be passed in mode={mode!r}.")
+
+    def _quant_or_decode(
+        raw: Optional[torch.Tensor],
+        step: torch.Tensor,
+        symbols: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        if norm_mode == "train":
+            assert raw is not None
+            return training_quantization(raw, step, generator=generator), None
+        if norm_mode in ("eval_hard", "encode"):
+            assert raw is not None
+            return hard_quantization(
+                raw=raw,
+                step=step,
                 max_abs_symbol=max_abs_symbol,
                 check_bounds=check_symbol_bounds,
             )
-    else:  # norm_mode == "decode"
-        if feature_symbols is None or scaling_symbols is None:
-            raise ValueError("feature_symbols and scaling_symbols must be provided in mode='decode'.")
-        quantized_feature = dequantization(
-            symbols=feature_symbols,
-            step=feature_step,
-            check_bounds=check_symbol_bounds,
-        )
-        quantized_log_scaling = dequantization(
-            symbols=scaling_symbols,
-            step=scaling_step,
-            check_bounds=check_symbol_bounds,
-        )
-        out_feature_symbols = feature_symbols
-        out_scaling_symbols = scaling_symbols
-        if has_explicit_rot:
-            assert rotation_step is not None
-            if rotation_symbols is None:
-                raise ValueError("rotation_symbols must be provided in mode='decode' when rotation coding is active.")
-            quantized_rotation = dequantization(
-                symbols=rotation_symbols,
-                step=rotation_step,
-                check_bounds=check_symbol_bounds,
-            )
-            out_rotation_symbols = rotation_symbols
+        assert symbols is not None
+        return dequantization(symbols=symbols, step=step, check_bounds=check_symbol_bounds), symbols
 
-    scale_param_mode = validate_scale_param_mode(
-        getattr(model, "scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
-    )
+    def _quant_or_decode_rotation() -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        if not has_explicit_rot:
+            return None, None
+        assert rotation_step is not None
+        raw_rot: Optional[torch.Tensor] = None
+        if norm_mode != "decode":
+            raw_rot = model.get_rotation_raw
+            if raw_rot is None:
+                raise RuntimeError("model.get_rotation_raw is None when use_explicit_rotation=True.")
+        return _quant_or_decode(raw_rot, rotation_step, rotation_symbols)
+
+    if not use_feat_geom_ctx:
+        # Preserve exact baseline RNG draw order (feature -> scaling -> rotation) when disabled.
+        quantized_feature, out_feature_symbols = _quant_or_decode(
+            (model.get_feature if norm_mode != "decode" else None),
+            entropy_params.feature_step,
+            feature_symbols,
+        )
+        quantized_log_scaling, out_scaling_symbols = _quant_or_decode(
+            (model.get_scaling_controller_raw if norm_mode != "decode" else None),
+            scaling_step,
+            scaling_symbols,
+        )
+        quantized_rotation, out_rotation_symbols = _quant_or_decode_rotation()
+    else:
+        # Strictly causal order: scale & rotation -> Pass 2 feature entropy -> feature.
+        quantized_log_scaling, out_scaling_symbols = _quant_or_decode(
+            (model.get_scaling_controller_raw if norm_mode != "decode" else None),
+            scaling_step,
+            scaling_symbols,
+        )
+        quantized_rotation, out_rotation_symbols = _quant_or_decode_rotation()
+        # Detach geometry inputs in train mode so feature rate loss never distorts explicit 3D geometry.
+        q_s_ctx = quantized_log_scaling.detach() if norm_mode == "train" else quantized_log_scaling
+        q_r_ctx = (
+            (quantized_rotation.detach() if norm_mode == "train" else quantized_rotation)
+            if (has_explicit_rot and quantized_rotation is not None)
+            else None
+        )
+        assert model.entropy_context is not None
+        entropy_params = model.entropy_context.predict_feature_entropy_parameters(
+            base_params=entropy_params,
+            quantized_log_scaling=q_s_ctx,
+            quantized_rotation=q_r_ctx,
+            scale_param_mode=scale_param_mode,
+            chunk_size=chunk_size,
+            mode=entropy_mode,
+        )
+        quantized_feature, out_feature_symbols = _quant_or_decode(
+            (model.get_feature if norm_mode != "decode" else None),
+            entropy_params.feature_step,
+            feature_symbols,
+        )
+
     effective_scaling_controller = activate_quantized_scaling_controller(
         quantized_log_scaling,
         check_finite=check_finite_scaling,

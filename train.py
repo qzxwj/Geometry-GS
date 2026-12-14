@@ -764,6 +764,32 @@ if __name__ == "__main__":
         help="Symmetry canonicalization domain at Stage 4 quat -> Classical RP v_rp conversion ('o24': 24-fold Liu et al. 2025; 'd2': 4-fold sign-flip).",
     )
     parser.add_argument(
+        "--smol_feat_geom_ctx",
+        action="store_true",
+        default=False,
+        help="Condition MLP_h feature entropy head on decoded/quantized self geometry (sorted log_s + normalized ellipsoid tensor tilde_Sigma).",
+    )
+    parser.add_argument(
+        "--smol_feat_geom_ctx_mode",
+        type=str,
+        choices=["film", "res_mlp", "split_film"],
+        default="film",
+        help="Conditioning architecture when --smol_feat_geom_ctx is enabled ('film': Pre-ReLU FiLM on shared pre_h2; 'res_mlp': detached residual head on [h2.detach(), g_self]; 'split_film': decoupled 64/64 fc2+fc3 branches with Pre-ReLU FiLM on the 64-dim feature branch only).",
+    )
+    parser.add_argument(
+        "--smol_feat_geom_ctx_hidden",
+        type=int,
+        default=32,
+        help="Hidden width of the geometry conditioning head when --smol_feat_geom_ctx is enabled (default 32 -> +17.1 KB fp16 for film, +9.7 KB fp16 for res_mlp).",
+    )
+    parser.add_argument(
+        "--smol_gmm_components",
+        type=int,
+        choices=[1, 2],
+        default=1,
+        help="Number of Gaussian mixture components per channel in MLP_h entropy model (1: single Gaussian baseline; 2: 2-Component GMM across scales, rotations, and features).",
+    )
+    parser.add_argument(
         "--smol_scale_step_mode",
         type=str,
         choices=["shared", "dual"],
