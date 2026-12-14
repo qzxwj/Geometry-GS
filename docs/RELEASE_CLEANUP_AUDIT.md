@@ -77,3 +77,14 @@ Per hard constraints (zero parameter changes, zero metric drift, preserve Smol-G
 | `scripts/run_mipnerf360_geometry_gs.py` | Release-named Mip-NeRF 360 runner using `configs/rd_protocol/methods/geometry_gs.yaml` |
 | `tests/test_geometry_gs_release.py` | Regression tests for `geometry_gs.yaml`, `--representation geometry_gs`, and alias parity |
 | `README.md` | Release-grade Geometry-GS documentation with full Smol-GS v3 baseline provenance & reproduction guide |
+
+---
+
+## 5. Commit Breakdown on `release/geometry-gs-cleanup`
+
+1. `0511cd6` — `feat: establish clean 5-innovation Geometry-GS baseline on release branch`
+2. `92dd5a2` — `docs: add mark-before-delete release cleanup audit manifest`
+3. `b459404` — `chore: remove verified-unused HAC++ template leftovers and superseded zip runner`
+4. `375b6aa` — `chore: organize legacy step docs, handoffs, plans, and verify scripts into archive dirs`
+5. `063f937` — `feat: add unified Geometry-GS RD config, representation alias, and release entry scripts`
+6. *(Final docs commit)* — `docs: rewrite README.md for Geometry-GS release with Smol-GS baseline provenance`
