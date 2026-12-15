@@ -28,6 +28,18 @@ from utils.smol_adc import (
     densify_gaussians,
     prune_gaussians_by_criteria,
 )
+from utils.smol_canonicalization import (
+    SUPPORTED_ROTATION_CANON_MODES,
+    canonicalize_model_scales_and_rotations,
+)
+from utils.smol_depth_compactness import (
+    SmolDepthCompactnessConfig,
+    compute_ray_depth_compactness_loss,
+)
+from utils.smol_stage3_pruning import (
+    SmolStage3D1PruningConfig,
+    execute_stage3_d1_pruning,
+)
 from utils.system_utils import mkdir_p
 
 
@@ -660,8 +672,45 @@ class SmolTrainerConfig:
     grad_spike_skip_norm: float = 0.0
     compaction_opacity_avg_mode: Optional[str] = None
     compaction_opacity_threshold: Optional[float] = None
+    canonicalize_at_step: Optional[int] = None
+    canonicalize_distill_steps: int = 800
+    canonicalize_rotation_mode: str = "canonical_qw_max"
+    scale_order_lambda: float = 0.0
+    scale_order_start_step: int = 500
+    scale_order_ramp_steps: int = 2000
+    depth_compact: SmolDepthCompactnessConfig = field(
+        default_factory=SmolDepthCompactnessConfig
+    )
+    stage3_d1_prune: SmolStage3D1PruningConfig = field(
+        default_factory=SmolStage3D1PruningConfig
+    )
 
     def __post_init__(self) -> None:
+        if not math.isfinite(float(self.scale_order_lambda)) or float(self.scale_order_lambda) < 0.0:
+            raise ValueError(
+                f"scale_order_lambda must be finite and >= 0.0, got {self.scale_order_lambda}."
+            )
+        if int(self.scale_order_start_step) < 0:
+            raise ValueError(
+                f"scale_order_start_step must be >= 0, got {self.scale_order_start_step}."
+            )
+        if int(self.scale_order_ramp_steps) < 0:
+            raise ValueError(
+                f"scale_order_ramp_steps must be >= 0, got {self.scale_order_ramp_steps}."
+            )
+        if self.canonicalize_at_step is not None and int(self.canonicalize_at_step) < 0:
+            raise ValueError(
+                f"canonicalize_at_step must be None or >= 0, got {self.canonicalize_at_step}."
+            )
+        if int(self.canonicalize_distill_steps) < 0:
+            raise ValueError(
+                f"canonicalize_distill_steps must be >= 0, got {self.canonicalize_distill_steps}."
+            )
+        if str(self.canonicalize_rotation_mode) not in SUPPORTED_ROTATION_CANON_MODES:
+            raise ValueError(
+                f"Unsupported canonicalize_rotation_mode {self.canonicalize_rotation_mode!r}; "
+                f"expected one of {SUPPORTED_ROTATION_CANON_MODES}."
+            )
         if self.compaction_opacity_avg_mode is not None and self.compaction_opacity_avg_mode not in (
             "visible",
             "window_steps",
@@ -857,6 +906,7 @@ class SmolStageTrainer:
             )
             override_feature = comp_batch.quantized_feature
             override_scaling = comp_batch.effective_scaling_controller
+            override_rotation = comp_batch.quantized_rotation
         elif decision.enable_feature_compression:
             comp_batch = self.scheduler.compression_hooks.prepare_feature_compression_step(
                 self.model,
@@ -866,9 +916,11 @@ class SmolStageTrainer:
             )
             override_feature = comp_batch.quantized_feature
             override_scaling = comp_batch.effective_scaling_controller
+            override_rotation = comp_batch.quantized_rotation
         else:
             override_feature = None
             override_scaling = None
+            override_rotation = None
 
         need_octree_reuse = decision.enable_opacity_reg and (
             normalize_pos_encoding_mode(self.model.pos_encoding_mode) == "octree_code"
@@ -883,6 +935,7 @@ class SmolStageTrainer:
             return_octree_code=need_octree_reuse,
             override_feature=override_feature,
             override_scaling_controller=override_scaling,
+            override_rotation=override_rotation,
         )
 
         # E. Compute stage-specific loss.
@@ -892,8 +945,25 @@ class SmolStageTrainer:
             use_checkpoint=cfg.opacity_reg.use_checkpoint,
             mode=cfg.opacity_reg.mode,
             detach_shared_mlps=bool(cfg.opacity_reg.detach_shared_mlps),
+            penalty=str(cfg.opacity_reg.penalty),
+            cap_tau=float(cfg.opacity_reg.cap_tau),
         )
         gt_img = cam.original_image.to(render_pkg["render"].device)
+        eff_depth_lam = cfg.depth_compact.effective_lambda(step_idx)
+        depth_compact_info: Optional[Dict[str, Any]] = None
+        if eff_depth_lam > 0.0 and int(render_pkg.get("num_rendered", 0)) > 0:
+            depth_compact_info = compute_ray_depth_compactness_loss(
+                viewpoint_camera=cam,
+                means3d=render_pkg["means3D"],
+                opacity=render_pkg["opacity"],
+                scales=render_pkg["scales"],
+                rotations=render_pkg["rotations"],
+                gt_image=gt_img,
+                pipe=self.pipe,
+                config=cfg.depth_compact,
+                effective_lambda=eff_depth_lam,
+            )
+
         if (
             decision.enable_opacity_reg
             and effective_opa_cfg.detach_shared_mlps
@@ -911,7 +981,10 @@ class SmolStageTrainer:
                 render_pkg=render_pkg,
                 config=recon_cfg,
             )
-            loss_dict["recon_loss"].backward()
+            recon_plus_depth = loss_dict["recon_loss"]
+            if depth_compact_info is not None:
+                recon_plus_depth = recon_plus_depth + depth_compact_info["weighted_depth_var_loss"]
+            recon_plus_depth.backward()
 
             octree_code = render_pkg.get("octree_code", None)
             if octree_code is not None:
@@ -940,7 +1013,7 @@ class SmolStageTrainer:
             loss_dict["weighted_opacity_loss"] = opa_reg_info["weighted_opacity_loss"]
             loss_dict["opacity_reg_info"] = opa_reg_info
             total_loss = (
-                loss_dict["recon_loss"].detach()
+                recon_plus_depth.detach()
                 + opa_reg_info["weighted_opacity_loss"].detach()
             )
             rate_info = None
@@ -980,6 +1053,35 @@ class SmolStageTrainer:
                 total_loss = loss_dict["recon_loss"] + rate_info["weighted_rate_loss"]
             else:
                 total_loss = loss_dict["total_loss"]
+
+            if depth_compact_info is not None:
+                total_loss = total_loss + depth_compact_info["weighted_depth_var_loss"]
+
+            # Smooth soft ordering regularizer on direct (log s1, log s2, log s3), restricted to
+            # currently visible Gaussians so dL_order always co-acts with dL_render (allowing MLP_r
+            # to co-rotate smoothly instead of blindly squashing invisible ellipsoids).
+            if (
+                float(cfg.scale_order_lambda) > 0.0
+                and getattr(self.model, "scale_param_mode", "unordered_log") == "unordered_log"
+                and step_idx >= int(cfg.scale_order_start_step)
+            ):
+                ramp = int(cfg.scale_order_ramp_steps)
+                if ramp > 0:
+                    frac = min(1.0, float(step_idx - int(cfg.scale_order_start_step) + 1) / float(ramp))
+                else:
+                    frac = 1.0
+                eff_order_lambda = float(cfg.scale_order_lambda) * frac
+                r2a = render_pkg.get("rendered_to_abstract_idx")
+                vfilt = render_pkg.get("visibility_filter")
+                if r2a is not None and vfilt is not None and bool(vfilt.any().item()):
+                    vis_idx = r2a.detach()[vfilt.detach()].to(
+                        device=self.model._scaling_controller.device, dtype=torch.long
+                    )
+                    raw_u = self.model._scaling_controller[vis_idx]
+                    v12 = torch.relu(raw_u[:, 1] - raw_u[:, 0])
+                    v23 = torch.relu(raw_u[:, 2] - raw_u[:, 1])
+                    order_loss = eff_order_lambda * (v12.square().sum() + v23.square().sum())
+                    total_loss = total_loss + order_loss
 
             # F. Backward pass.
             total_loss.backward()
@@ -1130,6 +1232,11 @@ class SmolStageTrainer:
                     if rate_info is not None
                     else None
                 ),
+                "rate_r": (
+                    float(rate_info["rate_r"].detach().item())
+                    if (rate_info is not None and rate_info.get("rate_r") is not None)
+                    else None
+                ),
                 "rate_loss": (
                     float(rate_info["rate_loss"].detach().item())
                     if rate_info is not None
@@ -1141,6 +1248,21 @@ class SmolStageTrainer:
                     else None
                 ),
                 "rate_unit": "bits/splat",
+                "depth_var_loss": (
+                    float(depth_compact_info["depth_var_loss"].detach().item())
+                    if depth_compact_info is not None
+                    else None
+                ),
+                "weighted_depth_var_loss": (
+                    float(depth_compact_info["weighted_depth_var_loss"].detach().item())
+                    if depth_compact_info is not None
+                    else None
+                ),
+                "depth_rel_sigma_p50": (
+                    float(depth_compact_info["rel_sigma_p50"])
+                    if depth_compact_info is not None
+                    else None
+                ),
             }
 
         compression_metrics: Optional[Dict[str, Any]] = None
@@ -1165,7 +1287,7 @@ class SmolStageTrainer:
                 "gpu_memory_peak_mb": mem_peak_mb,
             }
 
-        del loss_dict, render_pkg, comp_batch, rate_info, total_loss
+        del loss_dict, render_pkg, comp_batch, rate_info, depth_compact_info, total_loss
 
         # J. Execute ADC densification / pruning events strictly after step & zero_grad.
         completed_step = step_idx + 1
@@ -1255,31 +1377,105 @@ class SmolStageTrainer:
                 reset_window=True,
             )
         elif did_prune:
-            res = prune_gaussians_by_criteria(
+            if (
+                decision.stage == SmolTrainingStage.COMPACTION
+                and cfg.stage3_d1_prune.enabled
+            ):
+                if (
+                    int(cfg.stage3_d1_prune.stop_step) > 0
+                    and int(completed_step) > int(cfg.stage3_d1_prune.stop_step)
+                ):
+                    adc_event_summary.update(
+                        {
+                            "triggered": False,
+                            "did_prune": False,
+                            "stage3_d1_polish_skip": True,
+                        }
+                    )
+                    self.scheduler.mark_adc_executed(
+                        completed_step=completed_step,
+                        did_densify=False,
+                        did_prune=True,
+                        reset_window=True,
+                    )
+                else:
+                    res_s3 = execute_stage3_d1_pruning(
+                        model=self.model,
+                        train_cameras=self.train_cameras,
+                        pipe=self.pipe,
+                        bg_color=self.bg_color,
+                        config=cfg.stage3_d1_prune,
+                        base_prune_config=effective_prune_cfg,
+                        use_prefilter=bool(cfg.use_prefilter),
+                        completed_step=completed_step,
+                        reset_opacity_stats=True,
+                        reset_visibility_window=True,
+                    )
+                    adc_event_summary.update(
+                        {
+                            "num_after": int(res_s3["num_after"]),
+                            "num_pruned": int(res_s3["num_pruned"]),
+                            "stage3_d1_prune_event": res_s3,
+                            "prune_stats": {
+                                "out_of_bounds_count": int(res_s3.get("oob_count", 0)),
+                                "invisible_only_count": int(res_s3.get("invisible_count", 0)),
+                                "dead_pruned": int(res_s3.get("dead_pruned", 0)),
+                                "active_pruned": int(res_s3.get("active_pruned", 0)),
+                            },
+                            "aabb_changed": False,
+                        }
+                    )
+                    self.scheduler.mark_adc_executed(
+                        completed_step=completed_step,
+                        did_densify=False,
+                        did_prune=True,
+                        reset_window=True,
+                    )
+            else:
+                res = prune_gaussians_by_criteria(
+                    model=self.model,
+                    config=effective_prune_cfg,
+                    reset_opacity_stats=True,
+                    reset_visibility_window=True,
+                    window_steps=window_steps,
+                )
+                adc_event_summary.update(
+                    {
+                        "num_after": int(res["num_after"]),
+                        "num_pruned": int(res["num_pruned"]),
+                        "prune_stats": {
+                            "low_opacity_only_count": res["low_opacity_only_count"],
+                            "invisible_only_count": res["invisible_only_count"],
+                            "both_conditions_count": res["both_conditions_count"],
+                            "out_of_bounds_count": int(res["out_of_bounds_count"]),
+                        },
+                        "aabb_changed": bool(res["aabb_changed"]),
+                    }
+                )
+                self.scheduler.mark_adc_executed(
+                    completed_step=completed_step,
+                    did_densify=False,
+                    did_prune=True,
+                    reset_window=True,
+                )
+
+        # J2. Optional deferred Sigma-invariant joint scale + rotation canonicalization.
+        canonicalization_event: Optional[Dict[str, Any]] = None
+        if (
+            cfg.canonicalize_at_step is not None
+            and int(cfg.canonicalize_at_step) > 0
+            and int(completed_step) == int(cfg.canonicalize_at_step)
+            and getattr(self.model, "scale_param_mode", "unordered_log") != "canonical_ordered"
+        ):
+            canonicalization_event = canonicalize_model_scales_and_rotations(
                 model=self.model,
-                config=effective_prune_cfg,
-                reset_opacity_stats=True,
-                reset_visibility_window=True,
-                window_steps=window_steps,
-            )
-            adc_event_summary.update(
-                {
-                    "num_after": int(res["num_after"]),
-                    "num_pruned": int(res["num_pruned"]),
-                    "prune_stats": {
-                        "low_opacity_only_count": res["low_opacity_only_count"],
-                        "invisible_only_count": res["invisible_only_count"],
-                        "both_conditions_count": res["both_conditions_count"],
-                        "out_of_bounds_count": int(res["out_of_bounds_count"]),
-                    },
-                    "aabb_changed": bool(res["aabb_changed"]),
-                }
-            )
-            self.scheduler.mark_adc_executed(
-                completed_step=completed_step,
-                did_densify=False,
-                did_prune=True,
-                reset_window=True,
+                train_cameras=self.train_cameras,
+                distill_steps=int(cfg.canonicalize_distill_steps),
+                rotation_mode=str(cfg.canonicalize_rotation_mode),
+                min_log=float(cfg.log_scale_min),
+                max_log=float(cfg.log_scale_max),
+                max_log_aspect=float(cfg.log_scale_max_aspect),
+                seed=int(cfg.seed),
             )
 
         # K. Geometry cache version & metadata snapshot.
@@ -1325,6 +1521,7 @@ class SmolStageTrainer:
                 "collect_visibility": bool(decision.collect_visibility),
             },
             "adc_event": adc_event_summary,
+            "canonicalization_event": canonicalization_event,
             "camera_index": int(cam_idx),
             "clamped_log_scales": int(n_clamped_scales),
             "skipped_nonfinite_grad": bool(skipped_nonfinite_grad),

@@ -159,10 +159,10 @@ def sample_new_centers_from_covariance(
 
 
 def _require_finite_gaussian_params(model: SmolGaussianModel) -> None:
-    for name in ("_xyz", "_feature", "_scaling_controller"):
-        tensor = getattr(model, name)
-        if tensor.numel() > 0 and not bool(torch.isfinite(tensor).all().item()):
-            raise RuntimeError(f"{name} contains non-finite values before densification.")
+    for attr_name in model.active_param_attr_map.values():
+        tensor = getattr(model, attr_name)
+        if tensor is not None and tensor.numel() > 0 and not bool(torch.isfinite(tensor).all().item()):
+            raise RuntimeError(f"{attr_name} contains non-finite values before densification.")
 
 
 def _drop_unsampleable_parents(
@@ -307,6 +307,11 @@ def decode_parent_render_attributes(
             "predicted_rotation": torch.empty((0, 4), device=device, dtype=dtype),
             "predicted_opacity": torch.empty((0, 1), device=device, dtype=dtype),
             "predicted_color": torch.empty((0, 3), device=device, dtype=dtype),
+            "rotation_parent": (
+                torch.empty((0, 4), device=device, dtype=dtype)
+                if model.use_explicit_rotation
+                else None
+            ),
             "octree_code": None,
             "pos_encoding_mode": mode,
         }
@@ -314,7 +319,16 @@ def decode_parent_render_attributes(
     xyz_parent = model._xyz[parent_indices].detach()
     feature_parent = model._feature[parent_indices].detach()
     scaling_controller_log_parent = model._scaling_controller[parent_indices].detach()
-    scaling_controller_parent = torch.exp(scaling_controller_log_parent)
+    scaling_controller_parent = model.activate_scaling_raw(
+        scaling_controller_log_parent,
+        clamp_deltas_nonneg=True,
+        check_finite=False,
+    )
+    rotation_parent: Optional[torch.Tensor] = (
+        model._explicit_rotation[parent_indices].detach()
+        if model.use_explicit_rotation and model._explicit_rotation is not None
+        else None
+    )
 
     octree_code: Optional[torch.Tensor] = None
     if mode == "octree_code":
@@ -336,6 +350,7 @@ def decode_parent_render_attributes(
         validate_scaling_controller=validate_inputs,
         validate_binary_code=validate_inputs,
         return_debug=False,
+        explicit_rotation=rotation_parent,
     )
 
     return {
@@ -343,6 +358,7 @@ def decode_parent_render_attributes(
         "feature_parent": feature_parent,
         "scaling_controller_log_parent": scaling_controller_log_parent,
         "scaling_controller_parent": scaling_controller_parent,
+        "rotation_parent": rotation_parent,
         "predicted_scale": decoded["scaling"].detach(),
         "predicted_rotation": decoded["rotation"].detach(),
         "predicted_opacity": decoded["opacity"].detach(),
@@ -477,6 +493,11 @@ def densify_gaussians(
     # parent Gaussians are left completely unmodified (no scale shrinking or split).
     new_feature = parent_attrs["feature_parent"].detach().clone()
     new_scaling_controller = parent_attrs["scaling_controller_log_parent"].detach().clone()
+    new_rotation = (
+        parent_attrs["rotation_parent"].detach().clone()
+        if model.use_explicit_rotation and parent_attrs.get("rotation_parent") is not None
+        else None
+    )
 
     append_out = model.append_gaussians(
         new_xyz=xyz_new,
@@ -484,6 +505,7 @@ def densify_gaussians(
         new_scaling_controller=new_scaling_controller,
         metadata=None,
         refresh_aabb=refresh_aabb,
+        new_rotation=new_rotation,
     )
 
     if reset_grad_stats:
@@ -787,6 +809,7 @@ def densify_and_prune_gaussians(
     xyz_new: Optional[torch.Tensor] = None
     new_feature: Optional[torch.Tensor] = None
     new_scaling_controller: Optional[torch.Tensor] = None
+    new_rotation: Optional[torch.Tensor] = None
     parent_gaussian_ids = torch.empty((0,), device=model.device, dtype=torch.long)
     offset_norms = torch.empty((0,), device=model.device, dtype=torch.float32)
     predicted_scales = torch.empty((0, 3), device=model.device, dtype=torch.float32)
@@ -814,6 +837,11 @@ def densify_and_prune_gaussians(
             )
             new_feature = parent_attrs["feature_parent"].detach().clone()
             new_scaling_controller = parent_attrs["scaling_controller_log_parent"].detach().clone()
+            new_rotation = (
+                parent_attrs["rotation_parent"].detach().clone()
+                if model.use_explicit_rotation and parent_attrs.get("rotation_parent") is not None
+                else None
+            )
             offset_norms = torch.linalg.norm(offset_world, dim=-1)
             predicted_scales = parent_attrs["predicted_scale"]
 
@@ -831,6 +859,7 @@ def densify_and_prune_gaussians(
             new_scaling_controller=new_scaling_controller,
             metadata=None,
             refresh_aabb=refresh_aabb,
+            new_rotation=new_rotation,
         )
     else:
         append_out = {
@@ -883,6 +912,34 @@ def densify_and_prune_gaussians(
     }
 
 
+SUPPORTED_OPACITY_REG_PENALTIES: Tuple[str, ...] = ("l1", "exp_cap", "bimodal")
+
+
+def apply_opacity_penalty(
+    opacity: torch.Tensor,
+    penalty: str = "l1",
+    cap_tau: float = 0.20,
+) -> torch.Tensor:
+    """Apply element-wise opacity regularization penalty to predicted opacities.
+
+    - 'l1'      : |o|  (Smol-GS original Eq. 8, constant downward gradient +1)
+    - 'exp_cap' : tau * (1 - exp(-|o| / tau))  (gradient exp(-|o|/tau): preserves pruning
+                  near 0 while releasing solid surface splats as o -> 1)
+    - 'bimodal' : |o| * (1 - |o|)  (gradient 1 - 2|o|: pushes <0.5 to 0 and >0.5 to 1)
+    """
+    o = torch.abs(opacity)
+    if penalty == "l1":
+        return o
+    if penalty == "exp_cap":
+        tau = float(cap_tau)
+        return tau * (1.0 - torch.exp(-o / tau))
+    if penalty == "bimodal":
+        return o * (1.0 - o)
+    raise ValueError(
+        f"Unsupported opacity penalty {penalty!r}; expected one of {SUPPORTED_OPACITY_REG_PENALTIES}."
+    )
+
+
 @dataclass
 class SmolOpacityRegularizationConfig:
     """Configuration for Smol-GS Opacity Regularization (Sec. 3.5 & Eq. 8)."""
@@ -892,6 +949,8 @@ class SmolOpacityRegularizationConfig:
     use_checkpoint: bool = False
     mode: str = "full"
     detach_shared_mlps: bool = False
+    penalty: str = "l1"
+    cap_tau: float = 0.20
 
     def __post_init__(self) -> None:
         if self.lambda_opacity < 0.0:
@@ -907,16 +966,25 @@ class SmolOpacityRegularizationConfig:
                 f"Unsupported opacity regularization mode {self.mode!r}; "
                 "expected 'full' or 'visible_only'."
             )
+        if self.penalty not in SUPPORTED_OPACITY_REG_PENALTIES:
+            raise ValueError(
+                f"Unsupported opacity regularization penalty {self.penalty!r}; "
+                f"expected one of {SUPPORTED_OPACITY_REG_PENALTIES}."
+            )
+        if not math.isfinite(float(self.cap_tau)) or float(self.cap_tau) <= 0.0:
+            raise ValueError(f"cap_tau must be finite and > 0.0, got {self.cap_tau}.")
 
 
 def compute_opacity_regularization_from_tensor(
     opacity: torch.Tensor,
     lambda_opacity: float = 3e-7,
+    penalty: str = "l1",
+    cap_tau: float = 0.20,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Compute Eq. (8) opacity sum regularization and weighted scalar from predicted opacities."""
+    """Compute opacity sum regularization and weighted scalar from predicted opacities."""
     if lambda_opacity < 0.0:
         raise ValueError(f"lambda_opacity must be non-negative, got {lambda_opacity}")
-    opacity_loss = torch.abs(opacity).sum()
+    opacity_loss = apply_opacity_penalty(opacity, penalty=penalty, cap_tau=cap_tau).sum()
     weighted_opacity_loss = float(lambda_opacity) * opacity_loss
     return opacity_loss, weighted_opacity_loss
 
@@ -931,8 +999,10 @@ def _eval_opacity_sum_chunked(
     chunk_size: Optional[int] = 262144,
     use_checkpoint: bool = False,
     validate_binary_code: bool = False,
+    penalty: str = "l1",
+    cap_tau: float = 0.20,
 ) -> torch.Tensor:
-    """Differentiably evaluate sum(|MLP_o(f*)|) over Gaussians with optional chunking/checkpointing."""
+    """Differentiably evaluate sum(phi(|MLP_o(f*)|)) over Gaussians with chunking/checkpointing."""
     num_pts = int(xyz.shape[0])
     if num_pts == 0:
         return torch.zeros((), dtype=abstract_feature.dtype, device=abstract_feature.device)
@@ -972,7 +1042,9 @@ def _eval_opacity_sum_chunked(
                 view_distance=view_dist,
                 octree_embedding=oct_emb,
             )
-            return torch.abs(decoder.mlp_opacity(aug)).sum()
+            return apply_opacity_penalty(
+                decoder.mlp_opacity(aug), penalty=penalty, cap_tau=cap_tau
+            ).sum()
 
         if use_checkpoint and torch.is_grad_enabled() and (xyz_chunk.requires_grad or feat_chunk.requires_grad):
             chunk_sum = cp.checkpoint(_chunk_fn, xyz_chunk, feat_chunk, use_reentrant=False)
@@ -1046,6 +1118,8 @@ def compute_opacity_regularization(
             chunk_size=cfg.chunk_size,
             use_checkpoint=cfg.use_checkpoint,
             validate_binary_code=validate_binary_code,
+            penalty=cfg.penalty,
+            cap_tau=cfg.cap_tau,
         )
         num_reused = 0
         num_unseen = num_total
@@ -1073,7 +1147,9 @@ def compute_opacity_regularization(
                 f"active_mask true count ({num_reused})."
             )
 
-        visible_sum = torch.abs(render_opacity).sum()
+        visible_sum = apply_opacity_penalty(
+            render_opacity, penalty=cfg.penalty, cap_tau=cfg.cap_tau
+        ).sum()
         unseen_mask = ~active_mask
         num_unseen = int(unseen_mask.sum().item())
 
@@ -1102,6 +1178,8 @@ def compute_opacity_regularization(
                 chunk_size=cfg.chunk_size,
                 use_checkpoint=cfg.use_checkpoint,
                 validate_binary_code=validate_binary_code,
+                penalty=cfg.penalty,
+                cap_tau=cfg.cap_tau,
             )
             opacity_loss = visible_sum + unseen_sum
 
@@ -1110,6 +1188,8 @@ def compute_opacity_regularization(
         "opacity_loss": opacity_loss,
         "weighted_opacity_loss": weighted_opacity_loss,
         "lambda_opacity": float(cfg.lambda_opacity),
+        "penalty": cfg.penalty,
+        "cap_tau": float(cfg.cap_tau),
         "num_total": num_total,
         "num_reused_from_render": num_reused,
         "num_computed_unseen": num_unseen,

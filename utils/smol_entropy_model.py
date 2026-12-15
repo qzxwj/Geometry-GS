@@ -41,7 +41,15 @@ DEFAULT_SIGMA_MIN: float = 1e-6
 DEFAULT_Q_MIN: float = 1e-6
 DEFAULT_Q_BASE_FEATURE: float = 0.5
 DEFAULT_Q_BASE_SCALING: float = 0.1
+DEFAULT_Q_BASE_ROTATION: float = 0.08
+DEFAULT_ROTATION_DIM: int = 0
 DEFAULT_SCALE_DOMAIN: str = "log"
+SUPPORTED_SCALE_STEP_MODES: Tuple[str, ...] = ("shared", "dual")
+DEFAULT_SCALE_STEP_MODE: str = "shared"
+SUPPORTED_GMM_COMPONENTS: Tuple[int, ...] = (1, 2)
+DEFAULT_GMM_COMPONENTS: int = 1
+GMM2_TAIL_STD_RAW_BIAS_INIT: float = 1.0
+GMM2_CORE_WEIGHT_RAW_BIAS_INIT: float = 0.85
 
 DEFAULT_HASH_LR_INIT: float = 0.005
 DEFAULT_HASH_LR_FINAL: float = 1e-5
@@ -89,6 +97,12 @@ class SmolProbabilityMLPConfig:
     q_base_feature: float = DEFAULT_Q_BASE_FEATURE
     q_base_scaling: float = DEFAULT_Q_BASE_SCALING
     scale_domain: str = DEFAULT_SCALE_DOMAIN
+    scale_step_mode: str = DEFAULT_SCALE_STEP_MODE
+    q_base_s1: Optional[float] = None
+    q_base_delta: Optional[float] = None
+    rotation_dim: int = DEFAULT_ROTATION_DIM
+    q_base_rotation: float = DEFAULT_Q_BASE_ROTATION
+    gmm_components: int = DEFAULT_GMM_COMPONENTS
 
     def __post_init__(self) -> None:
         in_dim = _validate_positive_int("input_dim", self.input_dim, min_val=1)
@@ -125,26 +139,118 @@ class SmolProbabilityMLPConfig:
             raise ValueError(
                 f"Unsupported scale_domain {self.scale_domain!r}; Step 6.2 locks scale_domain='log'."
             )
+        step_mode = str(self.scale_step_mode)
+        if step_mode not in SUPPORTED_SCALE_STEP_MODES:
+            raise ValueError(
+                f"Unsupported scale_step_mode {self.scale_step_mode!r}; "
+                f"expected one of {SUPPORTED_SCALE_STEP_MODES}."
+            )
+        object.__setattr__(self, "scale_step_mode", step_mode)
+
+        if step_mode == "dual":
+            resolved_s1 = q_bs if self.q_base_s1 is None else _validate_positive_float("q_base_s1", self.q_base_s1)
+            resolved_delta = (
+                q_bs if self.q_base_delta is None else _validate_positive_float("q_base_delta", self.q_base_delta)
+            )
+            if resolved_s1 <= q_min:
+                raise ValueError(f"q_base_s1 ({resolved_s1}) must be strictly greater than q_min ({q_min}).")
+            if resolved_delta <= q_min:
+                raise ValueError(f"q_base_delta ({resolved_delta}) must be strictly greater than q_min ({q_min}).")
+            object.__setattr__(self, "q_base_s1", resolved_s1)
+            object.__setattr__(self, "q_base_delta", resolved_delta)
+        else:
+            if self.q_base_s1 is not None:
+                v_s1 = _validate_positive_float("q_base_s1", self.q_base_s1)
+                if v_s1 <= q_min:
+                    raise ValueError(f"q_base_s1 ({v_s1}) must be strictly greater than q_min ({q_min}).")
+                object.__setattr__(self, "q_base_s1", v_s1)
+            if self.q_base_delta is not None:
+                v_d = _validate_positive_float("q_base_delta", self.q_base_delta)
+                if v_d <= q_min:
+                    raise ValueError(f"q_base_delta ({v_d}) must be strictly greater than q_min ({q_min}).")
+                object.__setattr__(self, "q_base_delta", v_d)
+
+        r_dim = _validate_positive_int("rotation_dim", self.rotation_dim, min_val=0)
+        if r_dim not in (0, 3):
+            raise ValueError(f"rotation_dim must be 0 or 3, got {r_dim}.")
+        q_br = _validate_positive_float("q_base_rotation", self.q_base_rotation)
+        if q_br <= q_min:
+            raise ValueError(f"q_base_rotation ({q_br}) must be strictly greater than q_min ({q_min}).")
+        object.__setattr__(self, "rotation_dim", r_dim)
+        object.__setattr__(self, "q_base_rotation", q_br)
+
+        gmm_k = _validate_positive_int("gmm_components", self.gmm_components, min_val=1)
+        if gmm_k not in SUPPORTED_GMM_COMPONENTS:
+            raise ValueError(
+                f"Unsupported gmm_components={gmm_k}; expected one of {SUPPORTED_GMM_COMPONENTS}."
+            )
+        object.__setattr__(self, "gmm_components", gmm_k)
+
+    @property
+    def dist_params_per_channel(self) -> int:
+        # K=1: (mean, std_raw) -> 2; K=2: (mean1, std1_raw, mean2, std2_raw, weight1_raw) -> 5
+        return 3 * self.gmm_components - 1
+
+    @property
+    def effective_q_base_s1(self) -> float:
+        return float(self.q_base_scaling if self.q_base_s1 is None else self.q_base_s1)
+
+    @property
+    def effective_q_base_delta(self) -> float:
+        return float(self.q_base_scaling if self.q_base_delta is None else self.q_base_delta)
+
+    @property
+    def num_step_adjustment_dims(self) -> int:
+        base_q = 3 if self.scale_step_mode == "dual" else 2
+        return base_q + (1 if self.rotation_dim > 0 else 0)
 
     @property
     def output_dim(self) -> int:
-        # 8 + 2 * C = C (mu_f) + C (sigma_f) + 3 (mu_s) + 3 (sigma_s) + 1 (Q_f_adj) + 1 (Q_s_adj)
-        return 8 + 2 * self.feat_dim
+        # Per-channel distribution logits: d = 2 (K=1) or 5 (K=2)
+        # Streams: feat (C), scaling (3), optional rotation (R) + step adjustments
+        d = self.dist_params_per_channel
+        return d * (self.feat_dim + 3 + self.rotation_dim) + self.num_step_adjustment_dims
 
     @property
     def slice_specs(self) -> Dict[str, Tuple[int, int]]:
         c = self.feat_dim
-        return {
-            "feature_mean": (0, c),
-            "feature_std_raw": (c, 2 * c),
-            "scaling_mean": (2 * c, 2 * c + 3),
-            "scaling_std_raw": (2 * c + 3, 2 * c + 6),
-            "feature_quant_adjustment": (2 * c + 6, 2 * c + 7),
-            "scaling_quant_adjustment": (2 * c + 7, 2 * c + 8),
-        }
+        r = self.rotation_dim
+        k = self.gmm_components
+        base: Dict[str, Tuple[int, int]] = {}
+        cur = 0
+        for prefix, dim in (("feature", c), ("scaling", 3)):
+            base[f"{prefix}_mean"] = (cur, cur + dim)
+            base[f"{prefix}_std_raw"] = (cur + dim, cur + 2 * dim)
+            cur += 2 * dim
+            if k == 2:
+                base[f"{prefix}_mean2"] = (cur, cur + dim)
+                base[f"{prefix}_std2_raw"] = (cur + dim, cur + 2 * dim)
+                base[f"{prefix}_weight1_raw"] = (cur + 2 * dim, cur + 3 * dim)
+                cur += 3 * dim
+        if r > 0:
+            base["rotation_mean"] = (cur, cur + r)
+            base["rotation_std_raw"] = (cur + r, cur + 2 * r)
+            cur += 2 * r
+            if k == 2:
+                base["rotation_mean2"] = (cur, cur + r)
+                base["rotation_std2_raw"] = (cur + r, cur + 2 * r)
+                base["rotation_weight1_raw"] = (cur + 2 * r, cur + 3 * r)
+                cur += 3 * r
+        base["feature_quant_adjustment"] = (cur, cur + 1)
+        cur += 1
+        if self.scale_step_mode == "dual":
+            base["scaling_s1_quant_adjustment"] = (cur, cur + 1)
+            base["scaling_delta_quant_adjustment"] = (cur + 1, cur + 2)
+            cur += 2
+        else:
+            base["scaling_quant_adjustment"] = (cur, cur + 1)
+            cur += 1
+        if r > 0:
+            base["rotation_quant_adjustment"] = (cur, cur + 1)
+        return base
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "input_dim": int(self.input_dim),
             "hidden_dim": int(self.hidden_dim),
             "num_layers": int(self.num_layers),
@@ -155,9 +261,21 @@ class SmolProbabilityMLPConfig:
             "q_base_scaling": float(self.q_base_scaling),
             "scale_domain": str(self.scale_domain),
         }
+        if self.scale_step_mode != DEFAULT_SCALE_STEP_MODE:
+            out["scale_step_mode"] = str(self.scale_step_mode)
+            out["q_base_s1"] = float(self.effective_q_base_s1)
+            out["q_base_delta"] = float(self.effective_q_base_delta)
+        if self.rotation_dim > 0:
+            out["rotation_dim"] = int(self.rotation_dim)
+            out["q_base_rotation"] = float(self.q_base_rotation)
+        if self.gmm_components != DEFAULT_GMM_COMPONENTS:
+            out["gmm_components"] = int(self.gmm_components)
+        return out
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "SmolProbabilityMLPConfig":
+        raw_s1 = data.get("q_base_s1", None)
+        raw_delta = data.get("q_base_delta", None)
         return cls(
             input_dim=int(data.get("input_dim", 96)),
             hidden_dim=int(data.get("hidden_dim", DEFAULT_PROB_HIDDEN_DIM)),
@@ -168,6 +286,12 @@ class SmolProbabilityMLPConfig:
             q_base_feature=float(data.get("q_base_feature", DEFAULT_Q_BASE_FEATURE)),
             q_base_scaling=float(data.get("q_base_scaling", DEFAULT_Q_BASE_SCALING)),
             scale_domain=str(data.get("scale_domain", DEFAULT_SCALE_DOMAIN)),
+            scale_step_mode=str(data.get("scale_step_mode", DEFAULT_SCALE_STEP_MODE)),
+            q_base_s1=(None if raw_s1 is None else float(raw_s1)),
+            q_base_delta=(None if raw_delta is None else float(raw_delta)),
+            rotation_dim=int(data.get("rotation_dim", DEFAULT_ROTATION_DIM)),
+            q_base_rotation=float(data.get("q_base_rotation", DEFAULT_Q_BASE_ROTATION)),
+            gmm_components=int(data.get("gmm_components", DEFAULT_GMM_COMPONENTS)),
         )
 
 
@@ -246,12 +370,27 @@ class EntropyParameters:
     scaling_quant_adjustment: torch.Tensor
     feature_step: torch.Tensor
     scaling_step: torch.Tensor
+    rotation_mean: Optional[torch.Tensor] = None
+    rotation_std: Optional[torch.Tensor] = None
+    rotation_quant_adjustment: Optional[torch.Tensor] = None
+    rotation_step: Optional[torch.Tensor] = None
+    feature_mean2: Optional[torch.Tensor] = None
+    feature_std2: Optional[torch.Tensor] = None
+    feature_weight1: Optional[torch.Tensor] = None
+    scaling_mean2: Optional[torch.Tensor] = None
+    scaling_std2: Optional[torch.Tensor] = None
+    scaling_weight1: Optional[torch.Tensor] = None
+    rotation_mean2: Optional[torch.Tensor] = None
+    rotation_std2: Optional[torch.Tensor] = None
+    rotation_weight1: Optional[torch.Tensor] = None
     hash_feature: Optional[torch.Tensor] = None
     raw_logits: Optional[torch.Tensor] = None
     norm_stats: Optional[Dict[str, Any]] = None
     mode: str = "train"
     scale_domain: str = DEFAULT_SCALE_DOMAIN
     std_parameterization: str = "standard_deviation"
+    scale_step_mode: str = DEFAULT_SCALE_STEP_MODE
+    gmm_components: int = DEFAULT_GMM_COMPONENTS
 
     @property
     def num_gaussians(self) -> int:
@@ -260,6 +399,18 @@ class EntropyParameters:
     @property
     def feat_dim(self) -> int:
         return int(self.feature_mean.shape[1])
+
+    @property
+    def scaling_step_s1(self) -> torch.Tensor:
+        """Primary scale (l1) step tensor of shape [N, 1]."""
+        return self.scaling_step[:, 0:1]
+
+    @property
+    def scaling_step_delta(self) -> torch.Tensor:
+        """Shape-delta (d12, d23) step tensor of shape [N, 1]."""
+        if self.scaling_step.shape[1] == 3:
+            return self.scaling_step[:, 1:2]
+        return self.scaling_step[:, 0:1]
 
     def broadcast_feature_step(self) -> torch.Tensor:
         """Broadcast shared [N, 1] feature_step across the C feature channels -> [N, C].
@@ -270,12 +421,27 @@ class EntropyParameters:
         return self.feature_step.expand(-1, self.feat_dim)
 
     def broadcast_scaling_step(self) -> torch.Tensor:
-        """Broadcast shared [N, 1] scaling_step across the 3 log-scale channels -> [N, 3].
+        """Return [N, 3] per-channel scaling step (shared [N, 1] broadcast or dual [Q_s1, Q_d, Q_d])."""
+        if self.scaling_step.shape[1] == 3:
+            return self.scaling_step
+        if self.scaling_step.shape[1] == 1:
+            return self.scaling_step.expand(-1, 3)
+        raise ValueError(
+            f"Unexpected scaling_step shape {tuple(self.scaling_step.shape)}; expected [N, 1] or [N, 3]."
+        )
 
-        Note: This is a view broadcast of a single per-Gaussian scalar step, NOT 3
-        independently predicted per-channel steps.
-        """
-        return self.scaling_step.expand(-1, 3)
+    def broadcast_rotation_step(self) -> Optional[torch.Tensor]:
+        """Return [N, R] per-channel rotation step when rotation coding is enabled."""
+        if self.rotation_step is None or self.rotation_mean is None:
+            return None
+        r_dim = int(self.rotation_mean.shape[1])
+        if self.rotation_step.shape[1] == r_dim:
+            return self.rotation_step
+        if self.rotation_step.shape[1] == 1:
+            return self.rotation_step.expand(-1, r_dim)
+        raise ValueError(
+            f"Unexpected rotation_step shape {tuple(self.rotation_step.shape)}; expected [N, 1] or [N, {r_dim}]."
+        )
 
 
 def _concat_entropy_parameter_chunks(
@@ -287,6 +453,10 @@ def _concat_entropy_parameter_chunks(
 
     has_hf = all(c.hash_feature is not None for c in chunks)
     has_raw = all(c.raw_logits is not None for c in chunks)
+    has_rot = all(c.rotation_mean is not None for c in chunks)
+    has_gmm_f = all(c.feature_mean2 is not None for c in chunks)
+    has_gmm_s = all(c.scaling_mean2 is not None for c in chunks)
+    has_gmm_r = has_rot and all(c.rotation_mean2 is not None for c in chunks)
 
     merged_stats: Optional[Dict[str, Any]] = None
     if all(c.norm_stats is not None for c in chunks):
@@ -313,21 +483,70 @@ def _concat_entropy_parameter_chunks(
         scaling_quant_adjustment=torch.cat([c.scaling_quant_adjustment for c in chunks], dim=0),
         feature_step=torch.cat([c.feature_step for c in chunks], dim=0),
         scaling_step=torch.cat([c.scaling_step for c in chunks], dim=0),
+        rotation_mean=(torch.cat([c.rotation_mean for c in chunks], dim=0) if has_rot else None),  # type: ignore[arg-type]
+        rotation_std=(torch.cat([c.rotation_std for c in chunks], dim=0) if has_rot else None),  # type: ignore[arg-type]
+        rotation_quant_adjustment=(
+            torch.cat([c.rotation_quant_adjustment for c in chunks], dim=0) if has_rot else None  # type: ignore[arg-type]
+        ),
+        rotation_step=(torch.cat([c.rotation_step for c in chunks], dim=0) if has_rot else None),  # type: ignore[arg-type]
+        feature_mean2=(torch.cat([c.feature_mean2 for c in chunks], dim=0) if has_gmm_f else None),  # type: ignore[arg-type]
+        feature_std2=(torch.cat([c.feature_std2 for c in chunks], dim=0) if has_gmm_f else None),  # type: ignore[arg-type]
+        feature_weight1=(torch.cat([c.feature_weight1 for c in chunks], dim=0) if has_gmm_f else None),  # type: ignore[arg-type]
+        scaling_mean2=(torch.cat([c.scaling_mean2 for c in chunks], dim=0) if has_gmm_s else None),  # type: ignore[arg-type]
+        scaling_std2=(torch.cat([c.scaling_std2 for c in chunks], dim=0) if has_gmm_s else None),  # type: ignore[arg-type]
+        scaling_weight1=(torch.cat([c.scaling_weight1 for c in chunks], dim=0) if has_gmm_s else None),  # type: ignore[arg-type]
+        rotation_mean2=(torch.cat([c.rotation_mean2 for c in chunks], dim=0) if has_gmm_r else None),  # type: ignore[arg-type]
+        rotation_std2=(torch.cat([c.rotation_std2 for c in chunks], dim=0) if has_gmm_r else None),  # type: ignore[arg-type]
+        rotation_weight1=(torch.cat([c.rotation_weight1 for c in chunks], dim=0) if has_gmm_r else None),  # type: ignore[arg-type]
         hash_feature=(torch.cat([c.hash_feature for c in chunks], dim=0) if has_hf else None),  # type: ignore[arg-type]
         raw_logits=(torch.cat([c.raw_logits for c in chunks], dim=0) if has_raw else None),  # type: ignore[arg-type]
         norm_stats=merged_stats,
         mode=mode,
         scale_domain=chunks[0].scale_domain,
         std_parameterization=chunks[0].std_parameterization,
+        scale_step_mode=chunks[0].scale_step_mode,
+        gmm_components=int(chunks[0].gmm_components),
     )
 
 
+def _parameterize_stream_logits(
+    logits: torch.Tensor,
+    dim: int,
+    sigma_min: float,
+    gmm_components: int,
+) -> Tuple[
+    torch.Tensor,
+    torch.Tensor,
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+]:
+    mean1 = logits[:, 0:dim]
+    std1 = F.softplus(logits[:, dim : 2 * dim]) + sigma_min
+    if gmm_components == 1:
+        return mean1, std1, None, None, None
+    mean2 = logits[:, 2 * dim : 3 * dim]
+    std2 = F.softplus(logits[:, 3 * dim : 4 * dim]) + sigma_min
+    weight1 = torch.sigmoid(logits[:, 4 * dim : 5 * dim])
+    return mean1, std1, mean2, std2, weight1
+
+
+def _parameterize_quant_step(
+    raw_q: torch.Tensor,
+    q_base: float,
+    q_min: float,
+) -> torch.Tensor:
+    """Apply bounded positive step adaptation: Q = Q_min + (Q_base - Q_min) * (1 + tanh(raw_Q))."""
+    return q_min + (q_base - q_min) * (1.0 + torch.tanh(raw_q))
+
+
 class SmolProbabilityMLP(nn.Module):
-    """Smol-GS MLP_h predicting Gaussian distribution parameters and quantization steps.
+    """Smol-GS MLP_h predicting Gaussian / 2-GMM distribution parameters and quantization steps.
 
     Architecture (Smol-GS v3 Appendix A.4 Table A6):
-      Linear(96, 128) -> ReLU -> Linear(128, 128) -> ReLU -> Linear(128, 8 + 2*C)
-    No output-layer activation; positivity constraints are applied post-split.
+      Linear(96, 128) -> ReLU -> Linear(128, 128) -> ReLU -> Linear(128, output_dim)
+    No output-layer activation; positivity/mixture constraints are applied post-split.
+    Optionally supports 2-Component GMM across all coded streams (gmm_components=2).
     """
 
     def __init__(self, config: Optional[SmolProbabilityMLPConfig] = None) -> None:
@@ -341,16 +560,37 @@ class SmolProbabilityMLP(nn.Module):
             nn.ReLU(inplace=True),
             nn.Linear(cfg.hidden_dim, cfg.output_dim),
         )
+        self._init_gmm_component_biases()
         self._init_step_adjustment_rows_zero()
 
     @torch.no_grad()
+    def _init_gmm_component_biases(self) -> None:
+        """Break component symmetry at step 0 when gmm_components == 2 (core vs broader tail)."""
+        if self.config.gmm_components != 2:
+            return
+        out_layer = self.net[-1]
+        if not isinstance(out_layer, nn.Linear) or out_layer.bias is None:
+            return
+        specs = self.config.slice_specs
+        for prefix in ("feature", "scaling", "rotation"):
+            s2_key = f"{prefix}_std2_raw"
+            w1_key = f"{prefix}_weight1_raw"
+            if s2_key in specs:
+                a, b = specs[s2_key]
+                out_layer.bias[a:b].fill_(GMM2_TAIL_STD_RAW_BIAS_INIT)
+            if w1_key in specs:
+                a, b = specs[w1_key]
+                out_layer.bias[a:b].fill_(GMM2_CORE_WEIGHT_RAW_BIAS_INIT)
+
+    @torch.no_grad()
     def _init_step_adjustment_rows_zero(self) -> None:
-        """Zero-init the final two output rows so initial step equals Q_base."""
+        """Zero-init the final step-adjustment output rows so initial step equals Q_base."""
+        d = self.config.dist_params_per_channel
         out_layer = self.net[-1]
         if not isinstance(out_layer, nn.Linear):
             raise RuntimeError("Expected final module of MLP_h to be nn.Linear.")
-        q_start = 2 * self.config.feat_dim + 6
-        q_end = q_start + 2
+        q_start = d * (self.config.feat_dim + 3 + self.config.rotation_dim)
+        q_end = q_start + self.config.num_step_adjustment_dims
         out_layer.weight[q_start:q_end].zero_()
         if out_layer.bias is not None:
             out_layer.bias[q_start:q_end].zero_()
@@ -364,9 +604,10 @@ class SmolProbabilityMLP(nn.Module):
         return self.config.output_dim
 
     def parameter_summary(self) -> Dict[str, Any]:
-        layer_stats = []
+        layer_stats: List[Dict[str, Any]] = []
         total_params = 0
         total_tensors = 0
+
         for idx, layer in enumerate(self.net):
             if isinstance(layer, nn.Linear):
                 w_num = int(layer.weight.numel())
@@ -391,10 +632,11 @@ class SmolProbabilityMLP(nn.Module):
             "layers": layer_stats,
         }
 
-    def forward_raw(self, hash_feature: torch.Tensor) -> torch.Tensor:
-        """Compute unconstrained [N, 8 + 2*C] raw logits from [N, 96] hash_feature."""
+    def _validate_hash_feature(self, hash_feature: torch.Tensor) -> torch.device:
         if not isinstance(hash_feature, torch.Tensor):
-            raise TypeError(f"hash_feature must be a torch.Tensor, got {type(hash_feature).__name__}.")
+            raise TypeError(
+                f"hash_feature must be a torch.Tensor, got {type(hash_feature).__name__}."
+            )
         if hash_feature.ndim != 2 or hash_feature.shape[1] != self.config.input_dim:
             raise ValueError(
                 f"hash_feature must have shape [N, {self.config.input_dim}], "
@@ -406,13 +648,31 @@ class SmolProbabilityMLP(nn.Module):
             )
         if not torch.isfinite(hash_feature).all():
             raise ValueError("hash_feature contains NaN or Inf values.")
-
         net_dev = self.net[0].weight.device
         if hash_feature.device != net_dev:
             raise ValueError(
                 f"Device mismatch: hash_feature is on {hash_feature.device}, MLP_h is on {net_dev}."
             )
+        return net_dev
 
+    def _parameterize_scaling_steps(
+        self,
+        raw_q_parts: List[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        cfg = self.config
+        if cfg.scale_step_mode == "dual":
+            raw_q_s1, raw_q_delta = raw_q_parts[0], raw_q_parts[1]
+            step_s1 = _parameterize_quant_step(raw_q_s1, cfg.effective_q_base_s1, cfg.q_min)
+            step_delta = _parameterize_quant_step(raw_q_delta, cfg.effective_q_base_delta, cfg.q_min)
+            return torch.cat([step_s1, step_delta, step_delta], dim=-1), torch.cat(
+                [raw_q_s1, raw_q_delta], dim=-1
+            )
+        raw_q_s = raw_q_parts[0]
+        return _parameterize_quant_step(raw_q_s, cfg.q_base_scaling, cfg.q_min), raw_q_s
+
+    def forward_raw(self, hash_feature: torch.Tensor) -> torch.Tensor:
+        """Compute unconstrained [N, output_dim] raw logits from [N, 96] hash_feature."""
+        self._validate_hash_feature(hash_feature)
         with torch.cuda.amp.autocast(enabled=False):
             if hash_feature.shape[0] == 0:
                 return torch.empty(
@@ -430,7 +690,7 @@ class SmolProbabilityMLP(nn.Module):
         mode: str = "train",
         return_raw_logits: bool = False,
     ) -> EntropyParameters:
-        """Split [N, 8 + 2*C] logits and apply positivity parameterizations."""
+        """Split raw logits and apply positivity/mixture parameterizations."""
         if not isinstance(raw_logits, torch.Tensor):
             raise TypeError(f"raw_logits must be a torch.Tensor, got {type(raw_logits).__name__}.")
         if raw_logits.ndim != 2 or raw_logits.shape[1] != self.config.output_dim:
@@ -445,20 +705,51 @@ class SmolProbabilityMLP(nn.Module):
 
         cfg = self.config
         c = cfg.feat_dim
-        feature_mean, raw_sigma_f, scaling_mean, raw_sigma_s, raw_q_f, raw_q_s = torch.split(
-            raw_logits,
-            split_size_or_sections=[c, c, 3, 3, 1, 1],
-            dim=-1,
+        r = cfg.rotation_dim
+        d = cfg.dist_params_per_channel
+        sections: List[int] = [d * c, d * 3]
+        if r > 0:
+            sections.append(d * r)
+        sections.append(1)  # raw_q_f
+        if cfg.scale_step_mode == "dual":
+            sections.extend([1, 1])  # raw_q_s1, raw_q_delta
+        else:
+            sections.append(1)  # raw_q_s
+        if r > 0:
+            sections.append(1)  # raw_q_r
+
+        parts = list(torch.split(raw_logits, split_size_or_sections=sections, dim=-1))
+        idx = 0
+        f_block = parts[idx]; idx += 1
+        s_block = parts[idx]; idx += 1
+        feature_mean, feature_std, feature_mean2, feature_std2, feature_weight1 = _parameterize_stream_logits(
+            f_block, dim=c, sigma_min=cfg.sigma_min, gmm_components=cfg.gmm_components
         )
+        scaling_mean, scaling_std, scaling_mean2, scaling_std2, scaling_weight1 = _parameterize_stream_logits(
+            s_block, dim=3, sigma_min=cfg.sigma_min, gmm_components=cfg.gmm_components
+        )
+        rotation_mean: Optional[torch.Tensor] = None
+        rotation_std: Optional[torch.Tensor] = None
+        rotation_mean2: Optional[torch.Tensor] = None
+        rotation_std2: Optional[torch.Tensor] = None
+        rotation_weight1: Optional[torch.Tensor] = None
+        raw_q_r: Optional[torch.Tensor] = None
+        rotation_step: Optional[torch.Tensor] = None
+        if r > 0:
+            r_block = parts[idx]; idx += 1
+            rotation_mean, rotation_std, rotation_mean2, rotation_std2, rotation_weight1 = _parameterize_stream_logits(
+                r_block, dim=r, sigma_min=cfg.sigma_min, gmm_components=cfg.gmm_components
+            )
+        raw_q_f = parts[idx]; idx += 1
+        num_q_s = 2 if cfg.scale_step_mode == "dual" else 1
+        raw_q_s_parts = parts[idx : idx + num_q_s]; idx += num_q_s
+        if r > 0:
+            raw_q_r = parts[idx]; idx += 1
 
-        # Positivity for standard deviation: softplus(raw) + sigma_min
-        feature_std = F.softplus(raw_sigma_f) + cfg.sigma_min
-        scaling_std = F.softplus(raw_sigma_s) + cfg.sigma_min
-
-        # Positivity & bounded adaptation for shared quantization steps:
-        # Q_a = Q_min + (Q_base_a - Q_min) * (1 + tanh(raw_Q_a))
-        feature_step = cfg.q_min + (cfg.q_base_feature - cfg.q_min) * (1.0 + torch.tanh(raw_q_f))
-        scaling_step = cfg.q_min + (cfg.q_base_scaling - cfg.q_min) * (1.0 + torch.tanh(raw_q_s))
+        feature_step = _parameterize_quant_step(raw_q_f, cfg.q_base_feature, cfg.q_min)
+        scaling_step, raw_q_s = self._parameterize_scaling_steps(raw_q_s_parts)
+        if r > 0 and raw_q_r is not None:
+            rotation_step = _parameterize_quant_step(raw_q_r, cfg.q_base_rotation, cfg.q_min)
 
         return EntropyParameters(
             feature_mean=feature_mean,
@@ -469,12 +760,27 @@ class SmolProbabilityMLP(nn.Module):
             scaling_quant_adjustment=raw_q_s,
             feature_step=feature_step,
             scaling_step=scaling_step,
+            rotation_mean=rotation_mean,
+            rotation_std=rotation_std,
+            rotation_quant_adjustment=raw_q_r,
+            rotation_step=rotation_step,
+            feature_mean2=feature_mean2,
+            feature_std2=feature_std2,
+            feature_weight1=feature_weight1,
+            scaling_mean2=scaling_mean2,
+            scaling_std2=scaling_std2,
+            scaling_weight1=scaling_weight1,
+            rotation_mean2=rotation_mean2,
+            rotation_std2=rotation_std2,
+            rotation_weight1=rotation_weight1,
             hash_feature=hash_feature,
             raw_logits=(raw_logits if return_raw_logits else None),
             norm_stats=norm_stats,
             mode=mode,
             scale_domain=cfg.scale_domain,
             std_parameterization="standard_deviation",
+            scale_step_mode=cfg.scale_step_mode,
+            gmm_components=int(cfg.gmm_components),
         )
 
     def forward(

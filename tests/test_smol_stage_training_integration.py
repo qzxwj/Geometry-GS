@@ -83,9 +83,10 @@ def _build_initial_model() -> SmolGaussianModel:
 
     rng = np.random.default_rng(11)
     points = rng.uniform(-0.4, 0.4, size=(24, 3)).astype(np.float32)
-    # Include 4 points far behind/outside views so some points remain invisible or low-alpha.
+    # Include 4 tightly clustered points far outside all camera frustums so their KNN
+    # initial scale stays small (~0.05) and they deterministically remain invisible for pruning.
     points[:4] = np.array(
-        [[50.0, 50.0, 50.0], [-50.0, 50.0, -50.0], [50.0, -50.0, -50.0], [-50.0, -50.0, 50.0]],
+        [[0.0, 50.0, 0.0], [0.05, 50.0, 0.0], [0.0, 50.05, 0.0], [0.05, 50.05, 0.0]],
         dtype=np.float32,
     )
     pcd = BasicPointCloud(

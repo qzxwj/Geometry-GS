@@ -332,8 +332,14 @@ def build_geometry_compression_snapshot(
 
     feat_kept = feat_src[idx].clone()
     scale_raw_kept = s_ctrl_raw_src[idx].clone()
-    scale_kept = model.scaling_activation(scale_raw_kept)
+    if hasattr(model, "activate_scaling_raw"):
+        scale_kept = model.activate_scaling_raw(
+            scale_raw_kept, clamp_deltas_nonneg=True, check_finite=False
+        )
+    else:
+        scale_kept = model.scaling_activation(scale_raw_kept)
 
+    scale_param_mode = str(getattr(model, "scale_param_mode", "unordered_log"))
     metadata = {
         "feat_dim": int(model.feat_dim),
         "octree_depth": resolved_depth,
@@ -345,7 +351,12 @@ def build_geometry_compression_snapshot(
         "num_unique": int(dedup.stats.num_unique_voxels),
         "num_removed": int(dedup.stats.num_duplicate_gaussians),
         "collision_ratio": float(dedup.stats.collision_ratio),
-        "scaling_controller_parameterization": "log_space_exp",
+        "scaling_controller_parameterization": (
+            "canonical_ordered_l1_d12_d23"
+            if scale_param_mode == "canonical_ordered"
+            else "log_space_exp"
+        ),
+        "scale_param_mode": scale_param_mode,
         "source_positional_encoding": str(getattr(model, "positional_encoding", "none")),
     }
 

@@ -618,6 +618,61 @@ if __name__ == "__main__":
         help="Freeze mlp_opacity and mlp_oct during Stage 3 L_o backward so Eq. (8) updates only per-Gaussian leaf parameters.",
     )
     parser.add_argument(
+        "--smol_opacity_reg_penalty",
+        type=str,
+        choices=["l1", "exp_cap", "bimodal"],
+        default="l1",
+        help="Stage 3 opacity penalty shape ('l1' = original Eq. 8, 'exp_cap' = tau*(1-exp(-o/tau)), 'bimodal' = o*(1-o)).",
+    )
+    parser.add_argument(
+        "--smol_opacity_reg_cap_tau",
+        type=float,
+        default=0.20,
+        help="Saturation scale tau for --smol_opacity_reg_penalty=exp_cap (default 0.20).",
+    )
+    parser.add_argument(
+        "--smol_depth_var_lambda",
+        type=float,
+        default=0.0,
+        help="Weight for differentiable edge-aware log-depth ray variance loss (0 disables).",
+    )
+    parser.add_argument(
+        "--smol_depth_var_start_step",
+        type=int,
+        default=15000,
+        help="Global step to enable ray depth compactness loss (default 15000 = Stage 3).",
+    )
+    parser.add_argument(
+        "--smol_depth_var_end_step",
+        type=int,
+        default=30000,
+        help="Global step to stop ray depth compactness loss (default 30000 = end of Stage 4; 0 = run to end).",
+    )
+    parser.add_argument(
+        "--smol_depth_var_ramp_steps",
+        type=int,
+        default=500,
+        help="Linear warmup steps for ray depth compactness loss (default 500).",
+    )
+    parser.add_argument(
+        "--smol_depth_var_eps_rel",
+        type=float,
+        default=0.05,
+        help="Robust log1p transition scale eps_rel for relative ray thickness (default 0.05).",
+    )
+    parser.add_argument(
+        "--smol_depth_var_alpha_min",
+        type=float,
+        default=0.90,
+        help="Minimum accumulated pixel alpha to apply ray depth compactness loss (default 0.90).",
+    )
+    parser.add_argument(
+        "--smol_depth_var_edge_sigma",
+        type=float,
+        default=0.10,
+        help="GT RGB gradient edge-downweighting scale exp(-||grad I||/sigma) (0 disables).",
+    )
+    parser.add_argument(
         "--smol_grad_clip_norm",
         type=float,
         default=0.0,
@@ -672,6 +727,12 @@ if __name__ == "__main__":
         help="NLL rate loss normalization ('per_splat' = sum/N or 'per_element' = sum/(N*(C+3))).",
     )
     parser.add_argument(
+        "--smol_rate_loss_ref_channels",
+        type=int,
+        default=None,
+        help="Optional reference channel count denominator for --smol_rate_loss_norm_mode=per_element (e.g. 11 to match baseline C=8 + 3 scales).",
+    )
+    parser.add_argument(
         "--smol_feature_nll_start_step",
         type=int,
         default=None,
@@ -690,6 +751,76 @@ if __name__ == "__main__":
         help="Optional Q_base override for log-space _scaling_controller in Stage 4-5 MLP_h (default keeps 0.1).",
     )
     parser.add_argument(
+        "--smol_q_base_rotation",
+        type=float,
+        default=None,
+        help="Optional Q_base override for explicit Classical Rodrigues rotation v_rp in Stage 4-5 MLP_h (default keeps 0.08).",
+    )
+    parser.add_argument(
+        "--smol_rotation_canon_domain",
+        type=str,
+        choices=["o24", "d2"],
+        default="o24",
+        help="Symmetry canonicalization domain at Stage 4 quat -> Classical RP v_rp conversion ('o24': 24-fold Liu et al. 2025; 'd2': 4-fold sign-flip).",
+    )
+    parser.add_argument(
+        "--smol_gmm_components",
+        type=int,
+        choices=[1, 2],
+        default=1,
+        help="Number of Gaussian mixture components per channel in MLP_h entropy model (1: single Gaussian baseline; 2: 2-Component GMM across scales, rotations, and features).",
+    )
+    parser.add_argument(
+        "--smol_stage3_prune_mode",
+        type=str,
+        choices=["opacity", "d_l1_rel", "d_l1_abs"],
+        default="opacity",
+        help="Stage 3 compaction pruning criterion ('opacity': baseline avg_opacity; 'd_l1_rel': exact CUDA D_L1 / train_L1 < threshold; 'd_l1_abs': exact CUDA D_L1 < threshold).",
+    )
+    parser.add_argument(
+        "--smol_stage3_d1_threshold",
+        type=float,
+        default=0.0,
+        help="Dimensionless threshold for Stage 3 CUDA D_L1 pruning (used when --smol_stage3_prune_mode != 'opacity').",
+    )
+    parser.add_argument(
+        "--smol_stage3_d1_max_round_frac",
+        type=float,
+        default=0.35,
+        help="Maximum fraction of active Gaussians pruned per Stage 3 round (co-redundancy guard; dead/zero-impact splats are always removed).",
+    )
+    parser.add_argument(
+        "--smol_stage3_d1_stop_step",
+        type=int,
+        default=19500,
+        help="Last completed step at which Stage 3 D_L1 pruning runs (steps between stop_step and 20000 act as clean polish before Stage 4).",
+    )
+    parser.add_argument(
+        "--smol_stage3_d1_dead_eps",
+        type=float,
+        default=1e-10,
+        help="Unconditional zero-impact D_L1 / W_sum dead-splat threshold in Stage 3 D_L1 pruning.",
+    )
+    parser.add_argument(
+        "--smol_scale_step_mode",
+        type=str,
+        choices=["shared", "dual"],
+        default="shared",
+        help="Scale quantization step mode for MLP_h ('shared': 1 step Q_s; 'dual': Q_s1 for l1 and Q_delta for d12/d23).",
+    )
+    parser.add_argument(
+        "--smol_q_base_s1",
+        type=float,
+        default=None,
+        help="Optional Q_base override for primary scale l1 in dual-step MLP_h (defaults to --smol_q_base_scaling).",
+    )
+    parser.add_argument(
+        "--smol_q_base_delta",
+        type=float,
+        default=None,
+        help="Optional Q_base override for shape deltas (d12, d23) in dual-step MLP_h (defaults to --smol_q_base_scaling).",
+    )
+    parser.add_argument(
         "--smol_mlp_oct_bias_init",
         type=float,
         default=None,
@@ -706,6 +837,46 @@ if __name__ == "__main__":
         type=float,
         default=None,
         help="Optional Stage 3 compaction-only opacity pruning threshold override (default keeps --min_opacity).",
+    )
+    parser.add_argument(
+        "--smol_canonicalize_at_step",
+        type=int,
+        default=0,
+        help=(
+            "Optional step (>0, e.g. 18000) to perform one-shot Sigma-invariant joint scale+rotation "
+            "canonicalization from unordered_log to canonical_ordered via pure-MLP distillation."
+        ),
+    )
+    parser.add_argument(
+        "--smol_canonicalize_distill_steps",
+        type=int,
+        default=800,
+        help="Number of pure-MLP covariance-weighted distillation steps during joint canonicalization.",
+    )
+    parser.add_argument(
+        "--smol_canonicalize_rotation_mode",
+        type=str,
+        default="canonical_qw_max",
+        choices=["canonical_qw_max", "min_angle"],
+        help="Quaternion compensation domain during joint canonicalization (default: 48-fold canonical_qw_max).",
+    )
+    parser.add_argument(
+        "--smol_scale_order_lambda",
+        type=float,
+        default=0.0,
+        help="Smooth soft scale ordering loss weight (sum of ReLU(u1-u0)^2 + ReLU(u2-u1)^2) for unordered_log.",
+    )
+    parser.add_argument(
+        "--smol_scale_order_start_step",
+        type=int,
+        default=500,
+        help="Global step at which soft scale ordering regularization activates.",
+    )
+    parser.add_argument(
+        "--smol_scale_order_ramp_steps",
+        type=int,
+        default=2000,
+        help="Linear warmup steps for soft scale ordering regularization.",
     )
     args = parser.parse_args(sys.argv[1:])
     args.save_iterations.append(args.iterations)
@@ -726,8 +897,13 @@ if __name__ == "__main__":
         logger.info(f'using GPU {args.gpu}')
 
     representation = str(getattr(args, "representation", "hac")).lower()
+    if representation in ("geometry_gs", "geometry-gs"):
+        representation = "smol"
     if representation not in ("hac", "smol"):
-        raise ValueError(f"Unsupported representation {args.representation!r}. Expected 'hac' or 'smol'.")
+        raise ValueError(
+            f"Unsupported representation {args.representation!r}. "
+            "Expected 'geometry_gs', 'smol', or 'hac'."
+        )
     if representation == "smol":
         safe_state(args.quiet)
         torch.autograd.set_detect_anomaly(args.detect_anomaly)

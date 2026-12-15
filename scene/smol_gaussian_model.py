@@ -18,7 +18,7 @@ from plyfile import PlyData, PlyElement
 from simple_knn._C import distCUDA2
 from torch import nn
 
-from scene.smol_attribute_decoder import SmolAttributeDecoder
+from scene.smol_attribute_decoder import SmolAttributeDecoder, normalize_quaternions_safe
 from utils.general_utils import get_expon_lr_func
 from utils.graphics_utils import BasicPointCloud
 from utils.smol_dedup import SmolGeometrySnapshot, build_geometry_compression_snapshot, deduplicate_voxels
@@ -35,6 +35,18 @@ from utils.smol_geometry import (
     morton_to_binary,
     validate_geometry_metadata,
     xyz_to_octree_binary_code,
+)
+from utils.smol_quantization import (
+    DEFAULT_CANONICAL_MAX_ANISO_RATIO,
+    DEFAULT_ROTATION_CANON_DOMAIN,
+    DEFAULT_ROTATION_PARAM_MODE,
+    DEFAULT_SCALE_PARAM_MODE,
+    activate_explicit_rotation,
+    activate_quantized_scaling_controller,
+    project_canonical_scale_raw,
+    regularize_rotation_to_v_rp,
+    validate_rotation_param_mode,
+    validate_scale_param_mode,
 )
 from utils.system_utils import mkdir_p
 
@@ -130,6 +142,10 @@ class SmolGaussianModel(nn.Module):
         mlp_oct_bias_init: Optional[float] = None,
         mlp_oct_activation: str = "relu",
         mlp_oct_leaky_slope: float = 0.01,
+        use_mlp_scaling: bool = True,
+        use_explicit_rotation: bool = False,
+        rotation_param_mode: str = DEFAULT_ROTATION_PARAM_MODE,
+        scale_param_mode: str = DEFAULT_SCALE_PARAM_MODE,
         device: str = "cuda",
     ):
         super().__init__()
@@ -185,6 +201,10 @@ class SmolGaussianModel(nn.Module):
         )
         self.mlp_oct_activation = str(mlp_oct_activation)
         self.mlp_oct_leaky_slope = float(mlp_oct_leaky_slope)
+        self.use_mlp_scaling = bool(use_mlp_scaling)
+        self.use_explicit_rotation = bool(use_explicit_rotation)
+        self.rotation_param_mode = validate_rotation_param_mode(rotation_param_mode)
+        self.scale_param_mode = validate_scale_param_mode(scale_param_mode)
         self.device = torch.device(device)
         self._aabb: Optional[SmolAABB] = None
 
@@ -193,6 +213,11 @@ class SmolGaussianModel(nn.Module):
         self.device = self._xyz.device  # Resolve generic 'cuda' to concrete index (e.g., cuda:0)
         self._feature = torch.empty(0, self.feat_dim, dtype=torch.float32, device=self.device)
         self._scaling_controller = torch.empty(0, 3, dtype=torch.float32, device=self.device)
+        self._explicit_rotation: Optional[torch.Tensor] = (
+            torch.empty(0, self.explicit_rotation_dim, dtype=torch.float32, device=self.device)
+            if self.use_explicit_rotation
+            else None
+        )
 
         # Engineering assumption (Step 2.2 / Step 3.2): store scaling_controller in
         # log-space and apply exp() so the size bound s > 0 holds strictly in Eq. (3).
@@ -224,6 +249,10 @@ class SmolGaussianModel(nn.Module):
         self._next_gaussian_id: int = 0
         self.init_adc_state(0)
 
+    @property
+    def explicit_rotation_dim(self) -> int:
+        return 3 if self.rotation_param_mode == "rodrigues_rp" else 4
+
     def _init_decoder_mlps(self) -> None:
         self.attribute_decoder = SmolAttributeDecoder(
             feature_dim=self.feat_dim,
@@ -236,7 +265,21 @@ class SmolGaussianModel(nn.Module):
             mlp_oct_bias_init=self.mlp_oct_bias_init,
             mlp_oct_activation=self.mlp_oct_activation,
             mlp_oct_leaky_slope=self.mlp_oct_leaky_slope,
+            use_mlp_scaling=self.use_mlp_scaling,
+            use_mlp_rotation=not self.use_explicit_rotation,
+            explicit_rotation_mode=self.rotation_param_mode,
         ).to(self.device)
+
+    @property
+    def active_param_attr_map(self) -> Dict[str, str]:
+        mapping = dict(self.PARAM_ATTR_MAP)
+        if self.use_explicit_rotation:
+            mapping["explicit_rotation"] = "_explicit_rotation"
+        return mapping
+
+    @property
+    def active_mlp_names(self) -> Tuple[str, ...]:
+        return self.attribute_decoder.active_mlp_names
 
     @property
     def pos_enc_dim(self) -> int:
@@ -264,11 +307,11 @@ class SmolGaussianModel(nn.Module):
         return self.attribute_decoder.mlp_color
 
     @property
-    def mlp_rotation(self) -> nn.Module:
+    def mlp_rotation(self) -> Optional[nn.Module]:
         return self.attribute_decoder.mlp_rotation
 
     @property
-    def mlp_scaling(self) -> nn.Module:
+    def mlp_scaling(self) -> Optional[nn.Module]:
         return self.attribute_decoder.mlp_scaling
 
     @property
@@ -416,13 +459,107 @@ class SmolGaussianModel(nn.Module):
     def get_feature(self) -> torch.Tensor:
         return self._feature
 
+    def activate_scaling_raw(
+        self,
+        raw_scaling: torch.Tensor,
+        clamp_deltas_nonneg: bool = True,
+        check_finite: bool = False,
+    ) -> torch.Tensor:
+        """Convert raw stored scaling parameters into physical positive 3D scales [N, 3]."""
+        return activate_quantized_scaling_controller(
+            raw_scaling,
+            check_finite=bool(check_finite),
+            scale_param_mode=self.scale_param_mode,
+            clamp_deltas_nonneg=bool(clamp_deltas_nonneg),
+        )
+
     @property
     def get_scaling_controller(self) -> torch.Tensor:
-        return self.scaling_activation(self._scaling_controller)
+        return self.activate_scaling_raw(
+            self._scaling_controller,
+            clamp_deltas_nonneg=True,
+            check_finite=False,
+        )
 
     @property
     def get_scaling_controller_raw(self) -> torch.Tensor:
         return self._scaling_controller
+
+    @property
+    def get_rotation_raw(self) -> Optional[torch.Tensor]:
+        return self._explicit_rotation
+
+    @property
+    def get_rotation(self) -> Optional[torch.Tensor]:
+        if self._explicit_rotation is None:
+            return None
+        return activate_explicit_rotation(
+            self._explicit_rotation,
+            rotation_param_mode=self.rotation_param_mode,
+            eps=self.attribute_decoder.quat_eps,
+        )
+
+    @torch.no_grad()
+    def convert_explicit_rotation_to_rodrigues(
+        self,
+        canon_domain: str = DEFAULT_ROTATION_CANON_DOMAIN,
+    ) -> Dict[str, Any]:
+        """One-shot exact Sigma-invariant transition (Scheme A): quat [N,4] -> Classical RP v_rp [N,3] in [-1,1]^3.
+
+        Rebinds optimizer param groups cleanly and resets Adam moments for mutated geometry tensors.
+        """
+        if not self.use_explicit_rotation or self._explicit_rotation is None:
+            raise RuntimeError(
+                "convert_explicit_rotation_to_rodrigues requires use_explicit_rotation=True."
+            )
+        if self.rotation_param_mode == "rodrigues_rp":
+            return {
+                "already_rodrigues": True,
+                "canon_domain": str(canon_domain),
+                "num_gaussians": int(self.num_gaussians),
+            }
+        if self.scale_param_mode != "unordered_log" and canon_domain == "o24":
+            raise ValueError(
+                f"canon_domain='o24' requires scale_param_mode='unordered_log', got {self.scale_param_mode!r}."
+            )
+
+        v_rp, new_log_s = regularize_rotation_to_v_rp(
+            raw_quat=self._explicit_rotation.detach(),
+            log_scales=self._scaling_controller.detach(),
+            canon_domain=canon_domain,
+        )
+        new_rot_param = nn.Parameter(v_rp.to(device=self.device, dtype=torch.float32).requires_grad_(True))
+        self.rotation_param_mode = "rodrigues_rp"
+        self.attribute_decoder.explicit_rotation_mode = "rodrigues_rp"
+
+        if self.optimizer is not None:
+            for group in self.optimizer.param_groups:
+                if group.get("name") == "explicit_rotation":
+                    old_param = group["params"][0]
+                    if old_param in self.optimizer.state:
+                        del self.optimizer.state[old_param]
+                    group["params"][0] = new_rot_param
+                    break
+        self._explicit_rotation = new_rot_param
+
+        if canon_domain == "o24":
+            if self.optimizer is not None:
+                self.replace_tensor_to_optimizer(
+                    new_log_s.to(device=self.device, dtype=torch.float32),
+                    "scaling_controller",
+                )
+            else:
+                self._scaling_controller = nn.Parameter(
+                    new_log_s.to(device=self.device, dtype=torch.float32).requires_grad_(True)
+                )
+
+        self.validate_dynamic_state(check_optimizer=(self.optimizer is not None))
+        return {
+            "already_rodrigues": False,
+            "canon_domain": str(canon_domain),
+            "num_gaussians": int(self.num_gaussians),
+            "v_rp_max_abs": float(v_rp.abs().max().item()) if v_rp.numel() > 0 else 0.0,
+        }
 
     @property
     def get_opacity_mlp(self) -> nn.Module:
@@ -433,11 +570,11 @@ class SmolGaussianModel(nn.Module):
         return self.attribute_decoder.mlp_color
 
     @property
-    def get_rotation_mlp(self) -> nn.Module:
+    def get_rotation_mlp(self) -> Optional[nn.Module]:
         return self.attribute_decoder.mlp_rotation
 
     @property
-    def get_scaling_mlp(self) -> nn.Module:
+    def get_scaling_mlp(self) -> Optional[nn.Module]:
         return self.attribute_decoder.mlp_scaling
 
     @property
@@ -457,8 +594,12 @@ class SmolGaussianModel(nn.Module):
             "_feature": (n_pts, self.feat_dim),
             "_scaling_controller": (n_pts, 3),
         }
+        if self.use_explicit_rotation:
+            expected_shapes["_explicit_rotation"] = (n_pts, self.explicit_rotation_dim)
         for attr_name, expected in expected_shapes.items():
             tensor = getattr(self, attr_name)
+            if tensor is None:
+                raise ValueError(f"{attr_name} must not be None when expected shape is {expected}.")
             if tuple(tensor.shape) != expected:
                 raise ValueError(
                     f"{attr_name} shape mismatch: expected {expected}, got {tuple(tensor.shape)}."
@@ -498,7 +639,17 @@ class SmolGaussianModel(nn.Module):
         num_pts = fused_points.shape[0]
 
         dist2 = self._compute_initial_dist2(fused_points)
-        scale_ctrl = self.scaling_inverse_activation(torch.sqrt(dist2)).unsqueeze(-1).repeat(1, 3)
+        init_radius = torch.sqrt(dist2)
+        if not self.use_mlp_scaling:
+            # Match Smol-GS baseline's initial rendered physical radius r0 * sigmoid(0) = 0.5 * r0
+            # when MLP_s is removed, preserving Stage 2 densification dynamics across scenes.
+            init_radius = 0.5 * init_radius
+        log_r0 = self.scaling_inverse_activation(init_radius).unsqueeze(-1)
+        if self.scale_param_mode == "canonical_ordered":
+            zeros_delta = torch.zeros((num_pts, 2), dtype=torch.float32, device=self.device)
+            scale_ctrl = torch.cat([log_r0, zeros_delta], dim=-1)
+        else:
+            scale_ctrl = log_r0.repeat(1, 3)
 
         # Engineering assumption (Step 2.2 / Step 3.2): Sec. 3.5 specifies random
         # feature initialization without distribution details; use zero-mean Gaussian.
@@ -515,6 +666,15 @@ class SmolGaussianModel(nn.Module):
         self._xyz = nn.Parameter(fused_points.requires_grad_(True))
         self._feature = nn.Parameter(features.requires_grad_(True))
         self._scaling_controller = nn.Parameter(scale_ctrl.requires_grad_(True))
+        if self.use_explicit_rotation:
+            if self.rotation_param_mode == "rodrigues_rp":
+                rots = torch.zeros((num_pts, 3), dtype=torch.float32, device=self.device)
+            else:
+                rots = torch.zeros((num_pts, 4), dtype=torch.float32, device=self.device)
+                rots[:, 0] = 1.0
+            self._explicit_rotation = nn.Parameter(rots.requires_grad_(True))
+        else:
+            self._explicit_rotation = None
         self._validate_parameter_consistency()
         self._aabb = compute_aabb(
             self._xyz.detach(),
@@ -538,9 +698,13 @@ class SmolGaussianModel(nn.Module):
         scale_final = float(getattr(training_args, "smol_scaling_ctrl_lr_final", 0.002))
         scale_max_steps = int(getattr(training_args, "smol_scaling_ctrl_lr_max_steps", 30_000))
 
+        rot_init = float(getattr(training_args, "smol_rotation_lr_init", 0.002))
+        rot_final = float(getattr(training_args, "smol_rotation_lr_final", 0.001))
+        rot_max_steps = int(getattr(training_args, "smol_rotation_lr_max_steps", 30_000))
+
         mlp_max_steps = int(getattr(training_args, "smol_mlp_lr_max_steps", 30_000))
 
-        return {
+        configs = {
             "xyz": {"lr_init": xyz_init, "lr_final": xyz_final, "max_steps": xyz_max_steps},
             "feature": {"lr_init": feat_init, "lr_final": feat_final, "max_steps": feat_max_steps},
             "scaling_controller": {"lr_init": scale_init, "lr_final": scale_final, "max_steps": scale_max_steps},
@@ -554,22 +718,31 @@ class SmolGaussianModel(nn.Module):
                 "lr_final": float(getattr(training_args, "smol_mlp_color_lr_final", 5e-5)),
                 "max_steps": mlp_max_steps,
             },
-            "mlp_rotation": {
+        }
+        if self.use_explicit_rotation:
+            configs["explicit_rotation"] = {
+                "lr_init": rot_init,
+                "lr_final": rot_final,
+                "max_steps": rot_max_steps,
+            }
+        else:
+            configs["mlp_rotation"] = {
                 "lr_init": float(getattr(training_args, "smol_mlp_rotation_lr_init", 0.004)),
                 "lr_final": float(getattr(training_args, "smol_mlp_rotation_lr_final", 0.004)),
                 "max_steps": mlp_max_steps,
-            },
-            "mlp_scaling": {
+            }
+        if self.use_mlp_scaling:
+            configs["mlp_scaling"] = {
                 "lr_init": float(getattr(training_args, "smol_mlp_scaling_lr_init", 0.004)),
                 "lr_final": float(getattr(training_args, "smol_mlp_scaling_lr_final", 0.004)),
                 "max_steps": mlp_max_steps,
-            },
-            "mlp_oct": {
-                "lr_init": float(getattr(training_args, "smol_mlp_oct_lr_init", 0.008)),
-                "lr_final": float(getattr(training_args, "smol_mlp_oct_lr_final", 0.008)),
-                "max_steps": mlp_max_steps,
-            },
+            }
+        configs["mlp_oct"] = {
+            "lr_init": float(getattr(training_args, "smol_mlp_oct_lr_init", 0.008)),
+            "lr_final": float(getattr(training_args, "smol_mlp_oct_lr_final", 0.008)),
+            "max_steps": mlp_max_steps,
         }
+        return configs
 
     @staticmethod
     def _build_lr_scheduler(cfg: Dict[str, Any]):
@@ -613,22 +786,41 @@ class SmolGaussianModel(nn.Module):
                 "lr": lr_configs["mlp_color"]["lr_init"],
                 "name": "mlp_color",
             },
-            {
-                "params": list(self.mlp_rotation.parameters()),
-                "lr": lr_configs["mlp_rotation"]["lr_init"],
-                "name": "mlp_rotation",
-            },
-            {
-                "params": list(self.mlp_scaling.parameters()),
-                "lr": lr_configs["mlp_scaling"]["lr_init"],
-                "name": "mlp_scaling",
-            },
+        ]
+        if self.use_explicit_rotation:
+            assert self._explicit_rotation is not None
+            param_groups.append(
+                {
+                    "params": [self._explicit_rotation],
+                    "lr": lr_configs["explicit_rotation"]["lr_init"],
+                    "name": "explicit_rotation",
+                }
+            )
+        else:
+            assert self.mlp_rotation is not None
+            param_groups.append(
+                {
+                    "params": list(self.mlp_rotation.parameters()),
+                    "lr": lr_configs["mlp_rotation"]["lr_init"],
+                    "name": "mlp_rotation",
+                }
+            )
+        if self.use_mlp_scaling:
+            assert self.mlp_scaling is not None
+            param_groups.append(
+                {
+                    "params": list(self.mlp_scaling.parameters()),
+                    "lr": lr_configs["mlp_scaling"]["lr_init"],
+                    "name": "mlp_scaling",
+                }
+            )
+        param_groups.append(
             {
                 "params": list(self.mlp_oct.parameters()),
                 "lr": lr_configs["mlp_oct"]["lr_init"],
                 "name": "mlp_oct",
-            },
-        ]
+            }
+        )
 
         if self.entropy_context is not None:
             ec_groups, ec_lr_configs = self.entropy_context.build_optimizer_param_groups_and_lr_configs()
@@ -720,10 +912,10 @@ class SmolGaussianModel(nn.Module):
             name = group.get("name")
             if name in legacy_names:
                 raise AssertionError(f"Legacy Anchor-Offset param group detected: {name}")
-            if name in self.PARAM_ATTR_MAP:
+            if name in self.active_param_attr_map:
                 if len(group["params"]) != 1:
                     raise AssertionError(f"Per-Gaussian group '{name}' must hold exactly 1 tensor.")
-            elif name in self.MLP_ATTR_NAMES:
+            elif name in self.active_mlp_names:
                 if len(group["params"]) < 1:
                     raise AssertionError(f"Decoder group '{name}' must hold at least 1 tensor.")
             elif self.entropy_context is not None and name in self.ENTROPY_GROUP_NAMES:
@@ -759,32 +951,50 @@ class SmolGaussianModel(nn.Module):
         min_log: float = -12.0,
         max_log: float = 5.0,
         max_log_aspect: float = 0.0,
+        max_aniso_ratio: float = DEFAULT_CANONICAL_MAX_ANISO_RATIO,
     ) -> int:
-        """Project log-space scaling controllers into finite bounds and optional anisotropy span."""
-        min_val = float(min_log)
-        max_val = float(max_log)
-        max_aspect = float(max_log_aspect)
-        if not (math.isfinite(min_val) and math.isfinite(max_val)):
-            raise ValueError(f"Expected finite bounds, got {min_log}, {max_log}.")
-        if not (min_val < max_val):
-            raise ValueError(f"Expected min_log < max_log, got {min_log}, {max_log}.")
-        if not math.isfinite(max_aspect) or max_aspect < 0.0:
-            raise ValueError(f"Expected finite max_log_aspect >= 0.0, got {max_log_aspect}.")
+        """Project stored scaling parameters into finite bounds and anisotropy limits.
+
+        In 'unordered_log' mode, clamps all 3 log-scales to [min_log, max_log] and optional
+        max_log_aspect span. In 'canonical_ordered' mode, projects (l1, d12, d23) jointly so:
+          - min_log <= l1 <= max_log
+          - d12 >= 0, d23 >= 0
+          - d12 + d23 <= min(ln(max_aniso_ratio), max_log_aspect [if >0], l1 - min_log)
+        guaranteeing s1 >= s2 >= s3 >= exp(min_log) and s1 / s3 <= exp(delta_sum_cap).
+        """
         values = self._scaling_controller.data
         if values.numel() == 0:
             return 0
-        projected = values.clamp(min_val, max_val)
-        if max_aspect > 0.0:
-            row_max = projected.max(dim=-1, keepdim=True).values
-            row_min = projected.min(dim=-1, keepdim=True).values
-            excess_mask = (row_max - row_min) > max_aspect
-            if bool(excess_mask.any().item()):
-                half_span = 0.5 * max_aspect
-                mid = 0.5 * (row_max + row_min)
-                if (max_val - min_val) >= max_aspect:
-                    mid = mid.clamp(min=min_val + half_span, max=max_val - half_span)
-                clamped_aniso = projected.clamp(min=mid - half_span, max=mid + half_span).clamp(min_val, max_val)
-                projected = torch.where(excess_mask, clamped_aniso, projected)
+        if self.scale_param_mode == "canonical_ordered":
+            projected = project_canonical_scale_raw(
+                values,
+                min_log=min_log,
+                max_log=max_log,
+                max_log_aspect=max_log_aspect,
+                max_aniso_ratio=max_aniso_ratio,
+            )
+        else:
+            min_val = float(min_log)
+            max_val = float(max_log)
+            max_aspect = float(max_log_aspect)
+            if not (math.isfinite(min_val) and math.isfinite(max_val)):
+                raise ValueError(f"Expected finite bounds, got {min_log}, {max_log}.")
+            if not (min_val < max_val):
+                raise ValueError(f"Expected min_log < max_log, got {min_log}, {max_log}.")
+            if not math.isfinite(max_aspect) or max_aspect < 0.0:
+                raise ValueError(f"Expected finite max_log_aspect >= 0.0, got {max_log_aspect}.")
+            projected = values.clamp(min_val, max_val)
+            if max_aspect > 0.0:
+                row_max = projected.max(dim=-1, keepdim=True).values
+                row_min = projected.min(dim=-1, keepdim=True).values
+                excess_mask = (row_max - row_min) > max_aspect
+                if bool(excess_mask.any().item()):
+                    half_span = 0.5 * max_aspect
+                    mid = 0.5 * (row_max + row_min)
+                    if (max_val - min_val) >= max_aspect:
+                        mid = mid.clamp(min=min_val + half_span, max=max_val - half_span)
+                    clamped_aniso = projected.clamp(min=mid - half_span, max=mid + half_span).clamp(min_val, max_val)
+                    projected = torch.where(excess_mask, clamped_aniso, projected)
         changed = projected != values
         n_changed = int(changed.sum().item())
         if n_changed:
@@ -1364,7 +1574,7 @@ class SmolGaussianModel(nn.Module):
         n_pts = self.num_gaussians
 
         if n_pts > 0:
-            for attr_name in self.PARAM_ATTR_MAP.values():
+            for attr_name in self.active_param_attr_map.values():
                 tensor = getattr(self, attr_name)
                 if not isinstance(tensor, nn.Parameter):
                     raise AssertionError(f"{attr_name} must be an nn.Parameter when N={n_pts} > 0.")
@@ -1421,7 +1631,7 @@ class SmolGaussianModel(nn.Module):
             if int(torch.unique(self.gaussian_id).numel()) != n_pts:
                 raise AssertionError("Duplicate values detected in gaussian_id.")
 
-        for mlp_name in self.MLP_ATTR_NAMES:
+        for mlp_name in self.active_mlp_names:
             for p_name, p in getattr(self, mlp_name).named_parameters():
                 if not bool(torch.isfinite(p).all().item()):
                     raise AssertionError(f"Shared MLP parameter {mlp_name}.{p_name} has NaN or Inf.")
@@ -1432,11 +1642,11 @@ class SmolGaussianModel(nn.Module):
             active_params = []
             for group in self.optimizer.param_groups:
                 gname = group["name"]
-                if gname in self.PARAM_ATTR_MAP:
-                    model_param = getattr(self, self.PARAM_ATTR_MAP[gname])
+                if gname in self.active_param_attr_map:
+                    model_param = getattr(self, self.active_param_attr_map[gname])
                     if group["params"][0] is not model_param:
                         raise AssertionError(
-                            f"Optimizer param_group '{gname}' reference diverges from model.{self.PARAM_ATTR_MAP[gname]}."
+                            f"Optimizer param_group '{gname}' reference diverges from model.{self.active_param_attr_map[gname]}."
                         )
                 active_params.extend(group["params"])
 
@@ -1490,12 +1700,20 @@ class SmolGaussianModel(nn.Module):
         new_feature: torch.Tensor,
         new_scaling_controller: torch.Tensor,
         metadata: Optional[Dict[str, torch.Tensor]],
+        new_rotation: Optional[torch.Tensor] = None,
     ) -> int:
-        expected_specs = (
+        expected_specs: List[Tuple[str, torch.Tensor, int]] = [
             ("new_xyz", new_xyz, 3),
             ("new_feature", new_feature, self.feat_dim),
             ("new_scaling_controller", new_scaling_controller, 3),
-        )
+        ]
+        if self.use_explicit_rotation:
+            rot_cols = self.explicit_rotation_dim
+            if new_rotation is None:
+                raise ValueError(
+                    f"new_rotation [K, {rot_cols}] must be provided to append_gaussians when use_explicit_rotation=True."
+                )
+            expected_specs.append(("new_rotation", new_rotation, rot_cols))
         counts: List[int] = []
         for name, tensor, cols in expected_specs:
             if not isinstance(tensor, torch.Tensor):
@@ -1512,8 +1730,7 @@ class SmolGaussianModel(nn.Module):
 
         if len(set(counts)) != 1:
             raise ValueError(
-                f"Mismatched batch sizes in append_gaussians: new_xyz={counts[0]}, "
-                f"new_feature={counts[1]}, new_scaling_controller={counts[2]}."
+                f"Mismatched batch sizes in append_gaussians: counts={counts}."
             )
         num_add = counts[0]
 
@@ -1555,19 +1772,23 @@ class SmolGaussianModel(nn.Module):
         new_scaling_controller: torch.Tensor,
         metadata: Optional[Dict[str, torch.Tensor]] = None,
         refresh_aabb: Optional[bool] = None,
+        new_rotation: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
         """Atomically append K Abstract Gaussians, migrate Adam states, extend ADC buffers, and assign IDs."""
-        num_add = self._validate_append_inputs(new_xyz, new_feature, new_scaling_controller, metadata)
+        num_add = self._validate_append_inputs(
+            new_xyz,
+            new_feature,
+            new_scaling_controller,
+            metadata,
+            new_rotation=new_rotation,
+        )
+        param_attr_map = self.active_param_attr_map
         if num_add == 0:
             return {
                 "num_gaussians": self.num_gaussians,
                 "num_added": 0,
                 "new_gaussian_ids": torch.empty((0,), dtype=torch.int64, device=self.device),
-                "params": {
-                    "xyz": self._xyz,
-                    "feature": self._feature,
-                    "scaling_controller": self._scaling_controller,
-                },
+                "params": {k: getattr(self, v) for k, v in param_attr_map.items()},
                 "is_noop": True,
             }
 
@@ -1578,9 +1799,12 @@ class SmolGaussianModel(nn.Module):
             "feature": new_feature.detach(),
             "scaling_controller": new_scaling_controller.detach(),
         }
+        if self.use_explicit_rotation:
+            assert new_rotation is not None
+            ext_map["explicit_rotation"] = new_rotation.detach()
 
         staged_params: Dict[str, nn.Parameter] = {}
-        for name, attr_name in self.PARAM_ATTR_MAP.items():
+        for name, attr_name in param_attr_map.items():
             old_tensor = getattr(self, attr_name).detach()
             cat_data = torch.cat((old_tensor, ext_map[name]), dim=0).clone()
             staged_params[name] = nn.Parameter(cat_data.requires_grad_(True))
@@ -1589,7 +1813,7 @@ class SmolGaussianModel(nn.Module):
         if self.optimizer is not None:
             for group in self.optimizer.param_groups:
                 gname = group["name"]
-                if gname not in self.PARAM_ATTR_MAP:
+                if gname not in param_attr_map:
                     continue
                 old_param = group["params"][0]
                 stored_state = self.optimizer.state.get(old_param, None)
@@ -1629,7 +1853,7 @@ class SmolGaussianModel(nn.Module):
                 self.optimizer.state[new_param] = new_state
             group["params"][0] = new_param
 
-        for name, attr_name in self.PARAM_ATTR_MAP.items():
+        for name, attr_name in param_attr_map.items():
             setattr(self, attr_name, staged_params[name])
         for buf_name, buf_val in staged_buffers.items():
             setattr(self, buf_name, buf_val)
@@ -1643,11 +1867,7 @@ class SmolGaussianModel(nn.Module):
             "num_gaussians": self.num_gaussians,
             "num_added": num_add,
             "new_gaussian_ids": new_ids.clone(),
-            "params": {
-                "xyz": self._xyz,
-                "feature": self._feature,
-                "scaling_controller": self._scaling_controller,
-            },
+            "params": {k: getattr(self, v) for k, v in param_attr_map.items()},
             "is_noop": False,
         }
 
@@ -1737,17 +1957,14 @@ class SmolGaussianModel(nn.Module):
             )
             num_keep = int(resolved_keep.sum().item())
 
+        param_attr_map = self.active_param_attr_map
         if num_keep == num_total:
             return {
                 "num_gaussians": num_total,
                 "num_pruned": 0,
                 "kept_gaussian_ids": self.gaussian_id.detach().clone(),
                 "removed_gaussian_ids": torch.empty((0,), dtype=torch.int64, device=self.device),
-                "params": {
-                    "xyz": self._xyz,
-                    "feature": self._feature,
-                    "scaling_controller": self._scaling_controller,
-                },
+                "params": {k: getattr(self, v) for k, v in param_attr_map.items()},
                 "fallback_triggered": fallback_triggered,
                 "is_noop": True,
             }
@@ -1755,7 +1972,7 @@ class SmolGaussianModel(nn.Module):
         self.validate_dynamic_state(check_optimizer=(self.optimizer is not None))
 
         staged_params: Dict[str, nn.Parameter] = {}
-        for name, attr_name in self.PARAM_ATTR_MAP.items():
+        for name, attr_name in param_attr_map.items():
             old_tensor = getattr(self, attr_name).detach()
             pruned_data = old_tensor[resolved_keep].clone()
             staged_params[name] = nn.Parameter(pruned_data.requires_grad_(True))
@@ -1764,7 +1981,7 @@ class SmolGaussianModel(nn.Module):
         if self.optimizer is not None:
             for group in self.optimizer.param_groups:
                 gname = group["name"]
-                if gname not in self.PARAM_ATTR_MAP:
+                if gname not in param_attr_map:
                     continue
                 old_param = group["params"][0]
                 stored_state = self.optimizer.state.get(old_param, None)
@@ -1792,7 +2009,7 @@ class SmolGaussianModel(nn.Module):
                 self.optimizer.state[new_param] = new_state
             group["params"][0] = new_param
 
-        for name, attr_name in self.PARAM_ATTR_MAP.items():
+        for name, attr_name in param_attr_map.items():
             setattr(self, attr_name, staged_params[name])
         for buf_name, buf_val in staged_buffers.items():
             setattr(self, buf_name, buf_val)
@@ -1806,11 +2023,7 @@ class SmolGaussianModel(nn.Module):
             "num_pruned": num_total - self.num_gaussians,
             "kept_gaussian_ids": kept_ids.clone(),
             "removed_gaussian_ids": removed_ids,
-            "params": {
-                "xyz": self._xyz,
-                "feature": self._feature,
-                "scaling_controller": self._scaling_controller,
-            },
+            "params": {k: getattr(self, v) for k, v in param_attr_map.items()},
             "fallback_triggered": fallback_triggered,
             "is_noop": False,
         }
@@ -1873,6 +2086,7 @@ class SmolGaussianModel(nn.Module):
         )
 
         # Stage all replacements BEFORE committing so any validation error leaves state intact.
+        param_attr_map = self.active_param_attr_map
         staged_params: Dict[str, nn.Parameter] = {
             "xyz": nn.Parameter(quantized_xyz.clone(), requires_grad=not bool(freeze_xyz)),
             "feature": nn.Parameter(self._feature.detach()[idx].clone().requires_grad_(True)),
@@ -1880,12 +2094,17 @@ class SmolGaussianModel(nn.Module):
                 self._scaling_controller.detach()[idx].clone().requires_grad_(True)
             ),
         }
+        if self.use_explicit_rotation:
+            assert self._explicit_rotation is not None
+            staged_params["explicit_rotation"] = nn.Parameter(
+                self._explicit_rotation.detach()[idx].clone().requires_grad_(True)
+            )
 
         staged_opt_updates: List[Tuple[Dict[str, Any], nn.Parameter, nn.Parameter, Optional[Dict[str, Any]]]] = []
         if self.optimizer is not None:
             for group in self.optimizer.param_groups:
                 gname = group["name"]
-                if gname not in self.PARAM_ATTR_MAP:
+                if gname not in param_attr_map:
                     continue
                 old_param = group["params"][0]
                 stored_state = self.optimizer.state.get(old_param, None)
@@ -1937,7 +2156,7 @@ class SmolGaussianModel(nn.Module):
             if group["name"] == "xyz" and freeze_xyz:
                 group["lr"] = 0.0
 
-        for name, attr_name in self.PARAM_ATTR_MAP.items():
+        for name, attr_name in param_attr_map.items():
             setattr(self, attr_name, staged_params[name])
         for buf_name, buf_val in staged_buffers.items():
             setattr(self, buf_name, buf_val)
@@ -2002,7 +2221,7 @@ class SmolGaussianModel(nn.Module):
             self.optimizer.state[new_param] = new_state
 
         group["params"][0] = new_param
-        setattr(self, self.PARAM_ATTR_MAP[group["name"]], new_param)
+        setattr(self, self.active_param_attr_map[group["name"]], new_param)
         return new_param
 
     @torch.no_grad()
@@ -2010,11 +2229,16 @@ class SmolGaussianModel(nn.Module):
         """Replace one per-Gaussian registered tensor and reset its Adam moments safely."""
         if self.optimizer is None:
             raise RuntimeError("Optimizer is not initialized.")
-        if name not in self.PARAM_ATTR_MAP:
+        if name not in self.active_param_attr_map:
             raise KeyError(f"'{name}' is not a per-Gaussian parameter group.")
         if not isinstance(tensor, torch.Tensor):
             raise TypeError(f"tensor must be a torch.Tensor, got {type(tensor).__name__}.")
-        expected_cols = self.feat_dim if name == "feature" else 3
+        if name == "feature":
+            expected_cols = self.feat_dim
+        elif name == "explicit_rotation":
+            expected_cols = self.explicit_rotation_dim
+        else:
+            expected_cols = 3
         if tuple(tensor.shape) != (self.num_gaussians, expected_cols):
             raise ValueError(
                 f"Replacement tensor for '{name}' must have shape ({self.num_gaussians}, {expected_cols}), "
@@ -2041,13 +2265,14 @@ class SmolGaussianModel(nn.Module):
         """Compatibility wrapper delegating to atomic append_gaussians()."""
         if self.optimizer is None:
             raise RuntimeError("Optimizer is not initialized.")
-        for req_name in self.PARAM_ATTR_MAP:
+        for req_name in self.active_param_attr_map:
             if req_name not in tensors_dict:
                 raise KeyError(f"Missing extension tensor for parameter group '{req_name}'.")
         res = self.append_gaussians(
             new_xyz=tensors_dict["xyz"],
             new_feature=tensors_dict["feature"],
             new_scaling_controller=tensors_dict["scaling_controller"],
+            new_rotation=tensors_dict.get("explicit_rotation", None),
         )
         return res["params"]
 
@@ -2081,6 +2306,13 @@ class SmolGaussianModel(nn.Module):
         if self.mlp_oct_activation != "relu":
             cfg["mlp_oct_activation"] = self.mlp_oct_activation
             cfg["mlp_oct_leaky_slope"] = self.mlp_oct_leaky_slope
+        if not self.use_mlp_scaling:
+            cfg["use_mlp_scaling"] = False
+        if self.use_explicit_rotation:
+            cfg["use_explicit_rotation"] = True
+            cfg["rotation_param_mode"] = self.rotation_param_mode
+        if self.scale_param_mode != DEFAULT_SCALE_PARAM_MODE:
+            cfg["scale_param_mode"] = self.scale_param_mode
         return cfg
 
     def capture(self, iteration: Optional[int] = None) -> Dict[str, Any]:
@@ -2115,13 +2347,12 @@ class SmolGaussianModel(nn.Module):
                 "weight_decay": 0.0,
             },
             "params": {
-                "xyz": self._xyz.detach().cpu().clone(),
-                "feature": self._feature.detach().cpu().clone(),
-                "scaling_controller": self._scaling_controller.detach().cpu().clone(),
+                k: getattr(self, v).detach().cpu().clone()
+                for k, v in self.active_param_attr_map.items()
             },
             "mlp_state_dicts": {
                 name: {k: v.detach().cpu().clone() for k, v in getattr(self, name).state_dict().items()}
-                for name in self.MLP_ATTR_NAMES
+                for name in self.active_mlp_names
             },
             "optimizer": opt_state_cpu,
             "spatial_lr_scale": self.spatial_lr_scale,
@@ -2192,10 +2423,27 @@ class SmolGaussianModel(nn.Module):
         params = model_state.get("params")
         mlp_states = model_state.get("mlp_state_dicts")
         cfg = model_state.get("config", {})
-        if not isinstance(params, dict) or not {"xyz", "feature", "scaling_controller"}.issubset(params.keys()):
-            raise ValueError("Checkpoint missing required 'params' keys: xyz, feature, scaling_controller.")
-        if not isinstance(mlp_states, dict) or not set(self.MLP_ATTR_NAMES).issubset(mlp_states.keys()):
-            raise ValueError(f"Checkpoint missing required 'mlp_state_dicts' keys: {self.MLP_ATTR_NAMES}.")
+        new_use_mlp_scaling = bool(cfg.get("use_mlp_scaling", True))
+        new_use_explicit_rotation = bool(cfg.get("use_explicit_rotation", False))
+        new_rotation_param_mode = validate_rotation_param_mode(
+            cfg.get("rotation_param_mode", DEFAULT_ROTATION_PARAM_MODE)
+        )
+        new_scale_param_mode = validate_scale_param_mode(
+            cfg.get("scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
+        )
+        expected_mlp_names = (
+            ("mlp_opacity", "mlp_color")
+            + (() if new_use_explicit_rotation else ("mlp_rotation",))
+            + (("mlp_scaling",) if new_use_mlp_scaling else ())
+            + ("mlp_oct",)
+        )
+        req_param_keys = {"xyz", "feature", "scaling_controller"}
+        if new_use_explicit_rotation:
+            req_param_keys.add("explicit_rotation")
+        if not isinstance(params, dict) or not req_param_keys.issubset(params.keys()):
+            raise ValueError(f"Checkpoint missing required 'params' keys: {sorted(req_param_keys)}.")
+        if not isinstance(mlp_states, dict) or not set(expected_mlp_names).issubset(mlp_states.keys()):
+            raise ValueError(f"Checkpoint missing required 'mlp_state_dicts' keys: {expected_mlp_names}.")
 
         new_feat_dim = int(cfg.get("feat_dim", params["feature"].shape[1]))
         new_octree_depth = int(cfg.get("octree_depth", self.octree_depth))
@@ -2223,6 +2471,9 @@ class SmolGaussianModel(nn.Module):
             or new_octree_input_centered != self.octree_input_centered
             or new_mlp_oct_activation != self.mlp_oct_activation
             or not math.isclose(new_mlp_oct_leaky_slope, self.mlp_oct_leaky_slope, rel_tol=1e-6, abs_tol=1e-9)
+            or new_use_mlp_scaling != self.use_mlp_scaling
+            or new_use_explicit_rotation != self.use_explicit_rotation
+            or new_rotation_param_mode != self.rotation_param_mode
         )
 
         self.feat_dim = new_feat_dim
@@ -2236,6 +2487,10 @@ class SmolGaussianModel(nn.Module):
         self.octree_input_centered = new_octree_input_centered
         self.mlp_oct_activation = new_mlp_oct_activation
         self.mlp_oct_leaky_slope = new_mlp_oct_leaky_slope
+        self.use_mlp_scaling = new_use_mlp_scaling
+        self.use_explicit_rotation = new_use_explicit_rotation
+        self.rotation_param_mode = new_rotation_param_mode
+        self.scale_param_mode = new_scale_param_mode
         raw_pe_cfg = cfg.get("positional_encoding", cfg.get("pos_encoding_mode", self.pos_encoding_mode))
         self.pos_encoding_mode = normalize_pos_encoding_mode(str(raw_pe_cfg))
         self.aabb_update_mode = str(cfg.get("aabb_update_mode", self.aabb_update_mode))
@@ -2245,7 +2500,7 @@ class SmolGaussianModel(nn.Module):
         if rebuild_mlps:
             self._init_decoder_mlps()
 
-        for name in self.MLP_ATTR_NAMES:
+        for name in self.active_mlp_names:
             getattr(self, name).load_state_dict(mlp_states[name], strict=True)
 
         ec_payload = model_state.get("entropy_context")
@@ -2302,6 +2557,12 @@ class SmolGaussianModel(nn.Module):
         self._scaling_controller = nn.Parameter(
             params["scaling_controller"].to(device=self.device, dtype=torch.float32).requires_grad_(True)
         )
+        if self.use_explicit_rotation:
+            self._explicit_rotation = nn.Parameter(
+                params["explicit_rotation"].to(device=self.device, dtype=torch.float32).requires_grad_(True)
+            )
+        else:
+            self._explicit_rotation = None
         self._validate_parameter_consistency()
 
         aabb_payload = model_state.get("aabb")
@@ -2401,7 +2662,7 @@ class SmolGaussianModel(nn.Module):
             "decoder_version": self.DECODER_VERSION,
             "config": self._build_metadata_config(),
         }
-        for name in self.MLP_ATTR_NAMES:
+        for name in self.active_mlp_names:
             payload[name] = {k: v.detach().cpu().clone() for k, v in getattr(self, name).state_dict().items()}
         torch.save(payload, path)
 
@@ -2432,9 +2693,11 @@ class SmolGaussianModel(nn.Module):
             or int(cfg.get("mlp_hidden_dim", -1)) != self.mlp_hidden_dim
             or int(cfg.get("octree_hidden_dim", -1)) != self.octree_hidden_dim
             or int(cfg.get("mlp_num_layers", -1)) != self.mlp_num_layers
+            or bool(cfg.get("use_mlp_scaling", True)) != self.use_mlp_scaling
+            or bool(cfg.get("use_explicit_rotation", False)) != self.use_explicit_rotation
         ):
             raise ValueError(f"MLP architecture config mismatch when loading {path}: {cfg}.")
-        for name in self.MLP_ATTR_NAMES:
+        for name in self.active_mlp_names:
             if name not in payload:
                 raise ValueError(f"MLP checkpoint at {path} missing required state_dict '{name}'.")
             getattr(self, name).load_state_dict(payload[name], strict=True)

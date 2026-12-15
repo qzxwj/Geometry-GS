@@ -40,6 +40,233 @@ if TYPE_CHECKING:
 
 _INV_SQRT2 = 1.0 / math.sqrt(2.0)
 _INT_SYMBOL_DTYPES = (torch.int8, torch.int16, torch.int32, torch.int64)
+SUPPORTED_SCALE_PARAM_MODES = ("unordered_log", "canonical_ordered")
+DEFAULT_SCALE_PARAM_MODE = "unordered_log"
+SUPPORTED_ROTATION_PARAM_MODES = ("quat", "rodrigues_rp")
+DEFAULT_ROTATION_PARAM_MODE = "quat"
+SUPPORTED_ROTATION_CANON_DOMAINS = ("o24", "d2")
+DEFAULT_ROTATION_CANON_DOMAIN = "o24"
+DEFAULT_CANONICAL_MAX_ANISO_RATIO = 500.0
+DEFAULT_CANONICAL_DELTA_SUM_MAX = math.log(DEFAULT_CANONICAL_MAX_ANISO_RATIO)
+
+
+def validate_rotation_param_mode(rotation_param_mode: str) -> str:
+    """Validate explicit rotation parameterization mode ('quat' or 'rodrigues_rp')."""
+    mode = str(rotation_param_mode)
+    if mode not in SUPPORTED_ROTATION_PARAM_MODES:
+        raise ValueError(
+            f"Unsupported rotation_param_mode {rotation_param_mode!r}; "
+            f"expected one of {SUPPORTED_ROTATION_PARAM_MODES}."
+        )
+    return mode
+
+
+def validate_rotation_canon_domain(canon_domain: str) -> str:
+    """Validate explicit rotation regularization domain ('o24' or 'd2')."""
+    dom = str(canon_domain)
+    if dom not in SUPPORTED_ROTATION_CANON_DOMAINS:
+        raise ValueError(
+            f"Unsupported rotation_canon_domain {canon_domain!r}; "
+            f"expected one of {SUPPORTED_ROTATION_CANON_DOMAINS}."
+        )
+    return dom
+
+
+def v_rp_to_quaternion(v_rp: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """Convert Classical Rodrigues Parameters v_rp = (vx, vy, vz) [M, 3] to unit quaternion [M, 4].
+
+    Exact 1-line rational inverse: q = normalize([1, vx, vy, vz]), smooth C^infty on all of R^3.
+    """
+    if v_rp.ndim != 2 or v_rp.shape[1] != 3:
+        raise ValueError(f"v_rp must have shape [M, 3], got {tuple(v_rp.shape)}.")
+    if v_rp.shape[0] == 0:
+        return torch.empty((0, 4), dtype=v_rp.dtype, device=v_rp.device)
+    ones = torch.ones((v_rp.shape[0], 1), dtype=v_rp.dtype, device=v_rp.device)
+    raw = torch.cat([ones, v_rp], dim=-1)
+    norms = torch.linalg.norm(raw, dim=-1, keepdim=True).clamp_min(float(eps))
+    return raw / norms
+
+
+def activate_explicit_rotation(
+    raw_rotation: torch.Tensor,
+    rotation_param_mode: str = DEFAULT_ROTATION_PARAM_MODE,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """Convert raw explicit rotation ([M, 4] quat or [M, 3] Classical RP) into unit quaternion [M, 4]."""
+    mode = validate_rotation_param_mode(rotation_param_mode)
+    if mode == "rodrigues_rp":
+        return v_rp_to_quaternion(raw_rotation, eps=eps)
+    from scene.smol_attribute_decoder import normalize_quaternions_safe
+
+    return normalize_quaternions_safe(raw_rotation, eps=eps)
+
+
+@torch.no_grad()
+def regularize_rotation_to_v_rp(
+    raw_quat: torch.Tensor,
+    log_scales: torch.Tensor,
+    canon_domain: str = DEFAULT_ROTATION_CANON_DOMAIN,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Exact Sigma-invariant regularization from quaternion [N, 4] (+ log_scales [N, 3]) to Classical RP v_rp in [-1, 1]^3.
+
+    - canon_domain='d2': 4-fold ellipsoid sign-flip regularization only (scales untouched).
+    - canon_domain='o24': 24-fold Liu et al. (2025) joint scale sorting (s0 >= s1 >= s2) + D2 max-|w| regularization.
+    """
+    from scene.smol_attribute_decoder import normalize_quaternions_safe
+    from utils.smol_canonicalization import build_octahedral_perm_quaternions, quat_mul
+
+    dom = validate_rotation_canon_domain(canon_domain)
+    if raw_quat.ndim != 2 or raw_quat.shape[1] != 4:
+        raise ValueError(f"raw_quat must have shape [N, 4], got {tuple(raw_quat.shape)}.")
+    if log_scales.ndim != 2 or log_scales.shape != (raw_quat.shape[0], 3):
+        raise ValueError(
+            f"log_scales must have shape ({raw_quat.shape[0]}, 3), got {tuple(log_scales.shape)}."
+        )
+    n_pts = int(raw_quat.shape[0])
+    if n_pts == 0:
+        return (
+            torch.empty((0, 3), dtype=raw_quat.dtype, device=raw_quat.device),
+            log_scales.clone(),
+        )
+
+    q_unit = normalize_quaternions_safe(raw_quat.detach())
+    device, dtype = q_unit.device, q_unit.dtype
+    if dom == "o24":
+        perm_quats, code_to_id = build_octahedral_perm_quaternions(device=device, dtype=dtype)
+        out_log_scales, idx = torch.sort(log_scales.detach(), dim=-1, descending=True)
+        codes = idx[:, 0] * 9 + idx[:, 1] * 3 + idx[:, 2]
+        perm_ids = code_to_id[codes]
+        q_comp = perm_quats[perm_ids]  # [N, 4, 4]
+        cands = quat_mul(q_unit.unsqueeze(1).expand(-1, 4, -1), q_comp)
+    else:
+        out_log_scales = log_scales.detach().clone()
+        w, x, y, z = q_unit.unbind(dim=-1)
+        cands = torch.stack(
+            (
+                torch.stack((w, x, y, z), dim=-1),
+                torch.stack((-x, w, z, -y), dim=-1),
+                torch.stack((-y, -z, w, x), dim=-1),
+                torch.stack((-z, y, -x, w), dim=-1),
+            ),
+            dim=1,
+        )  # [N, 4, 4]
+
+    sgn = torch.where(cands[..., 0:1] >= 0.0, 1.0, -1.0)
+    cands = cands * sgn
+    best_idx = torch.argmax(cands[..., 0], dim=-1)
+    ar = torch.arange(n_pts, device=device)
+    q_reg = cands[ar, best_idx]  # w_reg >= 0.5 guaranteed
+    v_rp = (q_reg[:, 1:4] / q_reg[:, 0:1].clamp_min(1e-8)).clamp(-1.0, 1.0)
+    return v_rp.contiguous(), out_log_scales.contiguous()
+
+
+def validate_scale_param_mode(scale_param_mode: str) -> str:
+    """Validate scale parameterization mode ('unordered_log' or 'canonical_ordered')."""
+    mode = str(scale_param_mode)
+    if mode not in SUPPORTED_SCALE_PARAM_MODES:
+        raise ValueError(
+            f"Unsupported scale_param_mode {scale_param_mode!r}; "
+            f"expected one of {SUPPORTED_SCALE_PARAM_MODES}."
+        )
+    return mode
+
+
+def canonical_scale_raw_to_log_scales(
+    raw_canonical: torch.Tensor,
+    clamp_deltas_nonneg: bool = True,
+) -> torch.Tensor:
+    """Convert canonical ordered parameters (l1, d12, d23) into physical log scales (log s1, log s2, log s3).
+
+    Definitions:
+        log s1 = l1
+        log s2 = l1 - d12
+        log s3 = l1 - d12 - d23
+    where d12 >= 0 and d23 >= 0 enforce s1 >= s2 >= s3 > 0.
+    """
+    if raw_canonical.ndim != 2 or raw_canonical.shape[1] != 3:
+        raise ValueError(
+            f"raw_canonical must have shape [N, 3], got {tuple(raw_canonical.shape)}."
+        )
+    if raw_canonical.shape[0] == 0:
+        return torch.empty_like(raw_canonical)
+
+    l1 = raw_canonical[:, 0:1]
+    d12 = raw_canonical[:, 1:2]
+    d23 = raw_canonical[:, 2:3]
+    if clamp_deltas_nonneg:
+        d12 = torch.clamp_min(d12, 0.0)
+        d23 = torch.clamp_min(d23, 0.0)
+    log_s2 = l1 - d12
+    log_s3 = log_s2 - d23
+    return torch.cat([l1, log_s2, log_s3], dim=-1)
+
+
+def log_scales_to_canonical_raw(log_scales: torch.Tensor) -> torch.Tensor:
+    """Sort physical log scales descending and convert to canonical (l1, d12, d23)."""
+    if log_scales.ndim != 2 or log_scales.shape[1] != 3:
+        raise ValueError(
+            f"log_scales must have shape [N, 3], got {tuple(log_scales.shape)}."
+        )
+    if log_scales.shape[0] == 0:
+        return torch.empty_like(log_scales)
+
+    sorted_logs = torch.sort(log_scales, dim=-1, descending=True).values
+    l1 = sorted_logs[:, 0:1]
+    d12 = torch.clamp_min(sorted_logs[:, 0:1] - sorted_logs[:, 1:2], 0.0)
+    d23 = torch.clamp_min(sorted_logs[:, 1:2] - sorted_logs[:, 2:3], 0.0)
+    return torch.cat([l1, d12, d23], dim=-1)
+
+
+@torch.no_grad()
+def project_canonical_scale_raw(
+    values: torch.Tensor,
+    min_log: float = -12.0,
+    max_log: float = 5.0,
+    max_log_aspect: float = 0.0,
+    max_aniso_ratio: float = DEFAULT_CANONICAL_MAX_ANISO_RATIO,
+) -> torch.Tensor:
+    """Project canonical (l1, d12, d23) into valid non-negative ordered and anisotropy-safe bounds.
+
+    Guarantees after projection:
+      - min_log <= l1 <= max_log
+      - d12 >= 0, d23 >= 0
+      - d12 + d23 <= min(delta_sum_cap, l1 - min_log)
+      - min_log <= log s3 <= log s2 <= log s1 <= max_log
+      - s1 / s3 <= exp(delta_sum_cap)
+    """
+    if values.ndim != 2 or values.shape[1] != 3:
+        raise ValueError(f"values must have shape [N, 3], got {tuple(values.shape)}.")
+    min_val = float(min_log)
+    max_val = float(max_log)
+    max_aspect = float(max_log_aspect)
+    aniso_ratio = float(max_aniso_ratio)
+    if not (math.isfinite(min_val) and math.isfinite(max_val)) or not (min_val < max_val):
+        raise ValueError(f"Expected finite min_log < max_log, got {min_log}, {max_log}.")
+    if not math.isfinite(max_aspect) or max_aspect < 0.0:
+        raise ValueError(f"Expected finite max_log_aspect >= 0.0, got {max_log_aspect}.")
+    if not math.isfinite(aniso_ratio) or aniso_ratio < 1.0:
+        raise ValueError(f"Expected finite max_aniso_ratio >= 1.0, got {max_aniso_ratio}.")
+    if values.numel() == 0:
+        return values.clone()
+
+    aniso_cap = math.log(aniso_ratio)
+    delta_sum_cap = min(aniso_cap, max_aspect) if max_aspect > 0.0 else aniso_cap
+
+    l1 = values[:, 0:1].clamp(min_val, max_val)
+    d12 = values[:, 1:2].clamp_min(0.0)
+    d23 = values[:, 2:3].clamp_min(0.0)
+
+    eff_cap = torch.clamp(l1 - min_val, min=0.0, max=delta_sum_cap)
+    delta_sum = d12 + d23
+    over_mask = delta_sum > eff_cap
+    if bool(over_mask.any().item()):
+        scale = eff_cap / torch.clamp_min(delta_sum, 1e-12)
+        d12_scaled = d12 * scale
+        d23_scaled = torch.minimum(d23 * scale, torch.clamp_min(eff_cap - d12_scaled, 0.0))
+        d12 = torch.where(over_mask, d12_scaled, d12)
+        d23 = torch.where(over_mask, d23_scaled, d23)
+
+    return torch.cat([l1, d12, d23], dim=-1)
 
 
 @dataclass
@@ -52,6 +279,7 @@ class SmolQuantizationConfig:
     std_min: float = 1e-6
     log_base: float = 2.0
     rate_loss_norm_mode: str = "per_splat"
+    rate_loss_ref_channels: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.p_min <= 0.0 or not math.isfinite(self.p_min):
@@ -69,6 +297,15 @@ class SmolQuantizationConfig:
                 "rate_loss_norm_mode must be 'per_splat' or 'per_element', "
                 f"got {self.rate_loss_norm_mode!r}."
             )
+        if self.rate_loss_ref_channels is not None:
+            if (
+                isinstance(self.rate_loss_ref_channels, bool)
+                or not isinstance(self.rate_loss_ref_channels, int)
+                or self.rate_loss_ref_channels < 1
+            ):
+                raise ValueError(
+                    f"rate_loss_ref_channels must be None or int >= 1, got {self.rate_loss_ref_channels!r}."
+                )
 
 
 class ProbabilityLowerBound(torch.autograd.Function):
@@ -269,12 +506,17 @@ def hard_quantization(
 def activate_quantized_scaling_controller(
     quantized_log_scaling: torch.Tensor,
     check_finite: bool = True,
+    scale_param_mode: str = DEFAULT_SCALE_PARAM_MODE,
+    clamp_deltas_nonneg: bool = True,
 ) -> torch.Tensor:
-    """Activate quantized log-space scaling_controller once via torch.exp().
+    """Activate quantized log-space or canonical ordered scaling parameters once via torch.exp().
 
-    No silent clamp is applied: overflow to inf or underflow to 0 raises an error
-    when check_finite=True.
+    No silent clamp is applied to the physical exp() output: overflow to inf or underflow to 0
+    raises an error when check_finite=True. In 'canonical_ordered' mode, optional non-negative
+    clamping of (d12, d23) preserves s1 >= s2 >= s3 > 0 under additive uniform training noise
+    and acts as an exact identity for projected / hard-quantized non-negative symbols.
     """
+    mode = validate_scale_param_mode(scale_param_mode)
     if quantized_log_scaling.ndim != 2 or quantized_log_scaling.shape[1] != 3:
         raise ValueError(
             "quantized_log_scaling must have shape [N, 3], "
@@ -283,7 +525,15 @@ def activate_quantized_scaling_controller(
     if quantized_log_scaling.shape[0] == 0:
         return torch.empty_like(quantized_log_scaling)
 
-    activated = torch.exp(quantized_log_scaling)
+    if mode == "canonical_ordered":
+        log_scales = canonical_scale_raw_to_log_scales(
+            quantized_log_scaling,
+            clamp_deltas_nonneg=bool(clamp_deltas_nonneg),
+        )
+    else:
+        log_scales = quantized_log_scaling
+
+    activated = torch.exp(log_scales)
     if check_finite:
         if not bool((torch.isfinite(activated) & (activated > 0.0)).all().item()):
             raise ValueError(
@@ -300,13 +550,18 @@ def compute_gaussian_likelihood(
     p_min: float = 1e-6,
     interval_half_width_scale: float = 0.5,
     check_inputs: bool = False,
+    mean2: Optional[torch.Tensor] = None,
+    std2: Optional[torch.Tensor] = None,
+    weight1: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Compute interval-integrated Gaussian likelihood using symmetric left-tail erfc.
+    """Compute interval-integrated 1-Gaussian or 2-Component GMM likelihood via symmetric left-tail erfc.
 
     For centered = values - mean and h = interval_half_width_scale * step:
         upper = (-|centered| + h) / std
         lower = (-|centered| - h) / std
         p_raw = 0.5 * erfc(-upper / sqrt(2)) - 0.5 * erfc(-lower / sqrt(2))
+        When (mean2, std2, weight1) are provided (2-Component GMM):
+        p_raw = weight1 * p_raw_1 + (1 - weight1) * p_raw_2
         p     = ProbabilityLowerBound(p_raw, p_min)
 
     By symmetry around 0, folding centered to -|centered| avoids right-tail
@@ -316,6 +571,13 @@ def compute_gaussian_likelihood(
     _validate_2d_pair(values, mean, "values", "mean", allow_second_col_broadcast=False)
     _validate_2d_pair(values, std, "values", "std", allow_second_col_broadcast=False)
     _validate_2d_pair(values, step, "values", "step", allow_second_col_broadcast=True)
+    is_gmm2 = (mean2 is not None) or (std2 is not None) or (weight1 is not None)
+    if is_gmm2:
+        if mean2 is None or std2 is None or weight1 is None:
+            raise ValueError("mean2, std2, and weight1 must all be provided together for 2-GMM.")
+        _validate_2d_pair(values, mean2, "values", "mean2", allow_second_col_broadcast=False)
+        _validate_2d_pair(values, std2, "values", "std2", allow_second_col_broadcast=False)
+        _validate_2d_pair(values, weight1, "values", "weight1", allow_second_col_broadcast=False)
 
     p_min_val = float(p_min)
     half_scale = float(interval_half_width_scale)
@@ -332,18 +594,28 @@ def compute_gaussian_likelihood(
 
     step_full = _expand_step(step, (values.shape[0], values.shape[1]))
     if check_inputs:
-        for name, tensor in (
+        checks = [
             ("values", values),
             ("mean", mean),
             ("std", std),
             ("step", step_full),
-        ):
+        ]
+        if is_gmm2:
+            assert mean2 is not None and std2 is not None and weight1 is not None
+            checks.extend([("mean2", mean2), ("std2", std2), ("weight1", weight1)])
+        for name, tensor in checks:
             if not bool(torch.isfinite(tensor.detach()).all().item()):
                 raise ValueError(f"{name} contains non-finite values in compute_gaussian_likelihood.")
         if not bool((std.detach() > 0.0).all().item()):
             raise ValueError("std must be strictly positive in compute_gaussian_likelihood.")
         if not bool((step_full.detach() > 0.0).all().item()):
             raise ValueError("step must be strictly positive in compute_gaussian_likelihood.")
+        if is_gmm2:
+            assert std2 is not None and weight1 is not None
+            if not bool((std2.detach() > 0.0).all().item()):
+                raise ValueError("std2 must be strictly positive in compute_gaussian_likelihood.")
+            if not bool(((weight1.detach() >= 0.0) & (weight1.detach() <= 1.0)).all().item()):
+                raise ValueError("weight1 must be in [0, 1] in compute_gaussian_likelihood.")
 
     centered = values - mean
     neg_abs_centered = -torch.abs(centered)
@@ -355,6 +627,13 @@ def compute_gaussian_likelihood(
     cdf_upper = 0.5 * torch.erfc(-upper * _INV_SQRT2)
     cdf_lower = 0.5 * torch.erfc(-lower * _INV_SQRT2)
     likelihood_raw = cdf_upper - cdf_lower
+    if is_gmm2:
+        assert mean2 is not None and std2 is not None and weight1 is not None
+        neg_abs_c2 = -torch.abs(values - mean2)
+        upper2 = (neg_abs_c2 + half_width) / std2
+        lower2 = (neg_abs_c2 - half_width) / std2
+        raw2 = 0.5 * torch.erfc(-upper2 * _INV_SQRT2) - 0.5 * torch.erfc(-lower2 * _INV_SQRT2)
+        likelihood_raw = weight1 * likelihood_raw + (1.0 - weight1) * raw2
     likelihood = probability_lower_bound(likelihood_raw, p_min=p_min_val)
     return likelihood, likelihood_raw
 
@@ -367,6 +646,8 @@ def compute_gaussian_nll_rate_loss(
     include_eq7_diagnostic: bool = False,
     compute_stats: bool = True,
     rate_loss_norm_mode: str = "per_splat",
+    rotation_values: Optional[torch.Tensor] = None,
+    rate_loss_ref_channels: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Compute Gaussian NLL rate loss aggregated in bits/splat or bits/element.
 
@@ -409,31 +690,54 @@ def compute_gaussian_nll_rate_loss(
             f"entropy_params.scaling_mean {tuple(entropy_params.scaling_mean.shape)}."
         )
 
+    has_rotation = rotation_values is not None
+    if has_rotation:
+        assert rotation_values is not None
+        if entropy_params.rotation_mean is None or entropy_params.rotation_std is None:
+            raise ValueError(
+                "entropy_params must include rotation_mean and rotation_std when rotation_values is provided."
+            )
+        if rotation_values.shape != entropy_params.rotation_mean.shape:
+            raise ValueError(
+                f"rotation_values shape {tuple(rotation_values.shape)} does not match "
+                f"entropy_params.rotation_mean {tuple(entropy_params.rotation_mean.shape)}."
+            )
+
     num_gaussians = feature_values.shape[0]
-    total_channels = int(feature_values.shape[1] + scaling_values.shape[1])
+    rot_channels = int(rotation_values.shape[1]) if has_rotation and rotation_values is not None else 0
+    total_channels = int(feature_values.shape[1] + scaling_values.shape[1] + rot_channels)
+    eff_ref_channels = total_channels if rate_loss_ref_channels is None else int(rate_loss_ref_channels)
     unit = "bits/element" if rate_loss_norm_mode == "per_element" else "bits/splat"
     feature_step = entropy_params.broadcast_feature_step()
     scaling_step = entropy_params.broadcast_scaling_step()
+    rotation_step = entropy_params.broadcast_rotation_step() if has_rotation else None
 
     if num_gaussians == 0:
         zero = feature_values.sum() * 0.0
-        return {
+        out_empty: Dict[str, Any] = {
             "rate_loss": zero,
             "rate_f": zero,
             "rate_s": zero,
+            "rate_r": (zero if has_rotation else None),
             "bits_f": torch.empty_like(feature_values),
             "bits_s": torch.empty_like(scaling_values),
+            "bits_r": (torch.empty_like(rotation_values) if has_rotation and rotation_values is not None else None),
             "likelihood_f": torch.empty_like(feature_values),
             "likelihood_s": torch.empty_like(scaling_values),
+            "likelihood_r": (
+                torch.empty_like(rotation_values) if has_rotation and rotation_values is not None else None
+            ),
             "num_gaussians": 0,
             "unit": unit,
             "lower_bound_stats": {
                 "p_min": float(p_min),
                 "feature_clamped_fraction": 0.0,
                 "scaling_clamped_fraction": 0.0,
+                **({"rotation_clamped_fraction": 0.0} if has_rotation else {}),
             },
             "eq7_diagnostic": None,
         }
+        return out_empty
 
     likelihood_f, raw_likelihood_f = compute_gaussian_likelihood(
         values=feature_values,
@@ -442,6 +746,9 @@ def compute_gaussian_nll_rate_loss(
         step=feature_step,
         p_min=p_min,
         interval_half_width_scale=0.5,
+        mean2=entropy_params.feature_mean2,
+        std2=entropy_params.feature_std2,
+        weight1=entropy_params.feature_weight1,
     )
     likelihood_s, raw_likelihood_s = compute_gaussian_likelihood(
         values=scaling_values,
@@ -450,16 +757,41 @@ def compute_gaussian_nll_rate_loss(
         step=scaling_step,
         p_min=p_min,
         interval_half_width_scale=0.5,
+        mean2=entropy_params.scaling_mean2,
+        std2=entropy_params.scaling_std2,
+        weight1=entropy_params.scaling_weight1,
     )
 
     bits_f = -torch.log2(likelihood_f)
     bits_s = -torch.log2(likelihood_s)
 
+    likelihood_r: Optional[torch.Tensor] = None
+    raw_likelihood_r: Optional[torch.Tensor] = None
+    bits_r: Optional[torch.Tensor] = None
+    if has_rotation:
+        assert rotation_values is not None
+        assert entropy_params.rotation_mean is not None
+        assert entropy_params.rotation_std is not None
+        assert rotation_step is not None
+        likelihood_r, raw_likelihood_r = compute_gaussian_likelihood(
+            values=rotation_values,
+            mean=entropy_params.rotation_mean,
+            std=entropy_params.rotation_std,
+            step=rotation_step,
+            p_min=p_min,
+            interval_half_width_scale=0.5,
+            mean2=entropy_params.rotation_mean2,
+            std2=entropy_params.rotation_std2,
+            weight1=entropy_params.rotation_weight1,
+        )
+        bits_r = -torch.log2(likelihood_r)
+
     splat_denom = float(num_gaussians)
-    denom = float(num_gaussians * total_channels) if rate_loss_norm_mode == "per_element" else splat_denom
+    denom = float(num_gaussians * eff_ref_channels) if rate_loss_norm_mode == "per_element" else splat_denom
     rate_f = bits_f.sum() / denom
     rate_s = bits_s.sum() / denom
-    rate_loss = rate_f + rate_s
+    rate_r = (bits_r.sum() / denom) if bits_r is not None else None
+    rate_loss = rate_f + rate_s + (rate_r if rate_r is not None else 0.0)
 
     lower_bound_stats: Dict[str, float] = {"p_min": float(p_min)}
     if compute_stats:
@@ -478,6 +810,16 @@ def compute_gaussian_nll_rate_loss(
                     "scaling_bits_per_channel": float(bits_s.mean().item()),
                 }
             )
+            if has_rotation and raw_likelihood_r is not None and likelihood_r is not None and bits_r is not None:
+                r_clamped = (raw_likelihood_r < float(p_min)).float().mean().item()
+                lower_bound_stats.update(
+                    {
+                        "rotation_clamped_fraction": float(r_clamped),
+                        "rotation_raw_min": float(raw_likelihood_r.min().item()),
+                        "rotation_p_mean": float(likelihood_r.mean().item()),
+                        "rotation_bits_per_channel": float(bits_r.mean().item()),
+                    }
+                )
 
     eq7_diagnostic: Optional[Dict[str, Any]] = None
     if include_eq7_diagnostic:
@@ -489,6 +831,9 @@ def compute_gaussian_nll_rate_loss(
                 step=feature_step.detach(),
                 p_min=p_min,
                 interval_half_width_scale=1.0,
+                mean2=(entropy_params.feature_mean2.detach() if entropy_params.feature_mean2 is not None else None),
+                std2=(entropy_params.feature_std2.detach() if entropy_params.feature_std2 is not None else None),
+                weight1=(entropy_params.feature_weight1.detach() if entropy_params.feature_weight1 is not None else None),
             )
             p_s_eq7, _ = compute_gaussian_likelihood(
                 values=scaling_values.detach(),
@@ -497,14 +842,34 @@ def compute_gaussian_nll_rate_loss(
                 step=scaling_step.detach(),
                 p_min=p_min,
                 interval_half_width_scale=1.0,
+                mean2=(entropy_params.scaling_mean2.detach() if entropy_params.scaling_mean2 is not None else None),
+                std2=(entropy_params.scaling_std2.detach() if entropy_params.scaling_std2 is not None else None),
+                weight1=(entropy_params.scaling_weight1.detach() if entropy_params.scaling_weight1 is not None else None),
             )
             eq7_rate_f = float((-torch.log2(p_f_eq7)).sum().item() / splat_denom)
             eq7_rate_s = float((-torch.log2(p_s_eq7)).sum().item() / splat_denom)
-            eq7_rate_total = eq7_rate_f + eq7_rate_s
-            exact_total_bits_per_splat = float((bits_f.sum() + bits_s.sum()).detach().item() / splat_denom)
+            eq7_rate_r = 0.0
+            if has_rotation and rotation_values is not None and rotation_step is not None:
+                assert entropy_params.rotation_mean is not None and entropy_params.rotation_std is not None
+                p_r_eq7, _ = compute_gaussian_likelihood(
+                    values=rotation_values.detach(),
+                    mean=entropy_params.rotation_mean.detach(),
+                    std=entropy_params.rotation_std.detach(),
+                    step=rotation_step.detach(),
+                    p_min=p_min,
+                    interval_half_width_scale=1.0,
+                    mean2=(entropy_params.rotation_mean2.detach() if entropy_params.rotation_mean2 is not None else None),
+                    std2=(entropy_params.rotation_std2.detach() if entropy_params.rotation_std2 is not None else None),
+                    weight1=(entropy_params.rotation_weight1.detach() if entropy_params.rotation_weight1 is not None else None),
+                )
+                eq7_rate_r = float((-torch.log2(p_r_eq7)).sum().item() / splat_denom)
+            eq7_rate_total = eq7_rate_f + eq7_rate_s + eq7_rate_r
+            exact_bits_sum = bits_f.sum() + bits_s.sum() + (bits_r.sum() if bits_r is not None else 0.0)
+            exact_total_bits_per_splat = float(exact_bits_sum.detach().item() / splat_denom)
             eq7_diagnostic = {
                 "rate_f_bits_per_splat": eq7_rate_f,
                 "rate_s_bits_per_splat": eq7_rate_s,
+                **({"rate_r_bits_per_splat": eq7_rate_r} if has_rotation else {}),
                 "rate_total_bits_per_splat": eq7_rate_total,
                 "exact_rate_total_bits_per_splat": exact_total_bits_per_splat,
                 "ratio_eq7_to_exact": (
@@ -519,10 +884,13 @@ def compute_gaussian_nll_rate_loss(
         "rate_loss": rate_loss,
         "rate_f": rate_f,
         "rate_s": rate_s,
+        "rate_r": rate_r,
         "bits_f": bits_f,
         "bits_s": bits_s,
+        "bits_r": bits_r,
         "likelihood_f": likelihood_f,
         "likelihood_s": likelihood_s,
+        "likelihood_r": likelihood_r,
         "num_gaussians": int(num_gaussians),
         "unit": unit,
         "lower_bound_stats": lower_bound_stats,
@@ -553,6 +921,10 @@ class CompressionForwardBatch:
     lower_bound_stats: Dict[str, float]
     eq7_diagnostic: Optional[Dict[str, Any]]
     unit: str = "bits/splat"
+    quantized_rotation: Optional[torch.Tensor] = None
+    rotation_symbols: Optional[torch.Tensor] = None
+    rate_r: Optional[torch.Tensor] = None
+    likelihood_r: Optional[torch.Tensor] = None
 
 
 _MODE_ALIASES = {
@@ -579,8 +951,10 @@ def prepare_compression_batch(
     return_stats: bool = False,
     feature_symbols: Optional[torch.Tensor] = None,
     scaling_symbols: Optional[torch.Tensor] = None,
+    rotation_symbols: Optional[torch.Tensor] = None,
     override_xyz: Optional[torch.Tensor] = None,
     rate_loss_norm_mode: str = "per_splat",
+    rate_loss_ref_channels: Optional[int] = None,
 ) -> CompressionForwardBatch:
     """Run Binary Hash Grid -> MLP_h -> Quantization -> Gaussian NLL without mutating parameters.
 
@@ -596,6 +970,9 @@ def prepare_compression_batch(
 
     xyz = model.get_xyz if override_xyz is None else override_xyz
     entropy_mode = "train" if norm_mode == "train" else ("eval" if norm_mode == "eval_hard" else norm_mode)
+    scale_param_mode = validate_scale_param_mode(
+        getattr(model, "scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
+    )
     entropy_params = model.predict_entropy_parameters(
         xyz=xyz,
         mode=entropy_mode,
@@ -604,58 +981,74 @@ def prepare_compression_batch(
         return_stats=return_stats,
     )
 
-    feature_step = entropy_params.feature_step
     scaling_step = entropy_params.scaling_step
+    has_explicit_rot = bool(getattr(model, "use_explicit_rotation", False)) and (
+        entropy_params.rotation_step is not None
+    )
+    rotation_step = entropy_params.rotation_step if has_explicit_rot else None
 
-    if norm_mode == "train":
-        if feature_symbols is not None or scaling_symbols is not None:
-            raise ValueError("feature_symbols and scaling_symbols cannot be passed in mode='train'.")
-        raw_feature = model.get_feature
-        raw_log_scaling = model.get_scaling_controller_raw
-        quantized_feature = training_quantization(raw_feature, feature_step, generator=generator)
-        quantized_log_scaling = training_quantization(
-            raw_log_scaling, scaling_step, generator=generator
-        )
-        out_feature_symbols: Optional[torch.Tensor] = None
-        out_scaling_symbols: Optional[torch.Tensor] = None
-    elif norm_mode in ("eval_hard", "encode"):
-        if feature_symbols is not None or scaling_symbols is not None:
-            raise ValueError(
-                f"feature_symbols and scaling_symbols cannot be passed in mode={mode!r}."
-            )
-        raw_feature = model.get_feature
-        raw_log_scaling = model.get_scaling_controller_raw
-        quantized_feature, out_feature_symbols = hard_quantization(
-            raw=raw_feature,
-            step=feature_step,
-            max_abs_symbol=max_abs_symbol,
-            check_bounds=check_symbol_bounds,
-        )
-        quantized_log_scaling, out_scaling_symbols = hard_quantization(
-            raw=raw_log_scaling,
-            step=scaling_step,
-            max_abs_symbol=max_abs_symbol,
-            check_bounds=check_symbol_bounds,
-        )
-    else:  # norm_mode == "decode"
+    quantized_rotation: Optional[torch.Tensor] = None
+    out_rotation_symbols: Optional[torch.Tensor] = None
+
+    if norm_mode == "decode":
         if feature_symbols is None or scaling_symbols is None:
             raise ValueError("feature_symbols and scaling_symbols must be provided in mode='decode'.")
-        quantized_feature = dequantization(
-            symbols=feature_symbols,
-            step=feature_step,
-            check_bounds=check_symbol_bounds,
-        )
-        quantized_log_scaling = dequantization(
-            symbols=scaling_symbols,
-            step=scaling_step,
-            check_bounds=check_symbol_bounds,
-        )
-        out_feature_symbols = feature_symbols
-        out_scaling_symbols = scaling_symbols
+        if has_explicit_rot and rotation_symbols is None:
+            raise ValueError(
+                "rotation_symbols must be provided in mode='decode' when rotation coding is active."
+            )
+    elif feature_symbols is not None or scaling_symbols is not None or rotation_symbols is not None:
+        if norm_mode == "train":
+            raise ValueError("Symbols cannot be passed in mode='train'.")
+        raise ValueError(f"Symbols cannot be passed in mode={mode!r}.")
+
+    def _quant_or_decode(
+        raw: Optional[torch.Tensor],
+        step: torch.Tensor,
+        symbols: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        if norm_mode == "train":
+            assert raw is not None
+            return training_quantization(raw, step, generator=generator), None
+        if norm_mode in ("eval_hard", "encode"):
+            assert raw is not None
+            return hard_quantization(
+                raw=raw,
+                step=step,
+                max_abs_symbol=max_abs_symbol,
+                check_bounds=check_symbol_bounds,
+            )
+        assert symbols is not None
+        return dequantization(symbols=symbols, step=step, check_bounds=check_symbol_bounds), symbols
+
+    def _quant_or_decode_rotation() -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        if not has_explicit_rot:
+            return None, None
+        assert rotation_step is not None
+        raw_rot: Optional[torch.Tensor] = None
+        if norm_mode != "decode":
+            raw_rot = model.get_rotation_raw
+            if raw_rot is None:
+                raise RuntimeError("model.get_rotation_raw is None when use_explicit_rotation=True.")
+        return _quant_or_decode(raw_rot, rotation_step, rotation_symbols)
+
+    quantized_feature, out_feature_symbols = _quant_or_decode(
+        (model.get_feature if norm_mode != "decode" else None),
+        entropy_params.feature_step,
+        feature_symbols,
+    )
+    quantized_log_scaling, out_scaling_symbols = _quant_or_decode(
+        (model.get_scaling_controller_raw if norm_mode != "decode" else None),
+        scaling_step,
+        scaling_symbols,
+    )
+    quantized_rotation, out_rotation_symbols = _quant_or_decode_rotation()
 
     effective_scaling_controller = activate_quantized_scaling_controller(
         quantized_log_scaling,
         check_finite=check_finite_scaling,
+        scale_param_mode=scale_param_mode,
+        clamp_deltas_nonneg=True,
     )
 
     nll = compute_gaussian_nll_rate_loss(
@@ -666,6 +1059,8 @@ def prepare_compression_batch(
         include_eq7_diagnostic=include_eq7_diagnostic,
         compute_stats=compute_stats,
         rate_loss_norm_mode=rate_loss_norm_mode,
+        rotation_values=quantized_rotation,
+        rate_loss_ref_channels=rate_loss_ref_channels,
     )
 
     return CompressionForwardBatch(
@@ -685,4 +1080,8 @@ def prepare_compression_batch(
         lower_bound_stats=nll["lower_bound_stats"],
         eq7_diagnostic=nll["eq7_diagnostic"],
         unit=nll["unit"],
+        quantized_rotation=quantized_rotation,
+        rotation_symbols=out_rotation_symbols,
+        rate_r=nll["rate_r"],
+        likelihood_r=nll["likelihood_r"],
     )

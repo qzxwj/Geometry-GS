@@ -45,6 +45,7 @@ from utils.smol_attribute_codec import (  # noqa: E402
     DEFAULT_MAX_CDF_BYTES,
     MAX_ABS_SYMBOL,
     MAX_SYMBOL_SPAN,
+    decode_attributes,
     encode_attributes,
     export_binary_hash,
     serialize_mlp_h_weights,
@@ -139,6 +140,10 @@ def _load_model_from_stage_ckpt(
         octree_input_centered=bool(cfg.get("octree_input_centered", False)),
         mlp_oct_activation=str(cfg.get("mlp_oct_activation", "relu")),
         mlp_oct_leaky_slope=float(cfg.get("mlp_oct_leaky_slope", 0.01)),
+        use_mlp_scaling=bool(cfg.get("use_mlp_scaling", True)),
+        use_explicit_rotation=bool(cfg.get("use_explicit_rotation", False)),
+        rotation_param_mode=str(cfg.get("rotation_param_mode", "quat")),
+        scale_param_mode=str(cfg.get("scale_param_mode", "unordered_log")),
         device=device,
     )
     model.restore(ms, training_args=None)
@@ -257,7 +262,9 @@ def _inspect_mlp_activations(model: SmolGaussianModel) -> Dict[str, Any]:
     direction = delta / dist
     f_aug = torch.cat([model.get_feature.detach(), direction, dist, oct_emb], dim=-1)
     for name in ("mlp_opacity", "mlp_color", "mlp_rotation", "mlp_scaling"):
-        out[name] = _trace_mlp(getattr(model.attribute_decoder, name), f_aug)
+        mod = getattr(model.attribute_decoder, name, None)
+        if mod is not None:
+            out[name] = _trace_mlp(mod, f_aug)
     return out
 
 
@@ -346,24 +353,44 @@ def evaluate_ckpt_nozip(
         detach_coords=True,
         chunk_size=int(DEFAULT_CONTEXT_BATCH_SIZE),
     )
-    quantized_feature, feature_symbols = hard_quantization(
-        raw=model._feature.detach(),
-        step=ep.feature_step,
-        max_abs_symbol=MAX_ABS_SYMBOL,
-        check_bounds=True,
-    )
     quantized_log_scaling, scaling_symbols = hard_quantization(
         raw=model._scaling_controller.detach(),
         step=ep.scaling_step,
         max_abs_symbol=MAX_ABS_SYMBOL,
         check_bounds=True,
     )
-    _ = activate_quantized_scaling_controller(quantized_log_scaling, check_finite=True)
+    use_explicit_rotation = bool(model.use_explicit_rotation)
+    quantized_rotation: Optional[torch.Tensor] = None
+    rotation_symbols: Optional[torch.Tensor] = None
+    if use_explicit_rotation:
+        if ep.rotation_step is None or ep.rotation_mean is None or ep.rotation_std is None:
+            raise RuntimeError(
+                "Entropy parameters missing rotation predictions when use_explicit_rotation=True."
+            )
+        assert model._explicit_rotation is not None
+        quantized_rotation, rotation_symbols = hard_quantization(
+            raw=model._explicit_rotation.detach(),
+            step=ep.rotation_step,
+            max_abs_symbol=MAX_ABS_SYMBOL,
+            check_bounds=True,
+        )
+    quantized_feature, feature_symbols = hard_quantization(
+        raw=model._feature.detach(),
+        step=ep.feature_step,
+        max_abs_symbol=MAX_ABS_SYMBOL,
+        check_bounds=True,
+    )
+    _ = activate_quantized_scaling_controller(
+        quantized_log_scaling,
+        check_finite=True,
+        scale_param_mode=model.scale_param_mode,
+        clamp_deltas_nonneg=True,
+    )
     restored_decoder_mlps, _ = deserialize_decoder_mlps(decoder_mlps_bytes, device=device)
     _sync_cuda(device)
     ctx_ms = (time.perf_counter() - t0) * 1000.0
 
-    # 4. NLL diagnostic + real arithmetic coding of features & scales in memory
+    # 4. NLL diagnostic + real arithmetic coding of features, scales, & optional rotations in memory
     nll = compute_gaussian_nll_rate_loss(
         feature_values=quantized_feature,
         scaling_values=quantized_log_scaling,
@@ -371,6 +398,7 @@ def evaluate_ckpt_nozip(
         p_min=1e-6,
         include_eq7_diagnostic=True,
         compute_stats=True,
+        rotation_values=quantized_rotation,
     )
     _sync_cuda(device)
     t0 = time.perf_counter()
@@ -383,6 +411,9 @@ def evaluate_ckpt_nozip(
         max_span=MAX_SYMBOL_SPAN,
         cuda_chunk_size=int(DEFAULT_CUDA_CHUNK_SIZE),
         return_int_cdf_hashes=False,
+        mean2=ep.feature_mean2,
+        std2=ep.feature_std2,
+        weight1=ep.feature_weight1,
     )
     scaling_bytes, _ = encode_attributes(
         symbols=scaling_symbols,
@@ -393,7 +424,74 @@ def evaluate_ckpt_nozip(
         max_span=MAX_SYMBOL_SPAN,
         cuda_chunk_size=int(DEFAULT_CUDA_CHUNK_SIZE),
         return_int_cdf_hashes=False,
+        mean2=ep.scaling_mean2,
+        std2=ep.scaling_std2,
+        weight1=ep.scaling_weight1,
     )
+    rotation_bytes: Optional[bytes] = None
+    if use_explicit_rotation:
+        assert rotation_symbols is not None
+        assert ep.rotation_mean is not None and ep.rotation_std is not None and ep.rotation_step is not None
+        rotation_bytes, _ = encode_attributes(
+            symbols=rotation_symbols,
+            mean=ep.rotation_mean,
+            std=ep.rotation_std,
+            step=ep.rotation_step,
+            max_cdf_bytes=int(DEFAULT_MAX_CDF_BYTES),
+            max_span=MAX_SYMBOL_SPAN,
+            cuda_chunk_size=int(DEFAULT_CUDA_CHUNK_SIZE),
+            return_int_cdf_hashes=False,
+            mean2=ep.rotation_mean2,
+            std2=ep.rotation_std2,
+            weight1=ep.rotation_weight1,
+        )
+        dec_rot_syms, dec_quant_rot, _ = decode_attributes(
+            payload=rotation_bytes,
+            mean=ep.rotation_mean,
+            std=ep.rotation_std,
+            step=ep.rotation_step,
+            expected_shape=tuple(rotation_symbols.shape),
+            max_cdf_bytes=int(DEFAULT_MAX_CDF_BYTES),
+            return_int_cdf_hashes=False,
+            mean2=ep.rotation_mean2,
+            std2=ep.rotation_std2,
+            weight1=ep.rotation_weight1,
+        )
+        if not bool(torch.equal(dec_rot_syms, rotation_symbols)):
+            raise RuntimeError("Explicit rotation arithmetic decode roundtrip mismatch!")
+        quantized_rotation = dec_quant_rot
+    use_gmm2 = int(ser_ctx.config.mlp_config.gmm_components) > 1
+    if use_gmm2:
+        dec_scale_syms, dec_quant_scale, _ = decode_attributes(
+            payload=scaling_bytes,
+            mean=ep.scaling_mean,
+            std=ep.scaling_std,
+            step=ep.scaling_step,
+            expected_shape=tuple(scaling_symbols.shape),
+            max_cdf_bytes=int(DEFAULT_MAX_CDF_BYTES),
+            return_int_cdf_hashes=False,
+            mean2=ep.scaling_mean2,
+            std2=ep.scaling_std2,
+            weight1=ep.scaling_weight1,
+        )
+        if not bool(torch.equal(dec_scale_syms, scaling_symbols)):
+            raise RuntimeError("Scaling arithmetic decode roundtrip mismatch!")
+        quantized_log_scaling = dec_quant_scale
+        dec_feat_syms, dec_quant_feat, _ = decode_attributes(
+            payload=feature_bytes,
+            mean=ep.feature_mean,
+            std=ep.feature_std,
+            step=ep.feature_step,
+            expected_shape=tuple(feature_symbols.shape),
+            max_cdf_bytes=int(DEFAULT_MAX_CDF_BYTES),
+            return_int_cdf_hashes=False,
+            mean2=ep.feature_mean2,
+            std2=ep.feature_std2,
+            weight1=ep.feature_weight1,
+        )
+        if not bool(torch.equal(dec_feat_syms, feature_symbols)):
+            raise RuntimeError("Feature arithmetic decode roundtrip mismatch!")
+        quantized_feature = dec_quant_feat
     _sync_cuda(device)
     ac_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -406,6 +504,8 @@ def evaluate_ckpt_nozip(
         "feature": len(feature_bytes),
         "scaling": len(scaling_bytes),
     }
+    if rotation_bytes is not None:
+        comp_bytes["rotation"] = len(rotation_bytes)
     total_bytes = sum(comp_bytes.values())
     bps_breakdown = {k: (v * 8.0 / max(1, num_pts)) for k, v in comp_bytes.items()}
     bps_breakdown["raw_bitstream_total"] = total_bytes * 8.0 / max(1, num_pts)
@@ -419,6 +519,8 @@ def evaluate_ckpt_nozip(
         restored_entropy_context=ser_ctx,
         device=device,
         positional_encoding=model.pos_encoding_mode,
+        scale_param_mode=model.scale_param_mode,
+        quantized_rotation=quantized_rotation,
     )
 
     del model
@@ -443,13 +545,22 @@ def evaluate_ckpt_nozip(
 
     f_step = ep.feature_step.reshape(-1)
     s_step = ep.scaling_step.reshape(-1)
+    s1_step = ep.scaling_step_s1.reshape(-1)
+    delta_step = ep.scaling_step_delta.reshape(-1)
     entropy_diag = {
+        "scale_step_mode": str(ser_ctx.mlp_h.config.scale_step_mode),
         "q_base_feature": float(ser_ctx.mlp_h.config.q_base_feature),
         "q_base_scaling": float(ser_ctx.mlp_h.config.q_base_scaling),
+        "q_base_s1": float(ser_ctx.mlp_h.config.effective_q_base_s1),
+        "q_base_delta": float(ser_ctx.mlp_h.config.effective_q_base_delta),
         "f_step_mean": float(f_step.mean().item()),
         "f_step_p50": float(f_step.quantile(0.5).item()),
         "s_step_mean": float(s_step.mean().item()),
         "s_step_p50": float(s_step.quantile(0.5).item()),
+        "s1_step_mean": float(s1_step.mean().item()),
+        "s1_step_p50": float(s1_step.quantile(0.5).item()),
+        "delta_step_mean": float(delta_step.mean().item()),
+        "delta_step_p50": float(delta_step.quantile(0.5).item()),
         "f_cond_std_mean": float(ep.feature_std.mean().item()),
         "f_raw_std_mean": float(quantized_feature.std(dim=0).mean().item()),
         "f_cond_raw_ratio": float(
@@ -464,6 +575,35 @@ def evaluate_ckpt_nozip(
         "feature_nll_bps": float(nll["bits_f"].sum().item() / max(1, num_pts)),
         "scaling_nll_bps": float(nll["bits_s"].sum().item() / max(1, num_pts)),
     }
+    entropy_diag["gmm_components"] = int(ser_ctx.mlp_h.config.gmm_components)
+    if use_gmm2:
+        entropy_diag["gmm_bitexact_roundtrip"] = True
+        for prefix, m1, s1, m2, s2, w1 in (
+            ("f", ep.feature_mean, ep.feature_std, ep.feature_mean2, ep.feature_std2, ep.feature_weight1),
+            ("s", ep.scaling_mean, ep.scaling_std, ep.scaling_mean2, ep.scaling_std2, ep.scaling_weight1),
+            ("r", ep.rotation_mean, ep.rotation_std, ep.rotation_mean2, ep.rotation_std2, ep.rotation_weight1),
+        ):
+            if m1 is not None and s1 is not None and m2 is not None and s2 is not None and w1 is not None:
+                entropy_diag[f"{prefix}_gmm_w1_mean"] = float(w1.mean().item())
+                entropy_diag[f"{prefix}_gmm_std1_mean"] = float(s1.mean().item())
+                entropy_diag[f"{prefix}_gmm_std2_mean"] = float(s2.mean().item())
+                entropy_diag[f"{prefix}_gmm_mu_sep_mean"] = float((m1 - m2).abs().mean().item())
+    if use_explicit_rotation and quantized_rotation is not None and ep.rotation_step is not None and ep.rotation_std is not None:
+        r_step = ep.rotation_step.reshape(-1)
+        r_raw_std = float(quantized_rotation.std(dim=0).mean().item())
+        r_cond_std = float(ep.rotation_std.mean().item())
+        entropy_diag.update(
+            {
+                "q_base_rotation": float(ser_ctx.mlp_h.config.q_base_rotation),
+                "r_step_mean": float(r_step.mean().item()),
+                "r_step_p50": float(r_step.quantile(0.5).item()),
+                "r_cond_std_mean": r_cond_std,
+                "r_raw_std_mean": r_raw_std,
+                "r_cond_raw_ratio": float(r_cond_std / max(1e-9, r_raw_std)),
+                "rotation_nll_bps": float(nll["bits_r"].sum().item() / max(1, num_pts)),
+                "rotation_bitexact_roundtrip": True,
+            }
+        )
     mlp_diag = _inspect_mlp_activations(inf_model) if with_mlp_diag else None
 
     total_ms = (time.perf_counter() - t_all0) * 1000.0
@@ -472,6 +612,10 @@ def evaluate_ckpt_nozip(
         "ckpt_path": os.path.abspath(ckpt_path),
         "global_step": int(payload.get("global_step", 35000)),
         "mlp_dtype": str(mlp_dtype),
+        "use_mlp_scaling": bool(inf_model.use_mlp_scaling),
+        "use_explicit_rotation": bool(inf_model.use_explicit_rotation),
+        "rotation_param_mode": str(inf_model.rotation_param_mode),
+        "scale_param_mode": str(inf_model.scale_param_mode),
         "num_gaussians": num_pts,
         "size_accounting": {
             "total_bitstream_bytes": int(total_bytes),

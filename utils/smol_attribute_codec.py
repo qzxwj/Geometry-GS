@@ -53,10 +53,12 @@ from utils.smol_hash_grid import (
 )
 from utils.smol_octree_codec import decode_geometry_bytes
 from utils.smol_quantization import (
+    DEFAULT_SCALE_PARAM_MODE,
     activate_quantized_scaling_controller,
     compute_gaussian_nll_rate_loss,
     dequantization,
     hard_quantization,
+    validate_scale_param_mode,
 )
 
 
@@ -343,9 +345,23 @@ def build_gaussian_cdf_block(
     step_1d: torch.Tensor,
     k_min: int,
     k_max: int,
+    mean2_1d: Optional[torch.Tensor] = None,
+    std2_1d: Optional[torch.Tensor] = None,
+    weight1_1d: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Build and strictly validate CUDA float32 CDF [L, Lp] for integer symbols [k_min, k_max]."""
-    for name, tensor in (("mean_1d", mean_1d), ("std_1d", std_1d), ("step_1d", step_1d)):
+    """Build and strictly validate CUDA float32 CDF [L, Lp] for integer symbols [k_min, k_max].
+
+    Supports both 1-Gaussian (mean2_1d=None) and 2-Component GMM via exact convex mixture
+    F(x) = w1 * F_1(x) + (1 - w1) * F_2(x) over arithmetic.calculate_cdf.
+    """
+    is_gmm2 = (mean2_1d is not None) or (std2_1d is not None) or (weight1_1d is not None)
+    if is_gmm2 and (mean2_1d is None or std2_1d is None or weight1_1d is None):
+        raise ValueError("mean2_1d, std2_1d, and weight1_1d must all be provided for 2-GMM CDF.")
+    check_list = [("mean_1d", mean_1d), ("std_1d", std_1d), ("step_1d", step_1d)]
+    if is_gmm2:
+        assert mean2_1d is not None and std2_1d is not None and weight1_1d is not None
+        check_list.extend([("mean2_1d", mean2_1d), ("std2_1d", std2_1d), ("weight1_1d", weight1_1d)])
+    for name, tensor in check_list:
         if tensor.ndim != 1:
             raise ValueError(f"{name} must be 1D, got shape {tuple(tensor.shape)}.")
         if not tensor.is_cuda:
@@ -357,6 +373,13 @@ def build_gaussian_cdf_block(
             f"Shape mismatch among mean {tuple(mean_1d.shape)}, std {tuple(std_1d.shape)}, "
             f"step {tuple(step_1d.shape)}."
         )
+    if is_gmm2:
+        assert mean2_1d is not None and std2_1d is not None and weight1_1d is not None
+        if not (mean_1d.shape == mean2_1d.shape == std2_1d.shape == weight1_1d.shape):
+            raise ValueError(
+                f"2-GMM shape mismatch: mean={tuple(mean_1d.shape)}, mean2={tuple(mean2_1d.shape)}, "
+                f"std2={tuple(std2_1d.shape)}, weight1={tuple(weight1_1d.shape)}."
+            )
     length = int(mean_1d.numel())
     if length == 0:
         raise ValueError("Cannot build CDF block for zero elements.")
@@ -388,6 +411,27 @@ def build_gaussian_cdf_block(
         int(k_min),
         int(k_max),
     )
+    if is_gmm2:
+        assert mean2_1d is not None and std2_1d is not None and weight1_1d is not None
+        mean2_c = mean2_1d.contiguous()
+        std2_c = std2_1d.contiguous()
+        w1_c = weight1_1d.contiguous()
+        if not bool(torch.isfinite(mean2_c).all().item()):
+            raise ValueError("mean2_1d contains NaN or Inf values.")
+        if not bool((torch.isfinite(std2_c) & (std2_c > 0.0)).all().item()):
+            raise ValueError("std2_1d must be finite and strictly positive.")
+        if not bool((torch.isfinite(w1_c) & (w1_c >= 0.0) & (w1_c <= 1.0)).all().item()):
+            raise ValueError("weight1_1d must be finite and in [0.0, 1.0].")
+        lower2 = arithmetic.calculate_cdf(
+            mean2_c,
+            std2_c,
+            step_c,
+            int(k_min),
+            int(k_max),
+        )
+        w1_col = w1_c.unsqueeze(1)
+        lower = w1_col * lower + (1.0 - w1_col) * lower2
+        lower = torch.cummax(lower.clamp(0.0, 1.0), dim=1).values
     # Explicitly fold left tail (-inf, (k_min + 0.5)*Q] into sym=0 and right tail into sym=K-1.
     lower[:, 0] = 0.0
     lower[:, -1] = 1.0
@@ -400,6 +444,32 @@ def build_gaussian_cdf_block(
         raise ValueError("CDF values violated non-decreasing monotonicity.")
 
     return lower
+
+
+def _prepare_1d_gmm2_tensors(
+    mean2: Optional[torch.Tensor],
+    std2: Optional[torch.Tensor],
+    weight1: Optional[torch.Tensor],
+    expected_shape: Tuple[int, int],
+    device: torch.device,
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+    if mean2 is None and std2 is None and weight1 is None:
+        return None, None, None
+    if mean2 is None or std2 is None or weight1 is None:
+        raise ValueError("mean2, std2, and weight1 must all be provided together for 2-GMM.")
+    rows, cols = int(expected_shape[0]), int(expected_shape[1])
+    for name, tensor in (("mean2", mean2), ("std2", std2), ("weight1", weight1)):
+        if tensor.ndim != 2 or tuple(tensor.shape) != (rows, cols):
+            raise ValueError(f"{name} must have shape {(rows, cols)}, got {tuple(tensor.shape)}.")
+        if tensor.device != device:
+            raise ValueError(f"{name} device ({tensor.device}) must match mean device ({device}).")
+        if tensor.dtype != torch.float32:
+            raise ValueError(f"{name} must be float32, got {tensor.dtype}.")
+    return (
+        mean2.contiguous().view(-1),
+        std2.contiguous().view(-1),
+        weight1.contiguous().view(-1),
+    )
 
 
 def _prepare_1d_distribution_tensors(
@@ -451,6 +521,9 @@ def encode_attributes(
     max_span: int = MAX_SYMBOL_SPAN,
     cuda_chunk_size: int = DEFAULT_CUDA_CHUNK_SIZE,
     return_int_cdf_hashes: bool = False,
+    mean2: Optional[torch.Tensor] = None,
+    std2: Optional[torch.Tensor] = None,
+    weight1: Optional[torch.Tensor] = None,
 ) -> Tuple[bytes, AttributeCodecStats]:
     """Encode 2D int32 quantized attribute symbols into a CRC32-verified SMOLAC01 bitstream."""
     t0 = time.perf_counter()
@@ -467,6 +540,13 @@ def encode_attributes(
         std=std,
         step=step,
         expected_shape=(num_rows, num_cols),
+    )
+    mean2_1d, std2_1d, weight1_1d = _prepare_1d_gmm2_tensors(
+        mean2=mean2,
+        std2=std2,
+        weight1=weight1,
+        expected_shape=(num_rows, num_cols),
+        device=mean.device,
     )
     if symbols.device != mean.device:
         raise ValueError(
@@ -503,6 +583,9 @@ def encode_attributes(
             step_1d=step_1d[s_off:s_end],
             k_min=blk.k_min,
             k_max=blk.k_max,
+            mean2_1d=(mean2_1d[s_off:s_end] if mean2_1d is not None else None),
+            std2_1d=(std2_1d[s_off:s_end] if std2_1d is not None else None),
+            weight1_1d=(weight1_1d[s_off:s_end] if weight1_1d is not None else None),
         )
         if cdf_hashes is not None:
             int_cdf = float_cdf_to_int16_cdf(lower)
@@ -614,6 +697,9 @@ def decode_attributes(
     expected_shape: Tuple[int, int],
     max_cdf_bytes: int = DEFAULT_MAX_CDF_BYTES,
     return_int_cdf_hashes: bool = False,
+    mean2: Optional[torch.Tensor] = None,
+    std2: Optional[torch.Tensor] = None,
+    weight1: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, AttributeDecodeStats]:
     """Strictly validate and decode a SMOLAC01 bitstream into (int32 symbols, dequantized float)."""
     t0 = time.perf_counter()
@@ -664,6 +750,13 @@ def decode_attributes(
         std=std,
         step=step,
         expected_shape=(exp_rows, exp_cols),
+    )
+    mean2_1d, std2_1d, weight1_1d = _prepare_1d_gmm2_tensors(
+        mean2=mean2,
+        std2=std2,
+        weight1=weight1,
+        expected_shape=(exp_rows, exp_cols),
+        device=mean.device,
     )
     total_elements = exp_rows * exp_cols
     target_dev = mean.device
@@ -788,6 +881,9 @@ def decode_attributes(
             step_1d=step_1d[s_off:s_end],
             k_min=blk.k_min,
             k_max=blk.k_max,
+            mean2_1d=(mean2_1d[s_off:s_end] if mean2_1d is not None else None),
+            std2_1d=(std2_1d[s_off:s_end] if std2_1d is not None else None),
+            weight1_1d=(weight1_1d[s_off:s_end] if weight1_1d is not None else None),
         )
         if cdf_hashes is not None:
             int_cdf = float_cdf_to_int16_cdf(lower)
@@ -951,12 +1047,14 @@ def encode_model_attributes_bundle(
     max_cdf_bytes: int = DEFAULT_MAX_CDF_BYTES,
     p_min: float = 1e-6,
     return_int_cdf_hashes: bool = False,
+    scale_param_mode: str = DEFAULT_SCALE_PARAM_MODE,
 ) -> Dict[str, Any]:
     """Serialize Hash + MLP_h first, then predict CDFs from restored weights and encode attributes.
 
     Guarantees zero mismatch between encoder and decoder CDFs even when `mlp_dtype='float16'`.
     """
     t0 = time.perf_counter()
+    resolved_scale_mode = validate_scale_param_mode(scale_param_mode)
     if not entropy_context.has_hash_bound:
         raise RuntimeError("entropy_context must have a frozen hash_bound before encoding.")
 
@@ -981,20 +1079,23 @@ def encode_model_attributes_bundle(
     )
 
     # 4. Hard quantization -> int32 symbols
-    quantized_feature, feature_symbols = hard_quantization(
-        raw=canonical_feature,
-        step=ep.feature_step,
-        max_abs_symbol=MAX_ABS_SYMBOL,
-        check_bounds=True,
-    )
     quantized_log_scaling, scaling_symbols = hard_quantization(
         raw=canonical_log_scaling,
         step=ep.scaling_step,
         max_abs_symbol=MAX_ABS_SYMBOL,
         check_bounds=True,
     )
+    quantized_feature, feature_symbols = hard_quantization(
+        raw=canonical_feature,
+        step=ep.feature_step,
+        max_abs_symbol=MAX_ABS_SYMBOL,
+        check_bounds=True,
+    )
     effective_scaling = activate_quantized_scaling_controller(
-        quantized_log_scaling, check_finite=True
+        quantized_log_scaling,
+        check_finite=True,
+        scale_param_mode=resolved_scale_mode,
+        clamp_deltas_nonneg=True,
     )
 
     # 5. Exact non-overlapping Gaussian NLL rate estimate on hard-quantized symbols
@@ -1020,6 +1121,9 @@ def encode_model_attributes_bundle(
         max_span=MAX_SYMBOL_SPAN,
         cuda_chunk_size=int(cuda_chunk_size),
         return_int_cdf_hashes=return_int_cdf_hashes,
+        mean2=ep.feature_mean2,
+        std2=ep.feature_std2,
+        weight1=ep.feature_weight1,
     )
     scaling_bytes, scaling_stats = encode_attributes(
         symbols=scaling_symbols,
@@ -1030,6 +1134,9 @@ def encode_model_attributes_bundle(
         max_span=MAX_SYMBOL_SPAN,
         cuda_chunk_size=int(cuda_chunk_size),
         return_int_cdf_hashes=return_int_cdf_hashes,
+        mean2=ep.scaling_mean2,
+        std2=ep.scaling_std2,
+        weight1=ep.scaling_weight1,
     )
 
     codec_meta = {
@@ -1051,6 +1158,8 @@ def encode_model_attributes_bundle(
         "features_bytes_len": len(feature_bytes),
         "scales_bytes_len": len(scaling_bytes),
     }
+    if resolved_scale_mode != DEFAULT_SCALE_PARAM_MODE:
+        codec_meta["scale_param_mode"] = resolved_scale_mode
     meta_bytes = (json.dumps(codec_meta, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
     total_time_ms = (time.perf_counter() - t0) * 1000.0
@@ -1135,6 +1244,9 @@ def decode_model_attributes_bundle(
     )
 
     # 2. Deterministic context prediction using the exact same mode/batch size/dtype settings
+    decoded_scale_mode = validate_scale_param_mode(
+        meta.get("scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
+    )
     ep: EntropyParameters = ser_ctx.predict_entropy_parameters(
         xyz=xyz_dev,
         mode="decode",
@@ -1142,16 +1254,7 @@ def decode_model_attributes_bundle(
         chunk_size=context_batch_size,
     )
 
-    # 3. Decode feature & scaling streams independently
-    feature_symbols, quantized_feature, feature_decode_stats = decode_attributes(
-        payload=feature_bytes,
-        mean=ep.feature_mean,
-        std=ep.feature_std,
-        step=ep.feature_step,
-        expected_shape=(num_pts, feat_dim),
-        max_cdf_bytes=max_cdf_bytes,
-        return_int_cdf_hashes=return_int_cdf_hashes,
-    )
+    # 3. Decode scaling stream and feature stream
     scaling_symbols, quantized_log_scaling, scaling_decode_stats = decode_attributes(
         payload=scaling_bytes,
         mean=ep.scaling_mean,
@@ -1160,11 +1263,29 @@ def decode_model_attributes_bundle(
         expected_shape=(num_pts, scaling_dim),
         max_cdf_bytes=max_cdf_bytes,
         return_int_cdf_hashes=return_int_cdf_hashes,
+        mean2=ep.scaling_mean2,
+        std2=ep.scaling_std2,
+        weight1=ep.scaling_weight1,
+    )
+    feature_symbols, quantized_feature, feature_decode_stats = decode_attributes(
+        payload=feature_bytes,
+        mean=ep.feature_mean,
+        std=ep.feature_std,
+        step=ep.feature_step,
+        expected_shape=(num_pts, feat_dim),
+        max_cdf_bytes=max_cdf_bytes,
+        return_int_cdf_hashes=return_int_cdf_hashes,
+        mean2=ep.feature_mean2,
+        std2=ep.feature_std2,
+        weight1=ep.feature_weight1,
     )
 
     # 4. Single exp() activation to recover physical-space scaling_controller
     effective_scaling = activate_quantized_scaling_controller(
-        quantized_log_scaling, check_finite=True
+        quantized_log_scaling,
+        check_finite=True,
+        scale_param_mode=decoded_scale_mode,
+        clamp_deltas_nonneg=True,
     )
     total_time_ms = (time.perf_counter() - t0) * 1000.0
     return {

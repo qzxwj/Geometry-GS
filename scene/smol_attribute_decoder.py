@@ -219,6 +219,12 @@ class SmolAttributeDecoder(nn.Module):
         "mlp_scaling",
         "mlp_oct",
     )
+    MLP_NAMES_NO_SCALING = (
+        "mlp_opacity",
+        "mlp_color",
+        "mlp_rotation",
+        "mlp_oct",
+    )
 
     def __init__(
         self,
@@ -234,6 +240,9 @@ class SmolAttributeDecoder(nn.Module):
         mlp_oct_bias_init: Optional[float] = None,
         mlp_oct_activation: str = "relu",
         mlp_oct_leaky_slope: float = 0.01,
+        use_mlp_scaling: bool = True,
+        use_mlp_rotation: bool = True,
+        explicit_rotation_mode: str = "quat",
     ):
         super().__init__()
         if feature_dim <= 0:
@@ -279,7 +288,14 @@ class SmolAttributeDecoder(nn.Module):
         self.quat_eps = float(quat_eps)
         self.octree_input_centered = bool(octree_input_centered)
         self.mlp_oct_activation = str(mlp_oct_activation)
+        if explicit_rotation_mode not in ("quat", "rodrigues_rp"):
+            raise ValueError(
+                f"Unsupported explicit_rotation_mode {explicit_rotation_mode!r}; expected 'quat' or 'rodrigues_rp'."
+            )
         self.mlp_oct_leaky_slope = float(mlp_oct_leaky_slope)
+        self.use_mlp_scaling = bool(use_mlp_scaling)
+        self.use_mlp_rotation = bool(use_mlp_rotation)
+        self.explicit_rotation_mode = str(explicit_rotation_mode)
 
         # Derived dimensions (never independently hardcoded)
         self.octree_code_dim = 3 * self.octree_depth
@@ -305,20 +321,26 @@ class SmolAttributeDecoder(nn.Module):
             num_layers=self.mlp_num_layers,
             output_activation=nn.Sigmoid(),
         )
-        self.mlp_rotation = build_mlp(
-            in_dim=self.augmented_feature_dim,
-            hidden_dim=self.attribute_hidden_dim,
-            out_dim=4,
-            num_layers=self.mlp_num_layers,
-            output_activation=None,
-        )
-        self.mlp_scaling = build_mlp(
-            in_dim=self.augmented_feature_dim,
-            hidden_dim=self.attribute_hidden_dim,
-            out_dim=3,
-            num_layers=self.mlp_num_layers,
-            output_activation=None,
-        )
+        if self.use_mlp_rotation:
+            self.mlp_rotation: Optional[nn.Module] = build_mlp(
+                in_dim=self.augmented_feature_dim,
+                hidden_dim=self.attribute_hidden_dim,
+                out_dim=4,
+                num_layers=self.mlp_num_layers,
+                output_activation=None,
+            )
+        else:
+            self.mlp_rotation = None
+        if self.use_mlp_scaling:
+            self.mlp_scaling: Optional[nn.Module] = build_mlp(
+                in_dim=self.augmented_feature_dim,
+                hidden_dim=self.attribute_hidden_dim,
+                out_dim=3,
+                num_layers=self.mlp_num_layers,
+                output_activation=None,
+            )
+        else:
+            self.mlp_scaling = None
 
         # Octree positional encoding MLP (Table A6)
         self.mlp_oct = build_mlp(
@@ -337,6 +359,16 @@ class SmolAttributeDecoder(nn.Module):
                 for layer in linear_layers[:-1]:
                     if layer.bias is not None:
                         layer.bias.fill_(bias_val)
+
+    @property
+    def active_mlp_names(self) -> Tuple[str, ...]:
+        names: List[str] = ["mlp_opacity", "mlp_color"]
+        if self.use_mlp_rotation:
+            names.append("mlp_rotation")
+        if self.use_mlp_scaling:
+            names.append("mlp_scaling")
+        names.append("mlp_oct")
+        return tuple(names)
 
     def get_config(self) -> Dict[str, Any]:
         cfg: Dict[str, Any] = {
@@ -358,12 +390,17 @@ class SmolAttributeDecoder(nn.Module):
         if self.mlp_oct_activation != "relu":
             cfg["mlp_oct_activation"] = self.mlp_oct_activation
             cfg["mlp_oct_leaky_slope"] = self.mlp_oct_leaky_slope
+        if not self.use_mlp_scaling:
+            cfg["use_mlp_scaling"] = False
+        if not self.use_mlp_rotation:
+            cfg["use_mlp_rotation"] = False
+            cfg["explicit_rotation_mode"] = self.explicit_rotation_mode
         return cfg
 
     def count_parameters(self) -> Dict[str, int]:
         counts = {
             name: sum(p.numel() for p in getattr(self, name).parameters())
-            for name in self.MLP_NAMES
+            for name in self.active_mlp_names
         }
         counts["total"] = sum(counts.values())
         return counts
@@ -491,6 +528,7 @@ class SmolAttributeDecoder(nn.Module):
         validate_scaling_controller: bool = True,
         validate_binary_code: bool = False,
         return_debug: bool = False,
+        explicit_rotation: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
         """Decode Gaussian attributes (color, opacity, rotation, scaling) from Abstract Gaussians."""
         if xyz.ndim != 2 or xyz.shape[1] != 3:
@@ -516,6 +554,21 @@ class SmolAttributeDecoder(nn.Module):
                 f"scaling_controller batch size ({scaling_controller.shape[0]}) "
                 f"must match xyz ({num_gaussians})."
             )
+        if not self.use_mlp_rotation:
+            exp_rot_dim = 3 if self.explicit_rotation_mode == "rodrigues_rp" else 4
+            if explicit_rotation is None:
+                raise ValueError(
+                    f"explicit_rotation [M, {exp_rot_dim}] must be provided when use_mlp_rotation=False."
+                )
+            if explicit_rotation.ndim != 2 or explicit_rotation.shape != (num_gaussians, exp_rot_dim):
+                raise ValueError(
+                    f"explicit_rotation must have shape ({num_gaussians}, {exp_rot_dim}), "
+                    f"got {tuple(explicit_rotation.shape)}."
+                )
+            if explicit_rotation.device != xyz.device:
+                raise ValueError(
+                    f"explicit_rotation device ({explicit_rotation.device}) must match xyz device ({xyz.device})."
+                )
 
         model_device = next(self.mlp_opacity.parameters()).device
         for name, tensor in (
@@ -577,8 +630,8 @@ class SmolAttributeDecoder(nn.Module):
                     "octree_embedding": octree_emb.detach(),
                     "augmented_feature": augmented_feature.detach(),
                     "raw_opacity": empty_opacity.detach(),
-                    "raw_rotation": empty_rotation.detach(),
-                    "raw_scaling": empty_scaling.detach(),
+                    "raw_rotation": (empty_rotation.detach() if self.use_mlp_rotation else None),
+                    "raw_scaling": (empty_scaling.detach() if self.use_mlp_scaling else None),
                     "pos_encoding_mode": pos_encoding_mode,
                     "used_mlp_oct": used_mlp_oct,
                 }
@@ -591,19 +644,46 @@ class SmolAttributeDecoder(nn.Module):
         # Eq. (3): c = MLP_c(f*) (MLP_c already ends with nn.Sigmoid)
         color = self.mlp_color(augmented_feature)
 
-        # Eq. (3)-(4): r = MLP_r(f*), externally L2-normalized for CUDA rasterizer
-        raw_rotation = self.mlp_rotation(augmented_feature)
-        rotation = normalize_quaternions_safe(raw_rotation, eps=self.quat_eps)
+        if self.use_mlp_rotation:
+            assert self.mlp_rotation is not None
+            # Eq. (3)-(4): r = MLP_r(f*), externally L2-normalized for CUDA rasterizer
+            raw_rotation: Optional[torch.Tensor] = self.mlp_rotation(augmented_feature)
+            rotation = normalize_quaternions_safe(raw_rotation, eps=self.quat_eps)
+        else:
+            assert explicit_rotation is not None
+            raw_rotation = None
+            if self.explicit_rotation_mode == "rodrigues_rp":
+                ones = torch.ones(
+                    (explicit_rotation.shape[0], 1),
+                    dtype=explicit_rotation.dtype,
+                    device=explicit_rotation.device,
+                )
+                rotation = normalize_quaternions_safe(
+                    torch.cat([ones, explicit_rotation], dim=-1),
+                    eps=self.quat_eps,
+                )
+            else:
+                rotation = normalize_quaternions_safe(explicit_rotation, eps=self.quat_eps)
 
-        # Eq. (3): s* = s * sigmoid(MLP_s(f*)) (MLP_s has no output activation).
-        # Clamp raw logits and enforce a positive + aspect-ratio floor (<= 500:1) while strictly
-        # preserving 0 < scaling <= s_ctrl so rank-1 needle Gaussians cannot trigger 1e7+ gradients.
-        raw_scaling = torch.clamp(self.mlp_scaling(augmented_feature), min=-10.0, max=10.0)
-        scaling = s_ctrl * torch.sigmoid(raw_scaling)
-        max_axis = scaling.detach().max(dim=-1, keepdim=True).values
-        aniso_floor = max_axis * (1.0 / 500.0)
-        min_scale = torch.minimum(s_ctrl, torch.maximum(aniso_floor, torch.full_like(s_ctrl, 1e-6)))
-        scaling = torch.maximum(scaling, min_scale)
+        if self.use_mlp_scaling:
+            assert self.mlp_scaling is not None
+            # Eq. (3): s* = s * sigmoid(MLP_s(f*)) (MLP_s has no output activation).
+            # Clamp raw logits and enforce a positive + aspect-ratio floor (<= 500:1) while strictly
+            # preserving 0 < scaling <= s_ctrl so rank-1 needle Gaussians cannot trigger 1e7+ gradients.
+            raw_scaling: Optional[torch.Tensor] = torch.clamp(
+                self.mlp_scaling(augmented_feature), min=-10.0, max=10.0
+            )
+            scaling = s_ctrl * torch.sigmoid(raw_scaling)
+            max_axis = scaling.detach().max(dim=-1, keepdim=True).values
+            aniso_floor = max_axis * (1.0 / 500.0)
+            min_scale = torch.minimum(
+                s_ctrl, torch.maximum(aniso_floor, torch.full_like(s_ctrl, 1e-6))
+            )
+            scaling = torch.maximum(scaling, min_scale)
+        else:
+            # Step 1: MLP_s removed; stored/decoded scale directly equals rendered physical scale.
+            raw_scaling = None
+            scaling = s_ctrl
 
         result = {
             "color": color,
@@ -619,8 +699,8 @@ class SmolAttributeDecoder(nn.Module):
                 "octree_embedding": octree_emb.detach(),
                 "augmented_feature": augmented_feature.detach(),
                 "raw_opacity": raw_opacity.detach(),
-                "raw_rotation": raw_rotation.detach(),
-                "raw_scaling": raw_scaling.detach(),
+                "raw_rotation": (raw_rotation.detach() if raw_rotation is not None else None),
+                "raw_scaling": (raw_scaling.detach() if raw_scaling is not None else None),
                 "pos_encoding_mode": pos_encoding_mode,
                 "used_mlp_oct": used_mlp_oct,
             }
@@ -639,6 +719,7 @@ class SmolAttributeDecoder(nn.Module):
         validate_scaling_controller: bool = True,
         validate_binary_code: bool = False,
         return_debug: bool = False,
+        explicit_rotation: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
         return self.decode_attributes(
             xyz=xyz,
@@ -652,4 +733,5 @@ class SmolAttributeDecoder(nn.Module):
             validate_scaling_controller=validate_scaling_controller,
             validate_binary_code=validate_binary_code,
             return_debug=return_debug,
+            explicit_rotation=explicit_rotation,
         )

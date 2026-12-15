@@ -73,9 +73,11 @@ from utils.smol_octree_codec import (
     encode_morton_codes,
 )
 from utils.smol_quantization import (
+    DEFAULT_SCALE_PARAM_MODE,
     activate_quantized_scaling_controller,
     compute_gaussian_nll_rate_loss,
     hard_quantization,
+    validate_scale_param_mode,
 )
 
 SMOL_PACKAGE_FORMAT_NAME = "smol_gs_compressed_model"
@@ -94,6 +96,7 @@ ARCHIVE_PAYLOAD_FILES = (
     "features.smolac",
     "scales.smolac",
 )
+OPTIONAL_ARCHIVE_PAYLOAD_FILES = ("rotations.smolac",)
 ALL_ARCHIVE_FILES = ("manifest.json",) + ARCHIVE_PAYLOAD_FILES
 
 
@@ -185,6 +188,9 @@ def deserialize_decoder_mlps(
         octree_input_centered=bool(cfg.get("octree_input_centered", False)),
         mlp_oct_activation=str(cfg.get("mlp_oct_activation", "relu")),
         mlp_oct_leaky_slope=float(cfg.get("mlp_oct_leaky_slope", 0.01)),
+        use_mlp_scaling=bool(cfg.get("use_mlp_scaling", True)),
+        use_mlp_rotation=bool(cfg.get("use_mlp_rotation", True)),
+        explicit_rotation_mode=str(cfg.get("explicit_rotation_mode", "quat")),
     ).to(device=target_dev, dtype=torch.float32)
 
     state_f32 = {
@@ -231,6 +237,27 @@ def validate_final_encoding_snapshot(model: SmolGaussianModel) -> Dict[str, Any]
     for name, tensor in (("_xyz", xyz), ("_feature", feat), ("_scaling_controller", log_s)):
         if not bool(torch.isfinite(tensor).all().item()):
             raise ValueError(f"Model parameter {name} contains NaN or Inf.")
+    if bool(getattr(model, "use_explicit_rotation", False)):
+        if str(getattr(model, "rotation_param_mode", "quat")) != "rodrigues_rp":
+            raise RuntimeError(
+                "Explicit rotation model must be converted to rotation_param_mode='rodrigues_rp' "
+                f"before final encoding, got {getattr(model, 'rotation_param_mode', None)!r}."
+            )
+        exp_rot = model._explicit_rotation
+        if exp_rot is None:
+            raise RuntimeError("Model _explicit_rotation is None when use_explicit_rotation=True.")
+        rot_t = exp_rot.detach()
+        if tuple(rot_t.shape) != (num_pts, 3):
+            raise ValueError(
+                f"Invalid _explicit_rotation shape {tuple(rot_t.shape)}; expected ({num_pts}, 3)."
+            )
+        if not bool(torch.isfinite(rot_t).all().item()):
+            raise ValueError("Model parameter _explicit_rotation contains NaN or Inf.")
+    if getattr(model, "scale_param_mode", DEFAULT_SCALE_PARAM_MODE) == "canonical_ordered":
+        if not bool((log_s[:, 1:] >= 0.0).all().item()):
+            raise ValueError(
+                "Canonical ordered _scaling_controller deltas (d12, d23) must be non-negative."
+            )
 
     # Verify _xyz lies strictly at quantized voxel centers & matches committed Morton codes
     recomputed_vox = quantize_xyz(
@@ -267,7 +294,7 @@ def validate_final_encoding_snapshot(model: SmolGaussianModel) -> Dict[str, Any]
     if not bool(torch.all((bin_weights == -1.0) | (bin_weights == 1.0)).item()):
         raise ValueError("Binary Hash Grid weights are not strictly in {-1.0, +1.0}.")
 
-    for mlp_name in model.MLP_ATTR_NAMES:
+    for mlp_name in model.active_mlp_names:
         for pname, param in getattr(model.attribute_decoder, mlp_name).named_parameters():
             if not bool(torch.isfinite(param).all().item()):
                 raise ValueError(f"Non-finite parameter {mlp_name}.{pname}.")
@@ -275,7 +302,7 @@ def validate_final_encoding_snapshot(model: SmolGaussianModel) -> Dict[str, Any]
         if not bool(torch.isfinite(param).all().item()):
             raise ValueError(f"Non-finite parameter mlp_h.{pname}.")
 
-    return {
+    snapshot_summary = {
         "num_gaussians": num_pts,
         "feat_dim": int(model.feat_dim),
         "octree_depth": int(model.octree_depth),
@@ -286,6 +313,10 @@ def validate_final_encoding_snapshot(model: SmolGaussianModel) -> Dict[str, Any]
         "morton_min": int(morton[0].item()),
         "morton_max": int(morton[-1].item()),
     }
+    if bool(getattr(model, "use_explicit_rotation", False)):
+        snapshot_summary["use_explicit_rotation"] = True
+        snapshot_summary["rotation_param_mode"] = str(model.rotation_param_mode)
+    return snapshot_summary
 
 
 @torch.no_grad()
@@ -353,17 +384,14 @@ def export_smol_package(
             context_config=model.entropy_context.config,
             device=device,
         )
+        scale_param_mode = validate_scale_param_mode(
+            getattr(model, "scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
+        )
         ep: EntropyParameters = ser_ctx.predict_entropy_parameters(
             xyz=canonical_xyz,
             mode="encode",
             detach_coords=True,
             chunk_size=int(context_batch_size),
-        )
-        quantized_feature, feature_symbols = hard_quantization(
-            raw=model._feature.detach(),
-            step=ep.feature_step,
-            max_abs_symbol=MAX_ABS_SYMBOL,
-            check_bounds=True,
         )
         quantized_log_scaling, scaling_symbols = hard_quantization(
             raw=model._scaling_controller.detach(),
@@ -371,8 +399,32 @@ def export_smol_package(
             max_abs_symbol=MAX_ABS_SYMBOL,
             check_bounds=True,
         )
+        use_explicit_rotation = bool(getattr(model, "use_explicit_rotation", False))
+        quantized_rotation: Optional[torch.Tensor] = None
+        rotation_symbols: Optional[torch.Tensor] = None
+        if use_explicit_rotation:
+            if ep.rotation_step is None or ep.rotation_mean is None or ep.rotation_std is None:
+                raise RuntimeError(
+                    "Entropy parameters missing rotation predictions when use_explicit_rotation=True."
+                )
+            assert model._explicit_rotation is not None
+            quantized_rotation, rotation_symbols = hard_quantization(
+                raw=model._explicit_rotation.detach(),
+                step=ep.rotation_step,
+                max_abs_symbol=MAX_ABS_SYMBOL,
+                check_bounds=True,
+            )
+        quantized_feature, feature_symbols = hard_quantization(
+            raw=model._feature.detach(),
+            step=ep.feature_step,
+            max_abs_symbol=MAX_ABS_SYMBOL,
+            check_bounds=True,
+        )
         effective_scaling = activate_quantized_scaling_controller(
-            quantized_log_scaling, check_finite=True
+            quantized_log_scaling,
+            check_finite=True,
+            scale_param_mode=scale_param_mode,
+            clamp_deltas_nonneg=True,
         )
         _sync_if_cuda(device)
         context_predict_ms = (time.perf_counter() - t_ctx0) * 1000.0
@@ -389,12 +441,16 @@ def export_smol_package(
             p_min=float(p_min),
             include_eq7_diagnostic=True,
             compute_stats=True,
+            rotation_values=quantized_rotation,
         )
         num_pts = int(geo_dec.num_splats)
         feature_nll_total_bits = float(nll["bits_f"].sum().item())
         scaling_nll_total_bits = float(nll["bits_s"].sum().item())
+        rotation_nll_total_bits = (
+            float(nll["bits_r"].sum().item()) if nll.get("bits_r") is not None else 0.0
+        )
 
-        # 4. Arithmetic encode features & scaling controllers separately
+        # 4. Arithmetic encode features, scaling controllers, and optional explicit rotations
         _sync_if_cuda(device)
         t_f0 = time.perf_counter()
         feature_bytes, feature_stats = encode_attributes(
@@ -406,6 +462,9 @@ def export_smol_package(
             max_span=MAX_SYMBOL_SPAN,
             cuda_chunk_size=int(cuda_chunk_size),
             return_int_cdf_hashes=bool(return_int_cdf_hashes),
+            mean2=ep.feature_mean2,
+            std2=ep.feature_std2,
+            weight1=ep.feature_weight1,
         )
         _sync_if_cuda(device)
         feature_encode_ms = (time.perf_counter() - t_f0) * 1000.0
@@ -421,9 +480,36 @@ def export_smol_package(
             max_span=MAX_SYMBOL_SPAN,
             cuda_chunk_size=int(cuda_chunk_size),
             return_int_cdf_hashes=bool(return_int_cdf_hashes),
+            mean2=ep.scaling_mean2,
+            std2=ep.scaling_std2,
+            weight1=ep.scaling_weight1,
         )
         _sync_if_cuda(device)
         scaling_encode_ms = (time.perf_counter() - t_s0) * 1000.0
+
+        rotation_bytes: Optional[bytes] = None
+        rotation_stats: Optional[Any] = None
+        rotation_encode_ms = 0.0
+        if use_explicit_rotation:
+            assert rotation_symbols is not None
+            assert ep.rotation_mean is not None and ep.rotation_std is not None and ep.rotation_step is not None
+            _sync_if_cuda(device)
+            t_r0 = time.perf_counter()
+            rotation_bytes, rotation_stats = encode_attributes(
+                symbols=rotation_symbols,
+                mean=ep.rotation_mean,
+                std=ep.rotation_std,
+                step=ep.rotation_step,
+                max_cdf_bytes=int(max_cdf_bytes),
+                max_span=MAX_SYMBOL_SPAN,
+                cuda_chunk_size=int(cuda_chunk_size),
+                return_int_cdf_hashes=bool(return_int_cdf_hashes),
+                mean2=ep.rotation_mean2,
+                std2=ep.rotation_std2,
+                weight1=ep.rotation_weight1,
+            )
+            _sync_if_cuda(device)
+            rotation_encode_ms = (time.perf_counter() - t_r0) * 1000.0
 
         # 5. Build comprehensive versioned manifest.json
         payload_blobs: Dict[str, bytes] = {
@@ -434,9 +520,10 @@ def export_smol_package(
             "features.smolac": feature_bytes,
             "scales.smolac": scaling_bytes,
         }
+        if rotation_bytes is not None:
+            payload_blobs["rotations.smolac"] = rotation_bytes
         files_manifest: Dict[str, Dict[str, Any]] = {}
-        for fname in ARCHIVE_PAYLOAD_FILES:
-            blob = payload_blobs[fname]
+        for fname, blob in payload_blobs.items():
             files_manifest[fname] = {
                 "filename": fname,
                 "size_bytes": len(blob),
@@ -495,7 +582,27 @@ def export_smol_package(
                 "max_abs_symbol": int(MAX_ABS_SYMBOL),
                 "max_symbol_span": int(MAX_SYMBOL_SPAN),
                 "rounding_mode": "torch_round_half_to_even",
-                "scale_activation": "exp",
+                "scale_activation": (
+                    "canonical_ordered_exp"
+                    if scale_param_mode == "canonical_ordered"
+                    else "exp"
+                ),
+                **(
+                    {
+                        "scale_step_mode": "dual",
+                        "q_base_s1": float(ser_ctx.config.mlp_config.effective_q_base_s1),
+                        "q_base_delta": float(ser_ctx.config.mlp_config.effective_q_base_delta),
+                    }
+                    if ser_ctx.config.mlp_config.scale_step_mode == "dual"
+                    else {}
+                ),
+                **(
+                    {
+                        "q_base_rotation": float(ser_ctx.config.mlp_config.q_base_rotation),
+                    }
+                    if use_explicit_rotation
+                    else {}
+                ),
             },
             "hash_grid_config": {
                 **ser_ctx.config.hash_config.to_dict(),
@@ -510,8 +617,10 @@ def export_smol_package(
                 "mlp_h": str(mlp_dtype),
                 "mlp_opacity": str(mlp_dtype),
                 "mlp_color": str(mlp_dtype),
-                "mlp_rotation": str(mlp_dtype),
-                "mlp_scaling": str(mlp_dtype),
+                "mlp_rotation": (
+                    str(mlp_dtype) if model.attribute_decoder.use_mlp_rotation else None
+                ),
+                "mlp_scaling": (str(mlp_dtype) if model.use_mlp_scaling else None),
                 "mlp_oct": str(mlp_dtype),
                 "hash_grid_storage": "1bit_packed",
                 "hash_grid_runtime": "float32_binary_pm1",
@@ -520,6 +629,11 @@ def export_smol_package(
                 "gaussian_order": "morton_ascending",
                 "feature_layout": f"row_major_[{num_pts},{int(model.feat_dim)}]",
                 "scaling_layout": f"row_major_[{num_pts},3]",
+                **(
+                    {"rotation_layout": f"row_major_[{num_pts},3]"}
+                    if use_explicit_rotation
+                    else {}
+                ),
             },
             "chunk_info": {
                 "context_batch_size": int(context_batch_size),
@@ -529,9 +643,22 @@ def export_smol_package(
                 "features_num_cuda_chunks": int(feature_stats.num_cuda_chunks),
                 "scales_num_blocks": int(scaling_stats.num_blocks),
                 "scales_num_cuda_chunks": int(scaling_stats.num_cuda_chunks),
+                **(
+                    {
+                        "rotations_num_blocks": int(rotation_stats.num_blocks),
+                        "rotations_num_cuda_chunks": int(rotation_stats.num_cuda_chunks),
+                    }
+                    if rotation_stats is not None
+                    else {}
+                ),
             },
             "files": files_manifest,
         }
+        if scale_param_mode != DEFAULT_SCALE_PARAM_MODE:
+            manifest["scale_param_mode"] = scale_param_mode
+        if use_explicit_rotation:
+            manifest["rotation_dim"] = 3
+            manifest["rotation_param_mode"] = str(model.rotation_param_mode)
         manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
         # 6. Write self-contained ZIP package cleanly & atomically
@@ -540,6 +667,7 @@ def export_smol_package(
         os.makedirs(os.path.dirname(abs_zip), exist_ok=True)
         tmp_zip = abs_zip + ".tmp"
         fixed_dt = (2026, 1, 1, 0, 0, 0)
+        archive_file_order = ("manifest.json",) + tuple(payload_blobs.keys())
         with zipfile.ZipFile(
             tmp_zip,
             mode="w",
@@ -547,7 +675,7 @@ def export_smol_package(
             compresslevel=int(zip_compresslevel),
         ) as zf:
             all_blobs = {"manifest.json": manifest_bytes, **payload_blobs}
-            for fname in ALL_ARCHIVE_FILES:
+            for fname in archive_file_order:
                 zi = zipfile.ZipInfo(filename=fname, date_time=fixed_dt)
                 zi.compress_type = zipfile.ZIP_DEFLATED
                 zf.writestr(zi, all_blobs[fname], compress_type=zipfile.ZIP_DEFLATED, compresslevel=int(zip_compresslevel))
@@ -560,6 +688,7 @@ def export_smol_package(
             + context_predict_ms
             + feature_encode_ms
             + scaling_encode_ms
+            + rotation_encode_ms
         )
 
         # Measure exact per-member raw & compressed sizes from written ZIP
@@ -577,6 +706,7 @@ def export_smol_package(
             int(model._xyz.numel()) * 4
             + int(model._feature.numel()) * 4
             + int(model._scaling_controller.numel()) * 4
+            + (int(model._explicit_rotation.numel()) * 4 if model._explicit_rotation is not None else 0)
             + sum(int(p.numel()) * 4 for p in model.attribute_decoder.parameters())
             + int(snapshot_info["num_binary_hash_params"]) * 4
             + sum(int(p.numel()) * 4 for p in model.entropy_context.mlp_h.parameters())
@@ -590,6 +720,11 @@ def export_smol_package(
                 "geometry_smolgeo": _bytes_size_dict(len(geometry_bytes)),
                 "feature_smolac": _bytes_size_dict(len(feature_bytes)),
                 "scaling_smolac": _bytes_size_dict(len(scaling_bytes)),
+                **(
+                    {"rotation_smolac": _bytes_size_dict(len(rotation_bytes))}
+                    if rotation_bytes is not None
+                    else {}
+                ),
                 "hash_smolhash": _bytes_size_dict(len(hash_bytes)),
                 "mlp_h_pt": _bytes_size_dict(len(mlp_h_bytes)),
                 "decoder_5_mlps_pt": _bytes_size_dict(len(decoder_mlps_bytes)),
@@ -603,6 +738,11 @@ def export_smol_package(
                 "geometry": float(len(geometry_bytes) * 8) / float(num_pts),
                 "feature": float(len(feature_bytes) * 8) / float(num_pts),
                 "scaling": float(len(scaling_bytes) * 8) / float(num_pts),
+                **(
+                    {"rotation": float(len(rotation_bytes) * 8) / float(num_pts)}
+                    if rotation_bytes is not None
+                    else {}
+                ),
                 "hash": float(len(hash_bytes) * 8) / float(num_pts),
                 "mlp_h": float(len(mlp_h_bytes) * 8) / float(num_pts),
                 "decoder_mlps": float(len(decoder_mlps_bytes) * 8) / float(num_pts),
@@ -618,12 +758,13 @@ def export_smol_package(
             "context_predict_ms": float(context_predict_ms),
             "feature_encode_ms": float(feature_encode_ms),
             "scaling_encode_ms": float(scaling_encode_ms),
+            **({"rotation_encode_ms": float(rotation_encode_ms)} if use_explicit_rotation else {}),
             "zip_write_ms": float(zip_write_ms),
             "total_core_encode_ms": float(total_core_encode_ms),
             "total_encode_with_io_ms": float(total_encode_with_io_ms),
         }
 
-        return {
+        export_result: Dict[str, Any] = {
             "zip_path": abs_zip,
             "mlp_dtype": str(mlp_dtype),
             "snapshot_info": snapshot_info,
@@ -635,9 +776,19 @@ def export_smol_package(
                 "rate_loss_bits_per_splat": float(nll["rate_loss"].item()),
                 "rate_f_bits_per_splat": float(nll["rate_f"].item()),
                 "rate_s_bits_per_splat": float(nll["rate_s"].item()),
+                **(
+                    {
+                        "rate_r_bits_per_splat": float(nll["rate_r"].item()),
+                        "rotation_nll_estimated_bits": rotation_nll_total_bits,
+                    }
+                    if nll.get("rate_r") is not None
+                    else {}
+                ),
                 "feature_nll_estimated_bits": feature_nll_total_bits,
                 "scaling_nll_estimated_bits": scaling_nll_total_bits,
-                "total_nll_estimated_bits": feature_nll_total_bits + scaling_nll_total_bits,
+                "total_nll_estimated_bits": (
+                    feature_nll_total_bits + scaling_nll_total_bits + rotation_nll_total_bits
+                ),
                 "lower_bound_stats": nll["lower_bound_stats"],
                 "eq7_diagnostic": nll["eq7_diagnostic"],
             },
@@ -659,6 +810,12 @@ def export_smol_package(
             "restored_decoder_mlps": restored_decoder_mlps,
             "serialize_meta": {"entropy": ser_meta, "decoder_mlps": dec_mlp_meta},
         }
+        if use_explicit_rotation:
+            assert rotation_symbols is not None and quantized_rotation is not None
+            export_result["rotation_stats"] = rotation_stats
+            export_result["rotation_symbols"] = rotation_symbols.detach()
+            export_result["quantized_rotation"] = quantized_rotation.detach()
+        return export_result
     finally:
         model.attribute_decoder.train(was_decoder_training)
         model.entropy_context.train(was_ctx_training)
@@ -672,10 +829,15 @@ def build_inference_smol_model_from_decoded(
     restored_entropy_context: SmolEntropyContextModel,
     device: Union[str, torch.device] = "cuda",
     positional_encoding: str = "octree",
+    scale_param_mode: str = DEFAULT_SCALE_PARAM_MODE,
+    quantized_rotation: Optional[torch.Tensor] = None,
 ) -> SmolGaussianModel:
     """Construct a standalone inference-only SmolGaussianModel strictly from decoded artifacts."""
     target_dev = torch.device(device)
     cfg = restored_decoder_mlps.get_config()
+    resolved_scale_mode = validate_scale_param_mode(scale_param_mode)
+    use_explicit_rotation = not bool(cfg.get("use_mlp_rotation", True))
+    explicit_rotation_mode = str(cfg.get("explicit_rotation_mode", "quat"))
     model = SmolGaussianModel(
         feat_dim=int(cfg["feature_dim"]),
         octree_depth=int(cfg["octree_depth"]),
@@ -688,6 +850,10 @@ def build_inference_smol_model_from_decoded(
         octree_input_centered=bool(cfg.get("octree_input_centered", False)),
         mlp_oct_activation=str(cfg.get("mlp_oct_activation", "relu")),
         mlp_oct_leaky_slope=float(cfg.get("mlp_oct_leaky_slope", 0.01)),
+        use_mlp_scaling=bool(cfg.get("use_mlp_scaling", True)),
+        use_explicit_rotation=use_explicit_rotation,
+        rotation_param_mode=explicit_rotation_mode,
+        scale_param_mode=resolved_scale_mode,
         device=str(target_dev),
     )
     model._xyz = torch.nn.Parameter(
@@ -702,6 +868,17 @@ def build_inference_smol_model_from_decoded(
         quantized_log_scaling.to(device=target_dev, dtype=torch.float32).contiguous(),
         requires_grad=False,
     )
+    if use_explicit_rotation:
+        if quantized_rotation is None:
+            raise ValueError(
+                "quantized_rotation must be provided when decoder has use_mlp_rotation=False."
+            )
+        model._explicit_rotation = torch.nn.Parameter(
+            quantized_rotation.to(device=target_dev, dtype=torch.float32).contiguous(),
+            requires_grad=False,
+        )
+    else:
+        model._explicit_rotation = None
     model._aabb = geo_dec.aabb.to(device=target_dev, dtype=torch.float32)
     model.attribute_decoder = restored_decoder_mlps.to(device=target_dev, dtype=torch.float32)
     model.attribute_decoder.eval()
@@ -737,15 +914,16 @@ def decode_smol_package(
         raise FileNotFoundError(f"Package ZIP not found: {zip_path}")
 
     blobs: Dict[str, bytes] = {}
+    allowed_files = set(ALL_ARCHIVE_FILES) | set(OPTIONAL_ARCHIVE_PAYLOAD_FILES)
     with zipfile.ZipFile(zip_path, mode="r") as zf:
         names = set(zf.namelist())
         missing = [f for f in ALL_ARCHIVE_FILES if f not in names]
         if missing:
             raise ValueError(f"Package ZIP missing required files: {missing}.")
-        extra = sorted(names - set(ALL_ARCHIVE_FILES))
+        extra = sorted(names - allowed_files)
         if extra:
             raise ValueError(f"Package ZIP contains unexpected extra files: {extra}.")
-        for fname in ALL_ARCHIVE_FILES:
+        for fname in sorted(names):
             blobs[fname] = zf.read(fname)
 
     manifest = json.loads(blobs["manifest.json"].decode("utf-8"))
@@ -758,9 +936,15 @@ def decode_smol_package(
     if manifest.get("scale_domain") != "log":
         raise ValueError(f"Expected scale_domain='log', got {manifest.get('scale_domain')!r}.")
 
+    rot_dim = int(manifest.get("rotation_dim", 0))
+    if rot_dim > 0 and "rotations.smolac" not in blobs:
+        raise ValueError("Package manifest declares rotation_dim > 0 but 'rotations.smolac' is missing.")
+    payload_files_expected = list(ARCHIVE_PAYLOAD_FILES) + (
+        ["rotations.smolac"] if "rotations.smolac" in blobs else []
+    )
     files_meta = manifest.get("files") or {}
     if verify_integrity:
-        for fname in ARCHIVE_PAYLOAD_FILES:
+        for fname in payload_files_expected:
             entry = files_meta.get(fname)
             if not isinstance(entry, dict):
                 raise ValueError(f"Manifest missing integrity record for {fname}.")
@@ -822,6 +1006,9 @@ def decode_smol_package(
         context_config=ctx_cfg,
         device=target_dev,
     )
+    decoded_scale_mode = validate_scale_param_mode(
+        manifest.get("scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
+    )
     ep: EntropyParameters = ser_ctx.predict_entropy_parameters(
         xyz=canonical_xyz,
         mode="decode",
@@ -831,18 +1018,9 @@ def decode_smol_package(
     _sync_if_cuda(target_dev)
     context_reconstruct_ms = (time.perf_counter() - t_ctx0) * 1000.0
 
-    # Step G & H: Decode Feature & Scaling Controller streams -> hard symbols & dequantized tensors
+    # Step G & H: Decode scales, optional rotations, and features
     _sync_if_cuda(target_dev)
     t_attr0 = time.perf_counter()
-    feature_symbols, quantized_feature, feature_decode_stats = decode_attributes(
-        payload=blobs["features.smolac"],
-        mean=ep.feature_mean,
-        std=ep.feature_std,
-        step=ep.feature_step,
-        expected_shape=(num_pts, feat_dim),
-        max_cdf_bytes=max_cdf_bytes,
-        return_int_cdf_hashes=bool(return_int_cdf_hashes),
-    )
     scaling_symbols, quantized_log_scaling, scaling_decode_stats = decode_attributes(
         payload=blobs["scales.smolac"],
         mean=ep.scaling_mean,
@@ -851,14 +1029,50 @@ def decode_smol_package(
         expected_shape=(num_pts, scaling_dim),
         max_cdf_bytes=max_cdf_bytes,
         return_int_cdf_hashes=bool(return_int_cdf_hashes),
+        mean2=ep.scaling_mean2,
+        std2=ep.scaling_std2,
+        weight1=ep.scaling_weight1,
+    )
+    rotation_symbols: Optional[torch.Tensor] = None
+    quantized_rotation: Optional[torch.Tensor] = None
+    rotation_decode_stats: Optional[Any] = None
+    if rot_dim > 0:
+        if ep.rotation_mean is None or ep.rotation_std is None or ep.rotation_step is None:
+            raise RuntimeError("Decoded entropy context missing rotation predictions for rotations.smolac.")
+        rotation_symbols, quantized_rotation, rotation_decode_stats = decode_attributes(
+            payload=blobs["rotations.smolac"],
+            mean=ep.rotation_mean,
+            std=ep.rotation_std,
+            step=ep.rotation_step,
+            expected_shape=(num_pts, rot_dim),
+            max_cdf_bytes=max_cdf_bytes,
+            return_int_cdf_hashes=bool(return_int_cdf_hashes),
+            mean2=ep.rotation_mean2,
+            std2=ep.rotation_std2,
+            weight1=ep.rotation_weight1,
+        )
+    feature_symbols, quantized_feature, feature_decode_stats = decode_attributes(
+        payload=blobs["features.smolac"],
+        mean=ep.feature_mean,
+        std=ep.feature_std,
+        step=ep.feature_step,
+        expected_shape=(num_pts, feat_dim),
+        max_cdf_bytes=max_cdf_bytes,
+        return_int_cdf_hashes=bool(return_int_cdf_hashes),
+        mean2=ep.feature_mean2,
+        std2=ep.feature_std2,
+        weight1=ep.feature_weight1,
     )
     effective_scaling = activate_quantized_scaling_controller(
-        quantized_log_scaling, check_finite=True
+        quantized_log_scaling,
+        check_finite=True,
+        scale_param_mode=decoded_scale_mode,
+        clamp_deltas_nonneg=True,
     )
     _sync_if_cuda(target_dev)
     attribute_decode_ms = (time.perf_counter() - t_attr0) * 1000.0
 
-    # Step I & J: Load 5 rendering MLPs & build standalone inference SmolGaussianModel
+    # Step I & J: Load rendering MLPs & build standalone inference SmolGaussianModel
     _sync_if_cuda(target_dev)
     t_load0 = time.perf_counter()
     restored_decoder_mlps, dec_mlp_meta = deserialize_decoder_mlps(
@@ -878,6 +1092,8 @@ def decode_smol_package(
         restored_entropy_context=ser_ctx,
         device=target_dev,
         positional_encoding=pe_mode,
+        scale_param_mode=decoded_scale_mode,
+        quantized_rotation=quantized_rotation,
     )
     _sync_if_cuda(target_dev)
     model_load_ms = (time.perf_counter() - t_load0) * 1000.0
@@ -890,7 +1106,7 @@ def decode_smol_package(
         else 0
     )
 
-    return {
+    decode_result: Dict[str, Any] = {
         "zip_path": os.path.abspath(zip_path),
         "manifest": manifest,
         "model": model,
@@ -926,6 +1142,11 @@ def decode_smol_package(
             "peak_gpu_allocated_mb": float(peak_gpu_mem_bytes) / (1024.0 * 1024.0),
         },
     }
+    if rot_dim > 0:
+        decode_result["rotation_symbols"] = rotation_symbols
+        decode_result["quantized_rotation"] = quantized_rotation
+        decode_result["rotation_decode_stats"] = rotation_decode_stats
+    return decode_result
 
 
 def _tensor_diff_summary(ref: torch.Tensor, got: torch.Tensor) -> Dict[str, Any]:
@@ -972,6 +1193,8 @@ def compare_encoder_snapshot_vs_decoded_model(
         restored_entropy_context=dec_model.entropy_context,
         device=enc_out["xyz"].device,
         positional_encoding=dec_model.pos_encoding_mode,
+        scale_param_mode=dec_model.scale_param_mode,
+        quantized_rotation=enc_out.get("quantized_rotation"),
     )
 
     f_cdf_ok = (
@@ -1078,6 +1301,22 @@ def compare_encoder_snapshot_vs_decoded_model(
         "predicted_rotation_max_abs_diff": max_rot_diff,
         "rendered_image_max_abs_diff": max_img_diff,
         "rendered_image_mean_mae": mean_img_mae_acc / float(max(1, len(views))),
+        **(
+            {
+                "rotation_symbols_exact": bool(
+                    torch.equal(enc_out["rotation_symbols"], dec_out["rotation_symbols"])
+                ),
+                "rotation_int_cdf_exact": bool(
+                    enc_out["rotation_stats"].int_cdf_hashes
+                    == dec_out["rotation_decode_stats"].int_cdf_hashes
+                ),
+                "quantized_rotation": _tensor_diff_summary(
+                    enc_out["quantized_rotation"], dec_out["quantized_rotation"]
+                ),
+            }
+            if dec_model.use_explicit_rotation
+            else {}
+        ),
     }
 
 
