@@ -155,7 +155,7 @@ python scripts/run_mipnerf360_geometry_gs.py \
   --output-root experiments/geometry_gs_mipnerf360
 ```
 
-Outputs `geometry_gs_mipnerf360_summary.json` and `geometry_gs_mipnerf360_table.csv` under `--output-root`.
+Outputs `geometry_gs_mipnerf360_summary.json`, `geometry_gs_mipnerf360_table.csv`, and per-scene iteration curves `training_curves/<scene>_training_curve.csv` (recording `iteration`, `stage`, losses, `train_psnr`, `test_psnr`, `num_gaussians`, and `total_train_time_sec`) under `--output-root`.
 
 ### 4.3 Single-Scene Training & Evaluation
 
@@ -222,7 +222,9 @@ External entry points are unified under **Geometry-GS** while preserving all his
 
 All metrics below are measured with the exact in-memory bitstream + `float16` hard-quantized evaluator (`scripts/eval_geometry_gs.py` / `scripts/eval_smol_nozip.py`) on a single NVIDIA RTX 4090 D (`seed=0`, 35,000 steps).
 
-### 7.1 Geometry-GS Progressive Gains (3-Scene Core Benchmark: `kitchen`, `room`, `bicycle`)
+### 7.1 Geometry-GS End-to-End & Progressive Results (3-Scene Core Benchmark: `kitchen`, `room`, `bicycle`)
+
+Official archived summary for the unified 5-innovation release preset (`geometry_base`, end-to-end 0→35k): [`results/geometry_gs_mipnerf360/core3_geometry_base_table.csv`](results/geometry_gs_mipnerf360/core3_geometry_base_table.csv) and [`results/geometry_gs_mipnerf360/core3_geometry_base_summary.json`](results/geometry_gs_mipnerf360/core3_geometry_base_summary.json).
 
 | Configuration | Scene | Gaussians `N` | Size (MB) | `bps` | PSNR (`f32`) | SSIM (`f32`) | Inria-LPIPS (`norm=F`) | FPS |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -236,14 +238,18 @@ All metrics below are measured with the exact in-memory bitstream + `float16` ha
 | | **3-Scene Mean** | **428,467** | **4.388** (`-8.8%`) | **81.56** | **29.5307** (`+0.045`) | **0.8672** | **0.2071** | **141.93** (`+57.4%`) |
 | **+ Innovation 4** (`2-Component GMM`, `lq=2e-3`) | `kitchen` | 347,752 | 3.432 (`-3.2%`) | 78.96 | 31.2623 | 0.9215 | 0.1422 | 114.69 |
 | | `room` | 264,000 | 2.522 (`-4.9%`) | 76.42 | 32.0805 | 0.9187 | 0.2293 | 154.63 |
-| **+ Innovation 5** (Unified CUDA $D_{L1}$ Pruning `9e-8` + Rate Realloc `lq=5e-4`, 1-GMM) | `kitchen`* | 254,254 | 3.171 | 99.78 | 31.3071 | 0.9180 | 0.1512 | 113.04 |
+| **1-GMM Ablation** (`d_l1_abs=9e-8` + `lq=5e-4`, 1-GMM) | `kitchen`* | 254,254 | 3.171 | 99.78 | 31.3071 | 0.9180 | 0.1512 | 113.04 |
 | | `room` | 175,333 | 2.269 | 103.53 | 31.9336 | 0.9129 | 0.2465 | 147.62 |
 | | `bicycle` | 392,454 | 5.013 | 102.18 | 25.1284 | 0.7333 | 0.2977 | 152.75 |
 | | **3-Scene Mean** | **274,014** | **3.484** (`-27.6%`) | **101.83** | **29.4564** (`-0.029`) | **0.8547** | **0.2318** | **137.80** (`+52.8%`) |
-| **Ultra-Compact Point** (`D_L1` Pruning `9e-8`, `lq=2e-3`, 1-GMM) | `kitchen`* | 254,231 | 2.722 (`-27.9%`) | 85.65 | 31.0701 | 0.9153 | 0.1551 | 118.81 |
+| **Geometry-GS (`geometry_base`, All 5 Innovations, 0→35k)** | `kitchen` | 269,204 | **3.325** (`-12.0%`) | 98.81 | **31.3612** (`+0.099`) | 0.9195 | 0.1483 | 109.08 |
+| | `room` | 177,283 | **2.235** (`-20.7%`) | 100.86 | **31.9188** (`-0.058`) | 0.9128 | 0.2456 | 140.18 |
+| | `bicycle` | 383,633 | **4.838** (`-38.2%`) | 100.88 | **25.1032** (`-0.115`) | 0.7329 | 0.2966 | 163.18 |
+| | **3-Scene Mean** | **276,707** (`-40.8%`) | **3.466** (`-27.9%`) | **100.18** | **29.4611** (`-0.025`) | **0.8551** | **0.2302** | **137.48** (`+52.5%`) |
+| **Ultra-Compact Ablation** (`D_L1` Pruning `9e-8`, `lq=2e-3`, 1-GMM) | `kitchen`* | 254,231 | 2.722 (`-27.9%`) | 85.65 | 31.0701 | 0.9153 | 0.1551 | 118.81 |
 | | `room` | 175,336 | 1.948 (`-30.9%`) | 88.87 | 31.8021 | 0.9107 | 0.2505 | 158.15 |
 
-*\*On `kitchen`, the validated Stage 3 run used `d_l1_rel=5e-6`, which equals absolute `D_L1 ≈ 9.15e-8` (essentially identical to the scene-unified `d_l1_abs=9e-8` threshold solidified in `geometry_gs.yaml`). Stage 3 `D_L1` pruning also improved 3-scene average surface geometry: relative ray thickness `rel_sigma` dropped `7.59% -> 6.65% (-12.3%)` and multi-view depth error `mv_err` dropped `1.07% -> 0.93% (-13.7%)`. The unified release preset `geometry_base` combines all 5 innovations (`2-GMM` + `d_l1_abs=9e-8` + `lq=5e-4`).*
+*\*Notes: `Geometry-GS (geometry_base)` trains end-to-end from step 0 to 35,000 with the single scene-unified threshold `d_l1_abs=9e-8`, `2-GMM`, and `lq=5e-4` (`0` non-finite gradient skips across all scenes; 100% bit-exact 2-GMM roundtrip; training wall time `69.4 / 65.5 / 49.0 min` for `kitchen / room / bicycle`). Across the 3-scene average, `geometry_base` cuts bitstream size by **27.9%** (`4.809 -> 3.466 MB`) and increases FPS by **+52.5%** (`90.2 -> 137.5 FPS`) at near-identical PSNR (`-0.025 dB`), while Pareto-dominating the 1-GMM ablation on size, PSNR, SSIM, and LPIPS simultaneously (`-1.65 bps` per splat). On the earlier 1-GMM `kitchen` ablation (`*`), `d_l1_rel=5e-6 ≈ 9.15e-8` was used. Stage 3 `D_L1` pruning also improved 3-scene surface geometry (`rel_sigma`: `7.59% -> 6.65%`, `-12.3%`; `mv_err`: `1.07% -> 0.93%`, `-13.7%`).*
 
 ### 7.2 Reproduced Smol-GS v3 Baseline (All 9 Mip-NeRF 360 Scenes)
 
@@ -316,6 +322,7 @@ Geometry-GS/
 │   ├── eval_smol_nozip.py               # Core evaluator implementation (compatibility alias)
 │   └── legacy_verify/                   # Archived manual step-by-step verification scripts
 ├── results/
+│   ├── geometry_gs_mipnerf360/          # Verified Geometry-GS core-3 (geometry_base) tables
 │   └── smol_gs_mipnerf360/              # Official 9-scene Smol-GS v3 baseline tables
 ├── tests/                               # Clean unit & integration test suite (test_*.py)
 ├── docs/

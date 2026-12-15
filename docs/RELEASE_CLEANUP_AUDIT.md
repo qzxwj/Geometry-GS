@@ -87,4 +87,6 @@ Per hard constraints (zero parameter changes, zero metric drift, preserve Smol-G
 3. `b459404` — `chore: remove verified-unused HAC++ template leftovers and superseded zip runner`
 4. `375b6aa` — `chore: organize legacy step docs, handoffs, plans, and verify scripts into archive dirs`
 5. `063f937` — `feat: add unified Geometry-GS RD config, representation alias, and release entry scripts`
-6. *(Final docs commit)* — `docs: rewrite README.md for Geometry-GS release with Smol-GS baseline provenance`
+6. `af75fd9` — `docs: rewrite README.md for Geometry-GS release with Smol-GS baseline provenance`
+7. `e5c9cf7` / `253561d` — `feat/chore: export per-scene training_curve.csv with total_train_time_sec`
+8. *(Final results commit)* — `docs: record verified end-to-end geometry_base 3-scene results in README and results/`
