@@ -32,6 +32,11 @@ from utils.smol_canonicalization import (
     SUPPORTED_ROTATION_CANON_MODES,
     canonicalize_model_scales_and_rotations,
 )
+from utils.smol_adaptive_erank import (
+    AdaptiveErankStructureCache,
+    SmolAdaptiveErankConfig,
+    compute_adaptive_erank_loss,
+)
 from utils.smol_depth_compactness import (
     SmolDepthCompactnessConfig,
     compute_ray_depth_compactness_loss,
@@ -681,6 +686,9 @@ class SmolTrainerConfig:
     depth_compact: SmolDepthCompactnessConfig = field(
         default_factory=SmolDepthCompactnessConfig
     )
+    adaptive_erank: SmolAdaptiveErankConfig = field(
+        default_factory=SmolAdaptiveErankConfig
+    )
     stage3_d1_prune: SmolStage3D1PruningConfig = field(
         default_factory=SmolStage3D1PruningConfig
     )
@@ -790,6 +798,7 @@ class SmolStageTrainer:
         self.bg_color = torch.tensor(
             self.config.bg_color, dtype=torch.float32, device=model.device
         )
+        self.adaptive_erank_cache = AdaptiveErankStructureCache(self.config.adaptive_erank)
         self.global_step: int = 0
         self.history: List[Dict[str, Any]] = []
 
@@ -964,6 +973,29 @@ class SmolStageTrainer:
                 effective_lambda=eff_depth_lam,
             )
 
+        eff_erank_scale = cfg.adaptive_erank.effective_scale(step_idx)
+        adaptive_erank_info: Optional[Dict[str, Any]] = None
+        if (
+            eff_erank_scale > 0.0
+            and not bool(getattr(self.model, "use_mlp_scaling", True))
+            and int(self.model.num_gaussians) > 0
+        ):
+            self.adaptive_erank_cache.maybe_refresh(
+                model=self.model,
+                cameras=self.train_cameras,
+                pipe=self.pipe,
+                global_step=step_idx,
+                is_stage2=(decision.stage == SmolTrainingStage.DENSIFICATION),
+            )
+            smooth_s, valid_s = self.adaptive_erank_cache.align_to_model(self.model)
+            adaptive_erank_info = compute_adaptive_erank_loss(
+                log_scales=self.model.get_scaling_controller_raw,
+                smooth_score=smooth_s,
+                valid_mask=valid_s,
+                config=cfg.adaptive_erank,
+                schedule_scale=eff_erank_scale,
+            )
+
         if (
             decision.enable_opacity_reg
             and effective_opa_cfg.detach_shared_mlps
@@ -984,6 +1016,8 @@ class SmolStageTrainer:
             recon_plus_depth = loss_dict["recon_loss"]
             if depth_compact_info is not None:
                 recon_plus_depth = recon_plus_depth + depth_compact_info["weighted_depth_var_loss"]
+            if adaptive_erank_info is not None:
+                recon_plus_depth = recon_plus_depth + adaptive_erank_info["weighted_loss"]
             recon_plus_depth.backward()
 
             octree_code = render_pkg.get("octree_code", None)
@@ -1056,6 +1090,8 @@ class SmolStageTrainer:
 
             if depth_compact_info is not None:
                 total_loss = total_loss + depth_compact_info["weighted_depth_var_loss"]
+            if adaptive_erank_info is not None:
+                total_loss = total_loss + adaptive_erank_info["weighted_loss"]
 
             # Smooth soft ordering regularizer on direct (log s1, log s2, log s3), restricted to
             # currently visible Gaussians so dL_order always co-acts with dL_render (allowing MLP_r
@@ -1263,6 +1299,31 @@ class SmolStageTrainer:
                     if depth_compact_info is not None
                     else None
                 ),
+                "erank_par_loss": (
+                    float(adaptive_erank_info["loss_par"].detach().item())
+                    if adaptive_erank_info is not None
+                    else None
+                ),
+                "erank_perp_loss": (
+                    float(adaptive_erank_info["loss_perp"].detach().item())
+                    if adaptive_erank_info is not None
+                    else None
+                ),
+                "weighted_adaptive_erank_loss": (
+                    float(adaptive_erank_info["weighted_loss"].detach().item())
+                    if adaptive_erank_info is not None
+                    else None
+                ),
+                "mean_erank_par": (
+                    float(adaptive_erank_info["mean_erank_par"])
+                    if adaptive_erank_info is not None
+                    else None
+                ),
+                "mean_erank_perp": (
+                    float(adaptive_erank_info["mean_erank_perp"])
+                    if adaptive_erank_info is not None
+                    else None
+                ),
             }
 
         compression_metrics: Optional[Dict[str, Any]] = None
@@ -1287,7 +1348,7 @@ class SmolStageTrainer:
                 "gpu_memory_peak_mb": mem_peak_mb,
             }
 
-        del loss_dict, render_pkg, comp_batch, rate_info, depth_compact_info, total_loss
+        del loss_dict, render_pkg, comp_batch, rate_info, depth_compact_info, adaptive_erank_info, total_loss
 
         # J. Execute ADC densification / pruning events strictly after step & zero_grad.
         completed_step = step_idx + 1
@@ -1458,6 +1519,19 @@ class SmolStageTrainer:
                     did_prune=True,
                     reset_window=True,
                 )
+
+        # Invalidate adaptive erank cache if a major pruning round removed >10% of Gaussians
+        if (
+            cfg.adaptive_erank.enabled
+            and int(adc_event_summary.get("num_pruned", 0)) > 0
+            and int(adc_event_summary.get("num_before", 0)) > 0
+            and (
+                float(adc_event_summary["num_pruned"])
+                / float(adc_event_summary["num_before"])
+            )
+            > 0.10
+        ):
+            self.adaptive_erank_cache.invalidate()
 
         # J2. Optional deferred Sigma-invariant joint scale + rotation canonicalization.
         canonicalization_event: Optional[Dict[str, Any]] = None

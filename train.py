@@ -673,6 +673,90 @@ if __name__ == "__main__":
         help="GT RGB gradient edge-downweighting scale exp(-||grad I||/sigma) (0 disables).",
     )
     parser.add_argument(
+        "--smol_adaptive_erank_lambda_par",
+        type=float,
+        default=0.0,
+        help="Weight for adaptive tangential 2D effective rank regularization (0 disables).",
+    )
+    parser.add_argument(
+        "--smol_adaptive_erank_lambda_perp",
+        type=float,
+        default=0.0,
+        help="Weight for adaptive cross-sectional thickness/cylinder-needle suppression (0 disables).",
+    )
+    parser.add_argument(
+        "--smol_adaptive_erank_tau_par_max",
+        type=float,
+        default=1.80,
+        help="Smooth-surface upper target floor tau_par_max in (1, 2] for tangential 2D erank (default 1.80).",
+    )
+    parser.add_argument(
+        "--smol_adaptive_erank_tau_perp",
+        type=float,
+        default=1.25,
+        help="Flat-disk cross-sectional erank threshold tau_perp in [1, 2) (default 1.25).",
+    )
+    parser.add_argument(
+        "--smol_adaptive_erank_eps",
+        type=float,
+        default=0.01,
+        help="Numerical stability epsilon for adaptive erank log barrier (default 0.01).",
+    )
+    parser.add_argument(
+        "--smol_adaptive_erank_sigma_img",
+        type=float,
+        default=0.08,
+        help="Dimensionless GT 2D structure tensor energy scale sigma_img (default 0.08).",
+    )
+    parser.add_argument(
+        "--smol_adaptive_erank_sigma_depth",
+        type=float,
+        default=0.05,
+        help="Dimensionless projective inverse-depth curvature scale sigma_depth (default 0.05).",
+    )
+    parser.add_argument(
+        "--smol_adaptive_erank_min_vis_views",
+        type=int,
+        default=3,
+        help="Minimum number of observing training views required for multi-view surface observability gate (default 3).",
+    )
+    parser.add_argument(
+        "--smol_adaptive_erank_start_step",
+        type=int,
+        default=15000,
+        help="Global step to enable adaptive erank regularization (default 15000).",
+    )
+    parser.add_argument(
+        "--smol_adaptive_erank_end_step",
+        type=int,
+        default=30000,
+        help="Global step to stop adaptive erank regularization (default 30000; 0 = run to end).",
+    )
+    parser.add_argument(
+        "--smol_adaptive_erank_ramp_steps",
+        type=int,
+        default=500,
+        help="Linear warmup steps for adaptive erank regularization (default 500).",
+    )
+    parser.add_argument(
+        "--smol_adaptive_erank_refresh_interval",
+        type=int,
+        default=500,
+        help="Step interval between multi-view CUDA footprint structure refreshes in Stage 3-4 (default 500).",
+    )
+    parser.add_argument(
+        "--smol_adaptive_erank_stage2_refresh_interval",
+        type=int,
+        default=1000,
+        help="Step interval between multi-view CUDA footprint refreshes in Stage 2 (default 1000).",
+    )
+    parser.add_argument(
+        "--smol_adaptive_erank_num_views",
+        type=int,
+        default=24,
+        help="Number of evenly spaced training views per CUDA footprint structure refresh (default 24).",
+    )
+    parser.add_argument(
         "--smol_grad_clip_norm",
         type=float,
         default=0.0,

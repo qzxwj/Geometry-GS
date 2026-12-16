@@ -33,6 +33,7 @@ from utils.smol_adc import (
     SmolPruningConfig,
     resolve_invisible_steps_threshold,
 )
+from utils.smol_adaptive_erank import SmolAdaptiveErankConfig
 from utils.smol_depth_compactness import SmolDepthCompactnessConfig
 from utils.smol_stage3_pruning import SmolStage3D1PruningConfig
 from utils.smol_scheduler import (
@@ -229,6 +230,11 @@ def _json_ready_log(
         "depth_var_loss": losses.get("depth_var_loss"),
         "weighted_depth_var_loss": losses.get("weighted_depth_var_loss"),
         "depth_rel_sigma_p50": losses.get("depth_rel_sigma_p50"),
+        "erank_par_loss": losses.get("erank_par_loss"),
+        "erank_perp_loss": losses.get("erank_perp_loss"),
+        "weighted_adaptive_erank_loss": losses.get("weighted_adaptive_erank_loss"),
+        "mean_erank_par": losses.get("mean_erank_par"),
+        "mean_erank_perp": losses.get("mean_erank_perp"),
         "train_psnr": losses.get("train_psnr"),
         "test_psnr": test_psnr,
         "learning_rate_xyz": float(entry["learning_rates"]["xyz"]),
@@ -405,6 +411,7 @@ def _trainer_config(
     opacity_reg_penalty: str = "l1",
     opacity_reg_cap_tau: float = 0.20,
     depth_compact_config: Optional[SmolDepthCompactnessConfig] = None,
+    adaptive_erank_config: Optional[SmolAdaptiveErankConfig] = None,
     stage3_d1_prune_config: Optional[SmolStage3D1PruningConfig] = None,
     grad_clip_norm: float = 0.0,
     mlp_grad_clip_norm: float = 0.0,
@@ -471,6 +478,11 @@ def _trainer_config(
             depth_compact_config
             if depth_compact_config is not None
             else SmolDepthCompactnessConfig()
+        ),
+        adaptive_erank=(
+            adaptive_erank_config
+            if adaptive_erank_config is not None
+            else SmolAdaptiveErankConfig()
         ),
         stage3_d1_prune=(
             stage3_d1_prune_config
@@ -620,6 +632,22 @@ def run_smol_stage_training(
         alpha_min=float(getattr(cli_args, "smol_depth_var_alpha_min", 0.90)),
         edge_sigma=float(getattr(cli_args, "smol_depth_var_edge_sigma", 0.10)),
     )
+    adaptive_erank_config = SmolAdaptiveErankConfig(
+        lambda_par=float(getattr(cli_args, "smol_adaptive_erank_lambda_par", 0.0)),
+        lambda_perp=float(getattr(cli_args, "smol_adaptive_erank_lambda_perp", 0.0)),
+        tau_par_max=float(getattr(cli_args, "smol_adaptive_erank_tau_par_max", 1.80)),
+        tau_perp=float(getattr(cli_args, "smol_adaptive_erank_tau_perp", 1.25)),
+        eps=float(getattr(cli_args, "smol_adaptive_erank_eps", 0.01)),
+        sigma_img=float(getattr(cli_args, "smol_adaptive_erank_sigma_img", 0.08)),
+        sigma_depth=float(getattr(cli_args, "smol_adaptive_erank_sigma_depth", 0.05)),
+        min_vis_views=int(getattr(cli_args, "smol_adaptive_erank_min_vis_views", 3)),
+        start_step=int(getattr(cli_args, "smol_adaptive_erank_start_step", 15000)),
+        end_step=int(getattr(cli_args, "smol_adaptive_erank_end_step", 30000)),
+        ramp_steps=int(getattr(cli_args, "smol_adaptive_erank_ramp_steps", 500)),
+        refresh_interval=int(getattr(cli_args, "smol_adaptive_erank_refresh_interval", 500)),
+        stage2_refresh_interval=int(getattr(cli_args, "smol_adaptive_erank_stage2_refresh_interval", 1000)),
+        num_refresh_views=int(getattr(cli_args, "smol_adaptive_erank_num_views", 24)),
+    )
     stage3_d1_prune_config = SmolStage3D1PruningConfig(
         mode=str(getattr(cli_args, "smol_stage3_prune_mode", "opacity")),
         threshold=float(getattr(cli_args, "smol_stage3_d1_threshold", 0.0)),
@@ -726,6 +754,7 @@ def run_smol_stage_training(
         opacity_reg_penalty=opacity_reg_penalty,
         opacity_reg_cap_tau=opacity_reg_cap_tau,
         depth_compact_config=depth_compact_config,
+        adaptive_erank_config=adaptive_erank_config,
         stage3_d1_prune_config=stage3_d1_prune_config,
         grad_clip_norm=grad_clip_norm,
         mlp_grad_clip_norm=mlp_grad_clip_norm,
