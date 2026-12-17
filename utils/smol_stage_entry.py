@@ -236,6 +236,8 @@ def _json_ready_log(
         "iter_time_ms": entry.get("iter_time_ms"),
         "gpu_memory_allocated_mb": entry.get("gpu_memory_allocated_mb"),
         "gpu_memory_peak_mb": entry.get("gpu_memory_peak_mb"),
+        "gpu_memory_reserved_mb": entry.get("gpu_memory_reserved_mb"),
+        "gpu_memory_peak_reserved_mb": entry.get("gpu_memory_peak_reserved_mb"),
         "camera_index": int(entry["camera_index"]),
         "adc_triggered": bool(adc["triggered"]),
         "did_densify": bool(adc["did_densify"]),
@@ -247,6 +249,7 @@ def _json_ready_log(
         "skipped_grad_spike": bool(entry.get("skipped_grad_spike", False)),
         "grad_clipped_groups": int(entry.get("grad_clipped_groups", 0)),
         "out_of_bounds_pruned": int(adc.get("prune_stats", {}).get("out_of_bounds_count", 0)),
+        "stage2_d1_prune_event": adc.get("stage2_d1_prune_event"),
         "stage3_d1_prune_event": adc.get("stage3_d1_prune_event"),
         "geometry_cache_version": int(entry["geometry_cache_version"]),
     }
@@ -421,6 +424,11 @@ def _trainer_config(
     scale_order_lambda: float = 0.0,
     scale_order_start_step: int = 500,
     scale_order_ramp_steps: int = 2000,
+    densify_percent_dense: float = 0.01,
+    stage2_d1_start_step: int = 2000,
+    stage2_d1_interval: int = 1500,
+    stage2_d1_stop_step: int = 12500,
+    stage2_d1_prune_config: Optional[SmolStage3D1PruningConfig] = None,
 ) -> SmolTrainerConfig:
     radius = float(scene_radius)
     if not math.isfinite(radius) or radius <= 0.0:
@@ -449,7 +457,9 @@ def _trainer_config(
         densify=SmolDensificationConfig(
             gradient_threshold=float(opt.densify_grad_threshold),
             min_grad_observations=1,
-            max_sampling_scale=2.0 * radius,
+            max_sampling_scale=0.25 * radius,
+            percent_dense=float(densify_percent_dense),
+            scene_extent=radius,
         ),
         prune=SmolPruningConfig(
             opacity_threshold=float(opt.min_opacity),
@@ -476,6 +486,19 @@ def _trainer_config(
             stage3_d1_prune_config
             if stage3_d1_prune_config is not None
             else SmolStage3D1PruningConfig()
+        ),
+        stage2_d1_start_step=int(stage2_d1_start_step),
+        stage2_d1_interval=int(stage2_d1_interval),
+        stage2_d1_stop_step=int(stage2_d1_stop_step),
+        stage2_d1_prune=(
+            stage2_d1_prune_config
+            if stage2_d1_prune_config is not None
+            else SmolStage3D1PruningConfig(
+                mode="d_l1_abs",
+                threshold=2e-8,
+                max_round_prune_frac=0.35,
+                stop_step=int(stage2_d1_stop_step),
+            )
         ),
         use_prefilter=bool(use_prefilter),
         grad_space="viewspace",
@@ -619,12 +642,24 @@ def run_smol_stage_training(
         eps_rel=float(getattr(cli_args, "smol_depth_var_eps_rel", 0.05)),
         alpha_min=float(getattr(cli_args, "smol_depth_var_alpha_min", 0.90)),
         edge_sigma=float(getattr(cli_args, "smol_depth_var_edge_sigma", 0.10)),
+        interval=int(getattr(cli_args, "smol_depth_var_interval", 4)),
     )
     stage3_d1_prune_config = SmolStage3D1PruningConfig(
         mode=str(getattr(cli_args, "smol_stage3_prune_mode", "opacity")),
         threshold=float(getattr(cli_args, "smol_stage3_d1_threshold", 0.0)),
         max_round_prune_frac=float(getattr(cli_args, "smol_stage3_d1_max_round_frac", 0.35)),
         stop_step=int(getattr(cli_args, "smol_stage3_d1_stop_step", 19500)),
+        dead_d_l1_eps=float(getattr(cli_args, "smol_stage3_d1_dead_eps", 1e-10)),
+    )
+    densify_percent_dense = float(getattr(cli_args, "smol_densify_percent_dense", 0.01))
+    stage2_d1_start_step = int(getattr(cli_args, "smol_stage2_d1_start_step", 2000))
+    stage2_d1_interval = int(getattr(cli_args, "smol_stage2_d1_interval", 1500))
+    stage2_d1_stop_step = int(getattr(cli_args, "smol_stage2_d1_stop_step", 12500))
+    stage2_d1_prune_config = SmolStage3D1PruningConfig(
+        mode=("d_l1_abs" if stage2_d1_interval > 0 else "opacity"),
+        threshold=float(getattr(cli_args, "smol_stage2_d1_threshold", 2e-8)),
+        max_round_prune_frac=float(getattr(cli_args, "smol_stage2_d1_max_round_frac", 0.35)),
+        stop_step=int(stage2_d1_stop_step),
         dead_d_l1_eps=float(getattr(cli_args, "smol_stage3_d1_dead_eps", 1e-10)),
     )
     grad_clip_norm = float(getattr(cli_args, "smol_grad_clip_norm", 0.0))
@@ -742,6 +777,11 @@ def run_smol_stage_training(
         scale_order_lambda=scale_order_lambda,
         scale_order_start_step=scale_order_start_step,
         scale_order_ramp_steps=scale_order_ramp_steps,
+        densify_percent_dense=densify_percent_dense,
+        stage2_d1_start_step=stage2_d1_start_step,
+        stage2_d1_interval=stage2_d1_interval,
+        stage2_d1_stop_step=stage2_d1_stop_step,
+        stage2_d1_prune_config=stage2_d1_prune_config,
     )
     assert_smol_target_steps(target_steps, config.schedule)
     enable_full_compression = target_steps > int(config.schedule.compaction_end)
@@ -1054,11 +1094,16 @@ def run_smol_stage_training(
             )
         while trainer.global_step < target_steps:
             next_step = trainer.global_step + 1
-            is_comp_step = trainer.global_step >= int(config.schedule.compaction_end)
             collect_comp = (
-                (not is_comp_step)
-                or (next_step % log_interval == 0)
+                (next_step % log_interval == 0)
                 or (next_step in milestones)
+                or (
+                    stage2_d1_interval > 0
+                    and next_step >= stage2_d1_start_step
+                    and next_step < int(config.schedule.densification_end)
+                    and (stage2_d1_stop_step <= 0 or next_step <= stage2_d1_stop_step)
+                    and ((next_step - stage2_d1_start_step) % stage2_d1_interval == 0)
+                )
                 or (
                     next_step
                     in (
@@ -1121,28 +1166,33 @@ def run_smol_stage_training(
                     float(canon_evt.get("final_opacity_loss", 0.0)),
                     float(canon_evt.get("elapsed_sec", 0.0)),
                 )
-            s3_prune_evt = entry.get("adc_event", {}).get("stage3_d1_prune_event")
-            if isinstance(s3_prune_evt, dict) and s3_prune_evt.get("triggered"):
-                logger.info(
-                    "step %d/%d [STAGE3_D1_PRUNE] mode=%s thr=%.3e N: %d -> %d (-%d: dead=%d, active=%d/%d cap=%s) "
-                    "train_l1=%.5f train_psnr=%.3f kept_score(p10=%.2e,p50=%.2e) scan=%.1fs",
-                    step,
-                    target_steps,
-                    s3_prune_evt.get("mode"),
-                    float(s3_prune_evt.get("threshold", 0.0)),
-                    int(s3_prune_evt.get("num_before", 0)),
-                    int(s3_prune_evt.get("num_after", 0)),
-                    int(s3_prune_evt.get("num_pruned", 0)),
-                    int(s3_prune_evt.get("dead_pruned", 0)),
-                    int(s3_prune_evt.get("active_pruned", 0)),
-                    int(s3_prune_evt.get("active_below_threshold", 0)),
-                    bool(s3_prune_evt.get("cap_hit", False)),
-                    float(s3_prune_evt.get("train_l1", 0.0)),
-                    float(s3_prune_evt.get("train_psnr", 0.0)),
-                    float(s3_prune_evt.get("score_p10_kept", 0.0)),
-                    float(s3_prune_evt.get("score_p50_kept", 0.0)),
-                    float(s3_prune_evt.get("scan_seconds", 0.0)),
-                )
+            for evt_tag, evt_key in (
+                ("STAGE2_D1_PRUNE", "stage2_d1_prune_event"),
+                ("STAGE3_D1_PRUNE", "stage3_d1_prune_event"),
+            ):
+                d1_evt = entry.get("adc_event", {}).get(evt_key)
+                if isinstance(d1_evt, dict) and d1_evt.get("triggered"):
+                    logger.info(
+                        "step %d/%d [%s] mode=%s thr=%.3e N: %d -> %d (-%d: dead=%d, active=%d/%d cap=%s) "
+                        "train_l1=%.5f train_psnr=%.3f kept_score(p10=%.2e,p50=%.2e) scan=%.1fs",
+                        step,
+                        target_steps,
+                        evt_tag,
+                        d1_evt.get("mode"),
+                        float(d1_evt.get("threshold", 0.0)),
+                        int(d1_evt.get("num_before", 0)),
+                        int(d1_evt.get("num_after", 0)),
+                        int(d1_evt.get("num_pruned", 0)),
+                        int(d1_evt.get("dead_pruned", 0)),
+                        int(d1_evt.get("active_pruned", 0)),
+                        int(d1_evt.get("active_below_threshold", 0)),
+                        bool(d1_evt.get("cap_hit", False)),
+                        float(d1_evt.get("train_l1", 0.0)),
+                        float(d1_evt.get("train_psnr", 0.0)),
+                        float(d1_evt.get("score_p10_kept", 0.0)),
+                        float(d1_evt.get("score_p50_kept", 0.0)),
+                        float(d1_evt.get("scan_seconds", 0.0)),
+                    )
             should_log = (
                 "total_loss" in losses
                 and (
@@ -1236,6 +1286,7 @@ def run_smol_stage_training(
             "q_base_scaling": q_base_scaling,
             "q_base_rotation": q_base_rotation,
             "gmm_components": int(gmm_components),
+            "entropy_context_mode": "global_gmm",
             "q_base_s1": q_base_s1,
             "q_base_delta": q_base_delta,
             "use_prefilter": bool(config.use_prefilter),
@@ -1267,6 +1318,16 @@ def run_smol_stage_training(
             "schedule": trainer.config.schedule.to_dict(),
             "elapsed_sec": float(elapsed),
             "peak_gpu_memory_mb": float(torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)),
+            "peak_gpu_memory_reserved_mb": float(torch.cuda.max_memory_reserved() / (1024.0 * 1024.0)),
+            "densify_mode": "3dgs_clone_split",
+            "densify_percent_dense": float(densify_percent_dense),
+            "stage2_d1_start_step": int(stage2_d1_start_step),
+            "stage2_d1_interval": int(stage2_d1_interval),
+            "stage2_d1_stop_step": int(stage2_d1_stop_step),
+            "stage2_d1_threshold": float(stage2_d1_prune_config.threshold) if stage2_d1_interval > 0 else 0.0,
+            "depth_var_lambda": float(depth_compact_config.lambda_depth_var),
+            "depth_var_interval": int(depth_compact_config.interval),
+            "sparse_stage123_log": True,
             "feature_compression_entered": "FEATURE_COMPRESSION" in entered_stages,
             "coordinate_compression_entered": "COORDINATE_COMPRESSION" in entered_stages,
             "geometry_committed": bool(trainer.model.geometry_committed),

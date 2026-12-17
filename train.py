@@ -768,7 +768,7 @@ if __name__ == "__main__":
         type=int,
         choices=[1, 2],
         default=1,
-        help="Number of Gaussian mixture components per channel in MLP_h entropy model (1: single Gaussian baseline; 2: 2-Component GMM across scales, rotations, and features).",
+        help="Number of Gaussian mixture components per channel in global entropy model (default 1: single Gaussian).",
     )
     parser.add_argument(
         "--smol_stage3_prune_mode",
@@ -800,6 +800,48 @@ if __name__ == "__main__":
         type=float,
         default=1e-10,
         help="Unconditional zero-impact D_L1 / W_sum dead-splat threshold in Stage 3 D_L1 pruning.",
+    )
+    parser.add_argument(
+        "--smol_densify_percent_dense",
+        type=float,
+        default=0.01,
+        help="Dimensionless clone/split scale threshold ratio relative to scene_extent.",
+    )
+    parser.add_argument(
+        "--smol_stage2_d1_start_step",
+        type=int,
+        default=2000,
+        help="First completed step for Stage 2 periodic gentle CUDA D_L1 pruning (default 2000).",
+    )
+    parser.add_argument(
+        "--smol_stage2_d1_interval",
+        type=int,
+        default=1500,
+        help="Stage 2 periodic gentle CUDA D_L1 pruning interval (default 1500; 0 disables).",
+    )
+    parser.add_argument(
+        "--smol_stage2_d1_stop_step",
+        type=int,
+        default=12500,
+        help="Last completed step for Stage 2 periodic gentle CUDA D_L1 pruning (default 12500, leaving 2500 steps polish before 15k).",
+    )
+    parser.add_argument(
+        "--smol_stage2_d1_threshold",
+        type=float,
+        default=2e-8,
+        help="Dimensionless d_l1_abs threshold for Stage 2 periodic gentle CUDA D_L1 pruning (default 2e-8).",
+    )
+    parser.add_argument(
+        "--smol_stage2_d1_max_round_frac",
+        type=float,
+        default=0.35,
+        help="Per-round active prune fraction cap for Stage 2 periodic CUDA D_L1 pruning.",
+    )
+    parser.add_argument(
+        "--smol_depth_var_interval",
+        type=int,
+        default=4,
+        help="Step interval for computing ray depth compactness loss (default 4).",
     )
     parser.add_argument(
         "--smol_scale_step_mode",

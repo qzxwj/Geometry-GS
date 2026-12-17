@@ -218,8 +218,6 @@ def validate_final_encoding_snapshot(model: SmolGaussianModel) -> Dict[str, Any]
         raise RuntimeError("Model AABB is None.")
     if not model.has_entropy_context or model.entropy_context is None:
         raise RuntimeError("Model entropy_context is not initialized.")
-    if not model.entropy_context.has_hash_bound:
-        raise RuntimeError("Model entropy_context.hash_bound is missing.")
 
     xyz = model._xyz.detach()
     feat = model._feature.detach()
@@ -290,10 +288,7 @@ def validate_final_encoding_snapshot(model: SmolGaussianModel) -> Dict[str, Any]
     if morton.ndim != 1 or (morton.numel() > 1 and not bool(torch.all(morton[1:] > morton[:-1]).item())):
         raise ValueError("Committed Morton codes must be strictly unique and ascending.")
 
-    bin_weights = model.entropy_context.hash_grid.get_binary_params(flat=True)
-    if not bool(torch.all((bin_weights == -1.0) | (bin_weights == 1.0)).item()):
-        raise ValueError("Binary Hash Grid weights are not strictly in {-1.0, +1.0}.")
-
+    num_binary_hash_params = 0
     for mlp_name in model.active_mlp_names:
         for pname, param in getattr(model.attribute_decoder, mlp_name).named_parameters():
             if not bool(torch.isfinite(param).all().item()):
@@ -309,7 +304,8 @@ def validate_final_encoding_snapshot(model: SmolGaussianModel) -> Dict[str, Any]
         "pos_encoding_mode": str(model.pos_encoding_mode),
         "positional_encoding": str(model.positional_encoding),
         "coord_voxel_center_max_abs": coord_center_max_abs,
-        "num_binary_hash_params": int(bin_weights.numel()),
+        "entropy_context_mode": str(model.entropy_context.context_mode),
+        "num_binary_hash_params": num_binary_hash_params,
         "morton_min": int(morton[0].item()),
         "morton_max": int(morton[-1].item()),
     }
@@ -365,10 +361,10 @@ def export_smol_package(
         geo_dec = decode_geometry_bytes(geometry_bytes, device=device)
         canonical_xyz = geo_dec.quantized_xyz
 
-        # 2. Export Binary Hash Grid (1-bit packed) & MLP weights (MLP_h + 5 rendering MLPs)
+        # 2. Export hash-free global entropy parameters & rendering MLP weights
         _sync_if_cuda(device)
         t_hm0 = time.perf_counter()
-        hash_bytes = export_binary_hash(model.entropy_context.hash_grid, include_bound=True)
+        hash_bytes = b""
         mlp_h_bytes = serialize_mlp_h_weights(model.entropy_context.mlp_h, mlp_dtype=mlp_dtype)
         decoder_mlps_bytes = serialize_decoder_mlps(model.attribute_decoder, mlp_dtype=mlp_dtype)
         _sync_if_cuda(device)
@@ -569,6 +565,7 @@ def export_smol_package(
                 "num_valid_bits": int(geo_dec.num_valid_bits),
             },
             "probability_model_config": {
+                "context_mode": str(ser_ctx.context_mode),
                 "mlp_h": ser_ctx.config.mlp_config.to_dict(),
                 "p_min": float(p_min),
                 "mlp_dtype": str(mlp_dtype),
@@ -605,9 +602,8 @@ def export_smol_package(
                 ),
             },
             "hash_grid_config": {
-                **ser_ctx.config.hash_config.to_dict(),
-                "expected_total_params": int(ser_ctx.config.hash_config.expected_total_params),
-                "hash_bound": ser_ctx.hash_grid.get_hash_bound().to_dict(),
+                "expected_total_params": 0,
+                "hash_bound": None,
             },
             "network_architecture": {
                 "attribute_decoder": restored_decoder_mlps.get_config(),
@@ -800,7 +796,7 @@ def export_smol_package(
             "xyz": canonical_xyz.detach(),
             "octree_code": geo_dec.octree_code.detach(),
             "aabb": geo_dec.aabb,
-            "binary_hash_weights": ser_ctx.hash_grid.get_binary_params(flat=True).detach(),
+            "binary_hash_weights": torch.empty((0,), dtype=torch.float32, device=device),
             "feature_symbols": feature_symbols.detach(),
             "scaling_symbols": scaling_symbols.detach(),
             "quantized_feature": quantized_feature.detach(),
@@ -986,19 +982,10 @@ def decode_smol_package(
     t_ctx0 = time.perf_counter()
     from utils.smol_entropy_model import SmolEntropyContextConfig
 
-    ctx_cfg = SmolEntropyContextConfig(
-        hash_config=SmolEntropyContextConfig.from_dict(
-            {
-                "hash_config": manifest["hash_grid_config"],
-                "mlp_config": manifest["probability_model_config"]["mlp_h"],
-            }
-        ).hash_config,
-        mlp_config=SmolEntropyContextConfig.from_dict(
-            {
-                "hash_config": manifest["hash_grid_config"],
-                "mlp_config": manifest["probability_model_config"]["mlp_h"],
-            }
-        ).mlp_config,
+    ctx_cfg = SmolEntropyContextConfig.from_dict(
+        {
+            "mlp_config": manifest["probability_model_config"]["mlp_h"],
+        }
     )
     ser_ctx, ctx_ser_meta = _build_entropy_context_from_serialized(
         hash_bytes=blobs["hash.smolhash"],
@@ -1115,7 +1102,7 @@ def decode_smol_package(
         "morton_codes": geo_dec.morton_codes,
         "xyz": canonical_xyz,
         "octree_code": geo_dec.octree_code,
-        "binary_hash_weights": ser_ctx.hash_grid.get_binary_params(flat=True),
+        "binary_hash_weights": torch.empty((0,), dtype=torch.float32, device=target_dev),
         "feature_symbols": feature_symbols,
         "scaling_symbols": scaling_symbols,
         "quantized_feature": quantized_feature,
