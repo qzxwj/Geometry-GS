@@ -198,6 +198,8 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
                     context_mode=ec_cfg.context_mode,
                     pos_hidden_dim=ec_cfg.pos_hidden_dim,
                     knn_k=ec_cfg.knn_k,
+                    cross_k=ec_cfg.cross_k,
+                    cross_attn_mode=ec_cfg.cross_attn_mode,
                     morton_window=ec_cfg.morton_window,
                     topology_refresh_interval=ec_cfg.topology_refresh_interval,
                 )
@@ -351,7 +353,7 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
                 ),
             )
 
-        if model.entropy_context.context_mode == "local_pos_geom":
+        if model.entropy_context.uses_geom_cache:
             ec = model.entropy_context
             cache = ec.geom_cache
             if model.geometry_committed:
@@ -359,6 +361,7 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
                     cache is None
                     or (not cache.is_frozen)
                     or cache.num_pts != int(model.num_gaussians)
+                    or cache.pos_feats.device != model.get_xyz.device
                 ):
                     ec.refresh_geometry_cache(
                         xyz=model.get_xyz.detach(),
@@ -373,6 +376,7 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
                 need_refresh = (
                     cache is None
                     or cache.num_pts != int(model.num_gaussians)
+                    or cache.pos_feats.device != model.get_xyz.device
                     or cache.built_step < 0
                     or (int(global_step) - int(cache.built_step)) >= refresh_iv
                 )
@@ -540,14 +544,16 @@ def evaluate_stage4_snapshot(
     was_training = model.entropy_context.training
     model.entropy_context.eval()
     try:
-        if model.entropy_context.context_mode == "local_pos_geom":
+        if model.entropy_context.uses_geom_cache:
             ec = model.entropy_context
             cache = ec.geom_cache
+            cur_step = int(getattr(model, "current_iteration", -1))
             if model.geometry_committed:
                 if (
                     cache is None
                     or (not cache.is_frozen)
                     or cache.num_pts != int(model.num_gaussians)
+                    or cache.pos_feats.device != model.get_xyz.device
                 ):
                     ec.refresh_geometry_cache(
                         xyz=model.get_xyz.detach(),
@@ -555,25 +561,17 @@ def evaluate_stage4_snapshot(
                         morton_codes=model._committed_morton_codes,
                         depth=int(model.octree_depth),
                         freeze=True,
-                        step=int(global_step),
+                        step=cur_step,
                     )
             else:
-                refresh_iv = int(ec.config.topology_refresh_interval)
-                need_refresh = (
-                    cache is None
-                    or cache.num_pts != int(model.num_gaussians)
-                    or cache.built_step < 0
-                    or (int(global_step) - int(cache.built_step)) >= refresh_iv
+                ec.refresh_geometry_cache(
+                    xyz=model.get_xyz.detach(),
+                    aabb=model.aabb,
+                    morton_codes=None,
+                    depth=int(model.octree_depth),
+                    freeze=False,
+                    step=cur_step,
                 )
-                if need_refresh:
-                    ec.refresh_geometry_cache(
-                        xyz=model.get_xyz.detach(),
-                        aabb=model.aabb,
-                        morton_codes=None,
-                        depth=int(model.octree_depth),
-                        freeze=False,
-                        step=int(global_step),
-                    )
 
         batch = prepare_compression_batch(
             model=model,

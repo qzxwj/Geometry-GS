@@ -1,0 +1,480 @@
+"""Unit tests for Phase 2 3-level hierarchical Q-K-V explicit geometric context (hier_qkv_geom)."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+
+import numpy as np
+import torch
+
+from scene.dataset_readers import BasicPointCloud
+from scene.smol_gaussian_model import SmolGaussianModel
+from utils.smol_attribute_codec import (
+    _build_entropy_context_from_serialized,
+    decode_hier_geom_streams,
+    deserialize_mlp_h_weights,
+    encode_hier_geom_streams,
+    serialize_mlp_h_weights,
+)
+from utils.smol_entropy_model import (
+    SmolEntropyContextConfig,
+    SmolEntropyContextModel,
+    SmolHierQKVGeomEntropyParams,
+    SmolProbabilityMLPConfig,
+)
+from utils.smol_geom_context import (
+    DEFAULT_GEOM_CHUNK_SIZE,
+    build_hier_position_geometry_cache,
+    compute_decoded_ellipsoid_features,
+)
+from utils.smol_package_codec import decode_smol_package, export_smol_package
+from utils.smol_quantization import (
+    compute_gaussian_nll_rate_loss,
+    prepare_compression_batch,
+    regularize_rotation_to_v_rp,
+)
+
+
+class TestHierQKVGeomContext(unittest.TestCase):
+    def setUp(self) -> None:
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        torch.manual_seed(2026)
+
+    def _make_cfg(
+        self,
+        pos_hidden_dim: int = 16,
+        cross_k: int = 8,
+        cross_attn_mode: str = "qkv",
+        rotation_dim: int = 3,
+    ) -> SmolEntropyContextConfig:
+        return SmolEntropyContextConfig(
+            mlp_config=SmolProbabilityMLPConfig(
+                feat_dim=8,
+                rotation_dim=rotation_dim,
+                q_base_feature=0.11,
+                q_base_scaling=0.04,
+                q_base_rotation=0.08,
+                gmm_components=1,
+            ),
+            context_mode="hier_qkv_geom",
+            pos_hidden_dim=pos_hidden_dim,
+            knn_k=8,
+            morton_window=32,
+            topology_refresh_interval=500,
+            cross_k=cross_k,
+            cross_attn_mode=cross_attn_mode,
+        )
+
+    def _make_surface_cloud(self, n_pts: int = 4096) -> torch.Tensor:
+        u = torch.rand((n_pts, 2), device=self.device) - 0.5
+        z = 0.05 * torch.sin(4.0 * u[:, 0:1]) + 1e-4 * torch.randn((n_pts, 1), device=self.device)
+        xyz = torch.cat([u, z], dim=-1)
+        xyz[-2] = torch.tensor([-1.0, -1.0, -1.0], device=self.device)
+        xyz[-1] = torch.tensor([1.0, 1.0, 1.0], device=self.device)
+        xyz[10] = xyz[0]
+        return xyz
+
+    def test_3level_partition_and_cross_knn_determinism(self) -> None:
+        xyz = self._make_surface_cloud(4096)
+        c1 = build_hier_position_geometry_cache(xyz, depth=16, k=8, cross_k=12, window_each=32)
+        c2 = build_hier_position_geometry_cache(xyz, depth=16, k=8, cross_k=12, window_each=32)
+
+        self.assertTrue(torch.equal(c1.l0_mask, c2.l0_mask))
+        self.assertTrue(torch.equal(c1.l1_mask, c2.l1_mask))
+        self.assertTrue(torch.equal(c1.l2_mask, c2.l2_mask))
+        self.assertTrue(torch.equal(c1.l1_to_l0.nbr_ref_local_idx, c2.l1_to_l0.nbr_ref_local_idx))
+        self.assertTrue(torch.equal(c1.l2_to_l01.nbr_ref_local_idx, c2.l2_to_l01.nbr_ref_local_idx))
+        self.assertTrue(torch.equal(c1.l2_to_l01.g2_target_align, c2.l2_to_l01.g2_target_align))
+
+        # Strictly mutually exclusive & complete cover
+        cover = c1.l0_mask.to(torch.int32) + c1.l1_mask.to(torch.int32) + c1.l2_mask.to(torch.int32)
+        self.assertTrue(bool((cover == 1).all().item()))
+        self.assertEqual(
+            int(c1.l0_idx.numel() + c1.l1_idx.numel() + c1.l2_idx.numel()),
+            int(xyz.shape[0]),
+        )
+        self.assertGreater(c1.l0_ratio, 0.02)
+        self.assertLess(c1.l0_ratio, 0.25)
+        self.assertGreater(c1.l1_ratio, 0.05)
+        self.assertGreater(c1.l2_ratio, 0.30)
+
+        # Cross-layer indices valid & static pairwise features strictly finite and bounded
+        self.assertEqual(tuple(c1.l1_to_l0.nbr_ref_local_idx.shape), (int(c1.l1_idx.numel()), 12))
+        self.assertEqual(tuple(c1.l2_to_l01.nbr_ref_local_idx.shape), (int(c1.l2_idx.numel()), 12))
+        self.assertLess(int(c1.l1_to_l0.nbr_ref_local_idx.max().item()), int(c1.l0_idx.numel()))
+        self.assertLess(int(c1.l2_to_l01.nbr_ref_local_idx.max().item()), int(c1.l01_idx.numel()))
+        for edge in (c1.l1_to_l0, c1.l2_to_l01):
+            self.assertTrue(bool(torch.isfinite(edge.log_one_plus_d_ratio).all().item()))
+            self.assertGreaterEqual(float(edge.log_one_plus_d_ratio.min().item()), 0.0)
+            self.assertLessEqual(float(edge.g1_rel_dist.abs().max().item()), 1.0 + 1e-6)
+            self.assertGreaterEqual(float(edge.g2_target_align.min().item()), -1e-6)
+            self.assertLessEqual(float(edge.g2_target_align.max().item()), 1.0 + 1e-6)
+            self.assertLessEqual(float(edge.g5_boundary_align.abs().max().item()), 1.0 + 1e-6)
+
+    def test_decoded_ellipsoid_features_o24_invariance(self) -> None:
+        n = 128
+        log_s = torch.randn((n, 3), device=self.device) * 1.2 - 3.5
+        q = torch.randn((n, 4), device=self.device)
+        q = q / torch.linalg.norm(q, dim=-1, keepdim=True).clamp_min(1e-8)
+        bar_ell_d = torch.full((n, 1), -3.0, device=self.device)
+
+        # Original arbitrary ordering
+        v_raw, s_raw = regularize_rotation_to_v_rp(q, log_s, canon_domain="d2")
+        # O24 canonicalized (sorted scales + octant-reduced rotation)
+        v_o24, s_o24 = regularize_rotation_to_v_rp(q, log_s, canon_domain="o24")
+
+        f1, e1, sm1 = compute_decoded_ellipsoid_features(s_raw, v_raw, bar_ell_d)
+        f2, e2, sm2 = compute_decoded_ellipsoid_features(s_o24, v_o24, bar_ell_d)
+
+        self.assertLess(float((f1 - f2).abs().max().item()), 1e-5)
+        self.assertLess(float((e1 - e2).abs().max().item()), 1e-5)
+        self.assertLess(float((sm1 - sm2).abs().max().item()), 1e-5)
+        # trace(E_tilde) == 1
+        tr_e = e2[:, 0] + e2[:, 1] + e2[:, 2]
+        self.assertTrue(bool(torch.allclose(tr_e, torch.ones_like(tr_e), atol=1e-5)))
+
+    def test_param_count_zero_init_and_causal_backward(self) -> None:
+        cfg = self._make_cfg(pos_hidden_dim=16, cross_k=8, cross_attn_mode="qkv", rotation_dim=3)
+        ctx = SmolEntropyContextModel(config=cfg, device=self.device)
+        self.assertEqual(ctx.context_mode, "hier_qkv_geom")
+        self.assertTrue(ctx.is_hierarchical_causal)
+        self.assertTrue(ctx.uses_geom_cache)
+        self.assertFalse(ctx.uses_hash_grid)
+        self.assertIsInstance(ctx.mlp_h, SmolHierQKVGeomEntropyParams)
+
+        # Shared + L0: 17 + 1008 + 880 + 1006 = 2911
+        # Each QKV cross block: 272 + 272 + 384 + 32 + 1 + 272 + 112 + 272 + 32 + 1006 = 2655
+        # Total (Option 3A): 2911 + 2 * 2655 = 8221 params -> 52 + 8221*2 = 16494 B (16.11 KB)
+        summary = ctx.parameter_summary()
+        self.assertEqual(summary["total_params"], 8221)
+        self.assertEqual(summary["mlp_h"]["float16_bytes"], 8221 * 2)
+
+        xyz = self._make_surface_cloud(1024)
+        raw_f = torch.randn((1024, 8), device=self.device, requires_grad=True)
+        raw_s = (torch.randn((1024, 3), device=self.device) * 0.6 - 3.5).detach().requires_grad_(True)
+        raw_r = (torch.randn((1024, 3), device=self.device) * 0.3).detach().requires_grad_(True)
+
+        ep, q_s, _, q_r, _ = ctx.predict_hier_causal(
+            xyz=xyz,
+            raw_scaling=raw_s,
+            raw_rotation=raw_r,
+            mode="train",
+            return_stats=True,
+        )
+        self.assertEqual(tuple(ep.scaling_mean.shape), (1024, 3))
+        self.assertEqual(tuple(ep.rotation_mean.shape), (1024, 3))
+        # Zero-init output heads => steps start at q_base, rotation_mean at 0
+        self.assertTrue(torch.allclose(ep.rotation_mean, torch.zeros_like(ep.rotation_mean), atol=1e-6))
+        self.assertTrue(torch.allclose(ep.feature_step, torch.full_like(ep.feature_step, 0.11), atol=1e-6))
+        self.assertTrue(torch.allclose(ep.scaling_step, torch.full_like(ep.scaling_step, 0.04), atol=1e-6))
+        self.assertTrue(torch.allclose(ep.rotation_step, torch.full_like(ep.rotation_step, 0.08), atol=1e-6))
+        # Initial tau == 1.0
+        self.assertAlmostEqual(float(ep.norm_stats["l1_tau"]), 1.0, places=5)
+        self.assertAlmostEqual(float(ep.norm_stats["l2_tau"]), 1.0, places=5)
+
+        nll = compute_gaussian_nll_rate_loss(
+            feature_values=raw_f,
+            scaling_values=q_s,
+            entropy_params=ep,
+            rotation_values=q_r,
+        )
+        nll["rate_loss"].backward()
+
+        # Verify finite gradients everywhere & immediate non-zero grads on zero-init fc2 heads
+        for name, p in ctx.mlp_h.named_parameters():
+            self.assertIsNotNone(p.grad, f"Missing grad for {name}")
+            self.assertTrue(bool(torch.isfinite(p.grad).all().item()), f"Non-finite grad for {name}")
+        self.assertGreater(float(ctx.mlp_h.mlp_0.fc2.weight.grad.abs().sum().item()), 0.0)
+        self.assertGreater(float(ctx.mlp_h.cross_blocks[0].mlp_head.fc2.weight.grad.abs().sum().item()), 0.0)
+        self.assertGreater(float(ctx.mlp_h.cross_blocks[1].mlp_head.fc2.weight.grad.abs().sum().item()), 0.0)
+        # Verify gradients flow cleanly to raw_s & raw_r (including lower layers via V & Scale Reference)
+        self.assertIsNotNone(raw_s.grad)
+        self.assertIsNotNone(raw_r.grad)
+        self.assertTrue(bool(torch.isfinite(raw_s.grad).all().item()))
+        self.assertTrue(bool(torch.isfinite(raw_r.grad).all().item()))
+
+    def test_smolge03_serialization_and_multichunk_causal_bitexactness(self) -> None:
+        for attn_mode in ("qkv", "fixed_dist"):
+            cfg = self._make_cfg(pos_hidden_dim=16, cross_k=8, cross_attn_mode=attn_mode, rotation_dim=3)
+            ctx = SmolEntropyContextModel(config=cfg, device=self.device)
+            with torch.no_grad():
+                for p in ctx.mlp_h.parameters():
+                    p.normal_(mean=0.0, std=0.12)
+
+            expected_params = ctx.parameter_summary()["total_params"]
+            blob_f16 = serialize_mlp_h_weights(ctx.mlp_h, mlp_dtype="float16")
+            blob_f32 = serialize_mlp_h_weights(ctx.mlp_h, mlp_dtype="float32")
+            self.assertEqual(len(blob_f16), 54 + expected_params * 2)
+            self.assertEqual(len(blob_f32), 54 + expected_params * 4)
+
+            restored, meta = deserialize_mlp_h_weights(blob_f16, device=self.device)
+            self.assertIsInstance(restored, SmolHierQKVGeomEntropyParams)
+            self.assertEqual(meta["context_mode"], "hier_qkv_geom")
+            self.assertEqual(meta["cross_k"], 8)
+            self.assertEqual(meta["cross_attn_mode"], attn_mode)
+            self.assertEqual(meta["mlp_dtype"], "float16")
+
+            # Checkpoint capture_state / restore_state roundtrip
+            state = ctx.capture_state()
+            ctx2 = SmolEntropyContextModel(
+                config=SmolEntropyContextConfig.from_dict(state["config"]),
+                device=self.device,
+            )
+            ctx2.restore_state(state)
+            for (k1, v1), (k2, v2) in zip(ctx.mlp_h.state_dict().items(), ctx2.mlp_h.state_dict().items()):
+                self.assertEqual(k1, k2)
+                self.assertTrue(torch.equal(v1, v2))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA arithmetic codec requires CUDA")
+    def test_cuda_causal_streams_and_package_bitexact_roundtrip(self) -> None:
+        for attn_mode, cross_k in (("qkv", 8), ("fixed_dist", 12)):
+            cfg = self._make_cfg(pos_hidden_dim=16, cross_k=cross_k, cross_attn_mode=attn_mode, rotation_dim=3)
+            n_pts = 1024
+            xyz = self._make_surface_cloud(n_pts)
+            feat = torch.randn((n_pts, 8), device=self.device) * 0.4
+            log_s = torch.randn((n_pts, 3), device=self.device) * 0.6 - 3.5
+            rot = torch.randn((n_pts, 3), device=self.device).clamp(-0.9, 0.9)
+
+            ctx = SmolEntropyContextModel(config=cfg, device=self.device)
+            with torch.no_grad():
+                for p in ctx.mlp_h.parameters():
+                    p.normal_(mean=0.0, std=0.10)
+
+            mlp_h_bytes = serialize_mlp_h_weights(ctx.mlp_h, mlp_dtype="float16")
+            ser_ctx, _ = _build_entropy_context_from_serialized(
+                hash_bytes=b"",
+                mlp_h_bytes=mlp_h_bytes,
+                context_config=cfg,
+                device=self.device,
+            )
+
+            # Test small chunk_size=256 to exercise multi-chunk causal path thoroughly
+            enc = encode_hier_geom_streams(
+                ser_ctx=ser_ctx,
+                canonical_xyz=xyz,
+                raw_log_scaling=log_s,
+                raw_rotation=rot,
+                context_batch_size=256,
+                return_int_cdf_hashes=True,
+            )
+            dec = decode_hier_geom_streams(
+                ser_ctx=ser_ctx,
+                canonical_xyz=xyz,
+                scaling_bytes=enc["scaling_bytes"],
+                rotation_bytes=enc["rotation_bytes"],
+                context_batch_size=256,
+                return_int_cdf_hashes=True,
+            )
+            self.assertTrue(torch.equal(enc["scaling_symbols"], dec["scaling_symbols"]))
+            self.assertTrue(torch.equal(enc["quantized_log_scaling"], dec["quantized_log_scaling"]))
+            self.assertTrue(torch.equal(enc["rotation_symbols"], dec["rotation_symbols"]))
+            self.assertTrue(torch.equal(enc["quantized_rotation"], dec["quantized_rotation"]))
+            self.assertEqual(enc["scaling_stats"].int_cdf_hashes, dec["scaling_decode_stats"].int_cdf_hashes)
+            self.assertEqual(enc["rotation_stats"].int_cdf_hashes, dec["rotation_decode_stats"].int_cdf_hashes)
+            self.assertTrue(torch.equal(enc["entropy_params"].scaling_mean, dec["entropy_params"].scaling_mean))
+            self.assertTrue(torch.equal(enc["entropy_params"].rotation_mean, dec["entropy_params"].rotation_mean))
+
+            # Full Stage 5 SmolGaussianModel prepare_compression_batch + zip export + decode roundtrip
+            model = SmolGaussianModel(
+                feat_dim=8,
+                use_mlp_scaling=False,
+                use_explicit_rotation=True,
+                rotation_param_mode="rodrigues_rp",
+                scale_param_mode="unordered_log",
+                device=self.device,
+            )
+            pcd = BasicPointCloud(
+                points=xyz.detach().cpu().numpy().astype(np.float32),
+                colors=np.random.RandomState(7).rand(n_pts, 3).astype(np.float32),
+                normals=np.zeros((n_pts, 3), dtype=np.float32),
+            )
+            model.create_from_pcd(pcd=pcd, spatial_lr_scale=1.0)
+            with torch.no_grad():
+                model._feature.copy_(feat)
+                model._scaling_controller.copy_(log_s)
+                model._explicit_rotation.copy_(rot)
+            model.training_setup(
+                type(
+                    "Opt",
+                    (),
+                    {
+                        "position_lr_init": 1.6e-4,
+                        "position_lr_final": 1.6e-6,
+                        "position_lr_delay_mult": 0.01,
+                        "position_lr_max_steps": 30000,
+                        "feature_lr": 0.0025,
+                        "scaling_lr": 0.005,
+                        "rotation_lr": 0.001,
+                    },
+                )()
+            )
+            model.attach_entropy_context(config=cfg, init_hash_bound=False, register_in_optimizer=True)
+            with torch.no_grad():
+                model.entropy_context.mlp_h.load_state_dict(ctx.mlp_h.state_dict())
+
+            # Verify prepare_compression_batch in train & eval_hard modes
+            tr_batch = prepare_compression_batch(model=model, mode="train", compute_stats=True)
+            self.assertTrue(bool(torch.isfinite(tr_batch.rate_loss).all().item()))
+            tr_batch.rate_loss.backward()
+            model.optimizer.zero_grad(set_to_none=True)
+
+            model.commit_coordinate_quantization(depth=16, policy="first", freeze_xyz=True)
+            model.recanonicalize_rodrigues_o24(canon_domain="o24")
+            model.entropy_context.refresh_geometry_cache(
+                xyz=model.get_xyz.detach(),
+                aabb=model.aabb,
+                morton_codes=model._committed_morton_codes,
+                depth=16,
+                freeze=True,
+                step=30000,
+            )
+
+            ev_batch = prepare_compression_batch(model=model, mode="eval_hard", compute_stats=True)
+            self.assertTrue(bool(torch.isfinite(ev_batch.rate_loss).all().item()))
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                zip_path = os.path.join(tmpdir, f"hier_qkv_{attn_mode}_k{cross_k}.zip")
+                enc_res = export_smol_package(
+                    model=model,
+                    zip_path=zip_path,
+                    mlp_dtype="float16",
+                    context_batch_size=256,
+                )
+                self.assertEqual(enc_res["manifest"]["files"]["hash.smolhash"]["size_bytes"], 0)
+                self.assertEqual(
+                    enc_res["manifest"]["files"]["mlp_h.pt"]["size_bytes"],
+                    54 + ctx.parameter_summary()["total_params"] * 2,
+                )
+                self.assertEqual(
+                    enc_res["manifest"]["probability_model_config"]["context_mode"],
+                    "hier_qkv_geom",
+                )
+                self.assertEqual(
+                    enc_res["manifest"]["probability_model_config"]["cross_k"],
+                    cross_k,
+                )
+                self.assertEqual(
+                    enc_res["manifest"]["probability_model_config"]["cross_attn_mode"],
+                    attn_mode,
+                )
+
+                dec_res = decode_smol_package(zip_path=zip_path, device=self.device)
+                self.assertTrue(torch.equal(enc_res["feature_symbols"], dec_res["feature_symbols"]))
+                self.assertTrue(torch.equal(enc_res["scaling_symbols"], dec_res["scaling_symbols"]))
+                self.assertTrue(torch.equal(enc_res["rotation_symbols"], dec_res["rotation_symbols"]))
+                self.assertTrue(
+                    torch.equal(enc_res["quantized_log_scaling"], dec_res["quantized_log_scaling"])
+                )
+                self.assertTrue(
+                    torch.equal(enc_res["quantized_rotation"], dec_res["quantized_rotation"])
+                )
+
+    def test_stage5_frozen_geom_cache_reused_without_redundant_rebuilds(self) -> None:
+        from scene.gaussian_model import BasicPointCloud
+        from scene.smol_gaussian_model import SmolGaussianModel
+        from utils.smol_coordinate_compression import (
+            SmolCoordinateCompressionConfig,
+            SmolCoordinateCompressionHooks,
+        )
+
+        for ctx_mode in ("local_pos_geom", "hier_qkv_geom"):
+            torch.manual_seed(101)
+            n_pts = 160
+            xyz = torch.randn(n_pts, 3, device=self.device) * 1.5
+            model = SmolGaussianModel(
+                feat_dim=8,
+                octree_depth=16,
+                use_mlp_scaling=False,
+                use_explicit_rotation=True,
+                rotation_param_mode="rodrigues_rp",
+                scale_param_mode="unordered_log",
+                device=self.device,
+            )
+            pcd = BasicPointCloud(
+                points=xyz.detach().cpu().numpy().astype(np.float32),
+                colors=np.random.RandomState(11).rand(n_pts, 3).astype(np.float32),
+                normals=np.zeros((n_pts, 3), dtype=np.float32),
+            )
+            model.create_from_pcd(pcd=pcd, spatial_lr_scale=1.0)
+            model.training_setup(
+                type(
+                    "Opt",
+                    (),
+                    {
+                        "position_lr_init": 1.6e-4,
+                        "position_lr_final": 1.6e-6,
+                        "position_lr_delay_mult": 0.01,
+                        "position_lr_max_steps": 30000,
+                        "feature_lr": 0.0025,
+                        "scaling_lr": 0.005,
+                        "rotation_lr": 0.001,
+                    },
+                )()
+            )
+
+            cfg = SmolEntropyContextConfig(
+                mlp_config=SmolProbabilityMLPConfig(feat_dim=8, rotation_dim=3, gmm_components=1),
+                context_mode=ctx_mode,
+                pos_hidden_dim=16,
+                cross_k=8,
+                cross_attn_mode="qkv",
+            )
+            hooks = SmolCoordinateCompressionHooks(
+                SmolCoordinateCompressionConfig(entropy_context_config=cfg)
+            )
+            hooks.on_enter_feature_compression(model, global_step=20000)
+
+            ec = model.entropy_context
+            assert ec is not None
+            orig_refresh = ec.refresh_geometry_cache
+            refresh_calls = []
+
+            def _counting_refresh(*args, **kwargs):
+                refresh_calls.append((args, kwargs))
+                return orig_refresh(*args, **kwargs)
+
+            ec.refresh_geometry_cache = _counting_refresh  # type: ignore[method-assign]
+
+            # Stage 4 step builds unfrozen cache once
+            hooks.prepare_feature_compression_step(model, global_step=22000, compute_stats=False)
+            self.assertEqual(len(refresh_calls), 1)
+            self.assertIsNotNone(ec.geom_cache)
+            self.assertFalse(ec.geom_cache.is_frozen)
+
+            # Entering Stage 5 commits geometry and builds frozen cache once
+            info0 = hooks.on_enter_coordinate_compression(model, global_step=30000)
+            self.assertTrue(info0["newly_committed"])
+            self.assertEqual(len(refresh_calls), 2)
+            frozen_cache = ec.geom_cache
+            self.assertIsNotNone(frozen_cache)
+            self.assertTrue(frozen_cache.is_frozen)
+            self.assertIn("frozen_l0_ratio", info0)
+
+            # Subsequent Stage 5 steps call on_enter_coordinate_compression + prepare step repeatedly:
+            # must reuse the frozen cache with ZERO redundant rebuilds.
+            for step in range(30001, 30006):
+                info_i = hooks.on_enter_coordinate_compression(model, global_step=step)
+                self.assertFalse(info_i["newly_committed"])
+                self.assertAlmostEqual(info_i["frozen_l0_ratio"], info0["frozen_l0_ratio"], places=6)
+                hooks.prepare_coordinate_compression_step(model, global_step=step, compute_stats=False)
+                self.assertIs(ec.geom_cache, frozen_cache)
+            self.assertEqual(len(refresh_calls), 2)
+
+            # Simulating Stage 5 checkpoint resume (cache cleared): rebuilds frozen cache exactly once.
+            ec.clear_geometry_cache()
+            info_resume = hooks.on_enter_coordinate_compression(model, global_step=32000)
+            self.assertFalse(info_resume["newly_committed"])
+            self.assertEqual(len(refresh_calls), 3)
+            resumed_cache = ec.geom_cache
+            self.assertIsNotNone(resumed_cache)
+            self.assertTrue(resumed_cache.is_frozen)
+            hooks.on_enter_coordinate_compression(model, global_step=32001)
+            hooks.prepare_coordinate_compression_step(model, global_step=32001, compute_stats=False)
+            self.assertIs(ec.geom_cache, resumed_cache)
+            self.assertEqual(len(refresh_calls), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

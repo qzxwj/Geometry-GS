@@ -128,7 +128,7 @@ class SmolCoordinateCompressionHooks(SmolFeatureCompressionHooks):
             o24_recanon_info: Optional[Dict[str, Any]] = None
             if (
                 model.entropy_context is not None
-                and model.entropy_context.context_mode == "local_pos_geom"
+                and model.entropy_context.uses_geom_cache
                 and model.use_explicit_rotation
                 and model.rotation_param_mode == "rodrigues_rp"
             ):
@@ -164,15 +164,25 @@ class SmolCoordinateCompressionHooks(SmolFeatureCompressionHooks):
                 "metadata": meta,
             }
 
-        if model.entropy_context is not None and model.entropy_context.context_mode == "local_pos_geom":
-            cache = model.entropy_context.refresh_geometry_cache(
-                xyz=model.get_xyz.detach(),
-                aabb=model.aabb,
-                morton_codes=model._committed_morton_codes,
-                depth=int(self.config.octree_depth),
-                freeze=True,
-                step=int(global_step),
+        if model.entropy_context is not None and model.entropy_context.uses_geom_cache:
+            ec = model.entropy_context
+            cache = ec.geom_cache
+            need_frozen_cache = (
+                newly_committed
+                or cache is None
+                or (not cache.is_frozen)
+                or cache.num_pts != int(model.num_gaussians)
+                or cache.pos_feats.device != model.get_xyz.device
             )
+            if need_frozen_cache:
+                cache = ec.refresh_geometry_cache(
+                    xyz=model.get_xyz.detach(),
+                    aabb=model.aabb,
+                    morton_codes=model._committed_morton_codes,
+                    depth=int(self.config.octree_depth),
+                    freeze=True,
+                    step=int(global_step),
+                )
             if cache is not None:
                 info["frozen_l0_ratio"] = float(cache.l0_ratio)
                 info["frozen_log_d_med"] = float(cache.log_d_med)

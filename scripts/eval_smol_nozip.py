@@ -46,7 +46,9 @@ from utils.smol_attribute_codec import (  # noqa: E402
     MAX_ABS_SYMBOL,
     MAX_SYMBOL_SPAN,
     decode_attributes,
+    decode_hier_geom_streams,
     encode_attributes,
+    encode_hier_geom_streams,
     export_binary_hash,
     serialize_mlp_h_weights,
 )
@@ -347,36 +349,57 @@ def evaluate_ckpt_nozip(
         context_config=model.entropy_context.config,
         device=device,
     )
-    ep = ser_ctx.predict_entropy_parameters(
-        xyz=canonical_xyz,
-        mode="encode",
-        detach_coords=True,
-        chunk_size=int(DEFAULT_CONTEXT_BATCH_SIZE),
-        aabb=geo_dec.aabb,
-        morton_codes=geo_dec.morton_codes,
-        return_stats=True,
-    )
-    quantized_log_scaling, scaling_symbols = hard_quantization(
-        raw=model._scaling_controller.detach(),
-        step=ep.scaling_step,
-        max_abs_symbol=MAX_ABS_SYMBOL,
-        check_bounds=True,
-    )
     use_explicit_rotation = bool(model.use_explicit_rotation)
-    quantized_rotation: Optional[torch.Tensor] = None
-    rotation_symbols: Optional[torch.Tensor] = None
-    if use_explicit_rotation:
-        if ep.rotation_step is None or ep.rotation_mean is None or ep.rotation_std is None:
-            raise RuntimeError(
-                "Entropy parameters missing rotation predictions when use_explicit_rotation=True."
-            )
-        assert model._explicit_rotation is not None
-        quantized_rotation, rotation_symbols = hard_quantization(
-            raw=model._explicit_rotation.detach(),
-            step=ep.rotation_step,
+    hier_enc_res: Optional[Dict[str, Any]] = None
+    if ser_ctx.is_hierarchical_causal:
+        raw_rot_in = model._explicit_rotation.detach() if use_explicit_rotation else None
+        hier_enc_res = encode_hier_geom_streams(
+            ser_ctx=ser_ctx,
+            canonical_xyz=canonical_xyz,
+            raw_log_scaling=model._scaling_controller.detach(),
+            raw_rotation=raw_rot_in,
+            aabb=geo_dec.aabb,
+            morton_codes=geo_dec.morton_codes,
+            context_batch_size=int(DEFAULT_CONTEXT_BATCH_SIZE),
+            cuda_chunk_size=int(DEFAULT_CUDA_CHUNK_SIZE),
+            max_cdf_bytes=int(DEFAULT_MAX_CDF_BYTES),
+            return_int_cdf_hashes=False,
+        )
+        ep = hier_enc_res["entropy_params"]
+        quantized_log_scaling = hier_enc_res["quantized_log_scaling"]
+        scaling_symbols = hier_enc_res["scaling_symbols"]
+        quantized_rotation = hier_enc_res["quantized_rotation"]
+        rotation_symbols = hier_enc_res["rotation_symbols"]
+    else:
+        ep = ser_ctx.predict_entropy_parameters(
+            xyz=canonical_xyz,
+            mode="encode",
+            detach_coords=True,
+            chunk_size=int(DEFAULT_CONTEXT_BATCH_SIZE),
+            aabb=geo_dec.aabb,
+            morton_codes=geo_dec.morton_codes,
+            return_stats=True,
+        )
+        quantized_log_scaling, scaling_symbols = hard_quantization(
+            raw=model._scaling_controller.detach(),
+            step=ep.scaling_step,
             max_abs_symbol=MAX_ABS_SYMBOL,
             check_bounds=True,
         )
+        quantized_rotation = None
+        rotation_symbols = None
+        if use_explicit_rotation:
+            if ep.rotation_step is None or ep.rotation_mean is None or ep.rotation_std is None:
+                raise RuntimeError(
+                    "Entropy parameters missing rotation predictions when use_explicit_rotation=True."
+                )
+            assert model._explicit_rotation is not None
+            quantized_rotation, rotation_symbols = hard_quantization(
+                raw=model._explicit_rotation.detach(),
+                step=ep.rotation_step,
+                max_abs_symbol=MAX_ABS_SYMBOL,
+                check_bounds=True,
+            )
     quantized_feature, feature_symbols = hard_quantization(
         raw=model._feature.detach(),
         step=ep.feature_step,
@@ -418,69 +441,32 @@ def evaluate_ckpt_nozip(
         std2=ep.feature_std2,
         weight1=ep.feature_weight1,
     )
-    scaling_bytes, _ = encode_attributes(
-        symbols=scaling_symbols,
-        mean=ep.scaling_mean,
-        std=ep.scaling_std,
-        step=ep.scaling_step,
-        max_cdf_bytes=int(DEFAULT_MAX_CDF_BYTES),
-        max_span=MAX_SYMBOL_SPAN,
-        cuda_chunk_size=int(DEFAULT_CUDA_CHUNK_SIZE),
-        return_int_cdf_hashes=False,
-        mean2=ep.scaling_mean2,
-        std2=ep.scaling_std2,
-        weight1=ep.scaling_weight1,
-    )
-    rotation_bytes: Optional[bytes] = None
-    if use_explicit_rotation:
-        assert rotation_symbols is not None
-        assert ep.rotation_mean is not None and ep.rotation_std is not None and ep.rotation_step is not None
-        rotation_bytes, _ = encode_attributes(
-            symbols=rotation_symbols,
-            mean=ep.rotation_mean,
-            std=ep.rotation_std,
-            step=ep.rotation_step,
-            max_cdf_bytes=int(DEFAULT_MAX_CDF_BYTES),
-            max_span=MAX_SYMBOL_SPAN,
-            cuda_chunk_size=int(DEFAULT_CUDA_CHUNK_SIZE),
-            return_int_cdf_hashes=False,
-            mean2=ep.rotation_mean2,
-            std2=ep.rotation_std2,
-            weight1=ep.rotation_weight1,
-        )
-        dec_rot_syms, dec_quant_rot, _ = decode_attributes(
-            payload=rotation_bytes,
-            mean=ep.rotation_mean,
-            std=ep.rotation_std,
-            step=ep.rotation_step,
-            expected_shape=tuple(rotation_symbols.shape),
+    hier_dec_ep: Optional[Any] = None
+    if hier_enc_res is not None:
+        scaling_bytes = hier_enc_res["scaling_bytes"]
+        rotation_bytes = hier_enc_res["rotation_bytes"]
+        hier_dec_res = decode_hier_geom_streams(
+            ser_ctx=ser_ctx,
+            canonical_xyz=canonical_xyz,
+            scaling_bytes=scaling_bytes,
+            rotation_bytes=rotation_bytes,
+            aabb=geo_dec.aabb,
+            morton_codes=geo_dec.morton_codes,
+            context_batch_size=int(DEFAULT_CONTEXT_BATCH_SIZE),
             max_cdf_bytes=int(DEFAULT_MAX_CDF_BYTES),
             return_int_cdf_hashes=False,
-            mean2=ep.rotation_mean2,
-            std2=ep.rotation_std2,
-            weight1=ep.rotation_weight1,
         )
-        if not bool(torch.equal(dec_rot_syms, rotation_symbols)):
-            raise RuntimeError("Explicit rotation arithmetic decode roundtrip mismatch!")
-        quantized_rotation = dec_quant_rot
-    use_gmm2 = int(ser_ctx.config.mlp_config.gmm_components) > 1
-    verify_all_streams_roundtrip = use_gmm2 or (not ser_ctx.uses_hash_grid)
-    if verify_all_streams_roundtrip:
-        dec_scale_syms, dec_quant_scale, _ = decode_attributes(
-            payload=scaling_bytes,
-            mean=ep.scaling_mean,
-            std=ep.scaling_std,
-            step=ep.scaling_step,
-            expected_shape=tuple(scaling_symbols.shape),
-            max_cdf_bytes=int(DEFAULT_MAX_CDF_BYTES),
-            return_int_cdf_hashes=False,
-            mean2=ep.scaling_mean2,
-            std2=ep.scaling_std2,
-            weight1=ep.scaling_weight1,
-        )
-        if not bool(torch.equal(dec_scale_syms, scaling_symbols)):
-            raise RuntimeError("Scaling arithmetic decode roundtrip mismatch!")
-        quantized_log_scaling = dec_quant_scale
+        hier_dec_ep = hier_dec_res["entropy_params"]
+        if not bool(torch.equal(hier_dec_res["scaling_symbols"], scaling_symbols)):
+            raise RuntimeError("HierQKV scaling causal decode roundtrip mismatch!")
+        if not bool(torch.equal(hier_dec_res["quantized_log_scaling"], quantized_log_scaling)):
+            raise RuntimeError("HierQKV scaling dequantization mismatch!")
+        quantized_log_scaling = hier_dec_res["quantized_log_scaling"]
+        if use_explicit_rotation:
+            assert rotation_symbols is not None and hier_dec_res["rotation_symbols"] is not None
+            if not bool(torch.equal(hier_dec_res["rotation_symbols"], rotation_symbols)):
+                raise RuntimeError("HierQKV rotation causal decode roundtrip mismatch!")
+            quantized_rotation = hier_dec_res["quantized_rotation"]
         dec_feat_syms, dec_quant_feat, _ = decode_attributes(
             payload=feature_bytes,
             mean=ep.feature_mean,
@@ -496,6 +482,87 @@ def evaluate_ckpt_nozip(
         if not bool(torch.equal(dec_feat_syms, feature_symbols)):
             raise RuntimeError("Feature arithmetic decode roundtrip mismatch!")
         quantized_feature = dec_quant_feat
+        use_gmm2 = False
+        verify_all_streams_roundtrip = True
+    else:
+        scaling_bytes, _ = encode_attributes(
+            symbols=scaling_symbols,
+            mean=ep.scaling_mean,
+            std=ep.scaling_std,
+            step=ep.scaling_step,
+            max_cdf_bytes=int(DEFAULT_MAX_CDF_BYTES),
+            max_span=MAX_SYMBOL_SPAN,
+            cuda_chunk_size=int(DEFAULT_CUDA_CHUNK_SIZE),
+            return_int_cdf_hashes=False,
+            mean2=ep.scaling_mean2,
+            std2=ep.scaling_std2,
+            weight1=ep.scaling_weight1,
+        )
+        rotation_bytes = None
+        if use_explicit_rotation:
+            assert rotation_symbols is not None
+            assert ep.rotation_mean is not None and ep.rotation_std is not None and ep.rotation_step is not None
+            rotation_bytes, _ = encode_attributes(
+                symbols=rotation_symbols,
+                mean=ep.rotation_mean,
+                std=ep.rotation_std,
+                step=ep.rotation_step,
+                max_cdf_bytes=int(DEFAULT_MAX_CDF_BYTES),
+                max_span=MAX_SYMBOL_SPAN,
+                cuda_chunk_size=int(DEFAULT_CUDA_CHUNK_SIZE),
+                return_int_cdf_hashes=False,
+                mean2=ep.rotation_mean2,
+                std2=ep.rotation_std2,
+                weight1=ep.rotation_weight1,
+            )
+            dec_rot_syms, dec_quant_rot, _ = decode_attributes(
+                payload=rotation_bytes,
+                mean=ep.rotation_mean,
+                std=ep.rotation_std,
+                step=ep.rotation_step,
+                expected_shape=tuple(rotation_symbols.shape),
+                max_cdf_bytes=int(DEFAULT_MAX_CDF_BYTES),
+                return_int_cdf_hashes=False,
+                mean2=ep.rotation_mean2,
+                std2=ep.rotation_std2,
+                weight1=ep.rotation_weight1,
+            )
+            if not bool(torch.equal(dec_rot_syms, rotation_symbols)):
+                raise RuntimeError("Explicit rotation arithmetic decode roundtrip mismatch!")
+            quantized_rotation = dec_quant_rot
+        use_gmm2 = int(ser_ctx.config.mlp_config.gmm_components) > 1
+        verify_all_streams_roundtrip = use_gmm2 or (not ser_ctx.uses_hash_grid)
+        if verify_all_streams_roundtrip:
+            dec_scale_syms, dec_quant_scale, _ = decode_attributes(
+                payload=scaling_bytes,
+                mean=ep.scaling_mean,
+                std=ep.scaling_std,
+                step=ep.scaling_step,
+                expected_shape=tuple(scaling_symbols.shape),
+                max_cdf_bytes=int(DEFAULT_MAX_CDF_BYTES),
+                return_int_cdf_hashes=False,
+                mean2=ep.scaling_mean2,
+                std2=ep.scaling_std2,
+                weight1=ep.scaling_weight1,
+            )
+            if not bool(torch.equal(dec_scale_syms, scaling_symbols)):
+                raise RuntimeError("Scaling arithmetic decode roundtrip mismatch!")
+            quantized_log_scaling = dec_quant_scale
+            dec_feat_syms, dec_quant_feat, _ = decode_attributes(
+                payload=feature_bytes,
+                mean=ep.feature_mean,
+                std=ep.feature_std,
+                step=ep.feature_step,
+                expected_shape=tuple(feature_symbols.shape),
+                max_cdf_bytes=int(DEFAULT_MAX_CDF_BYTES),
+                return_int_cdf_hashes=False,
+                mean2=ep.feature_mean2,
+                std2=ep.feature_std2,
+                weight1=ep.feature_weight1,
+            )
+            if not bool(torch.equal(dec_feat_syms, feature_symbols)):
+                raise RuntimeError("Feature arithmetic decode roundtrip mismatch!")
+            quantized_feature = dec_quant_feat
     _sync_cuda(device)
     ac_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -675,6 +742,47 @@ def evaluate_ckpt_nozip(
             )
         ):
             raise RuntimeError("LocalPosGeom encode vs decode context prediction mismatch!")
+        entropy_diag["context_encode_decode_bitexact"] = True
+    elif ser_ctx.context_mode == "hier_qkv_geom" and hier_enc_res is not None:
+        hcache = hier_enc_res["geom_cache"]
+        if isinstance(ep.norm_stats, dict):
+            for k_stat, v_stat in ep.norm_stats.items():
+                entropy_diag[k_stat] = v_stat
+        for lvl_name, mask_t in (
+            ("l0", hcache.l0_mask),
+            ("l1", hcache.l1_mask),
+            ("l2", hcache.l2_mask),
+        ):
+            nl = int(mask_t.sum().item())
+            if nl > 0:
+                entropy_diag[f"{lvl_name}_scaling_nll_bps"] = float(nll["bits_s"][mask_t].sum().item() / nl)
+                if f"{lvl_name}_scaling_bytes" in entropy_diag:
+                    entropy_diag[f"{lvl_name}_scaling_actual_bps"] = float(
+                        entropy_diag[f"{lvl_name}_scaling_bytes"] * 8.0 / nl
+                    )
+                if use_explicit_rotation and nll.get("bits_r") is not None:
+                    entropy_diag[f"{lvl_name}_rotation_nll_bps"] = float(nll["bits_r"][mask_t].sum().item() / nl)
+                    if f"{lvl_name}_rotation_bytes" in entropy_diag:
+                        entropy_diag[f"{lvl_name}_rotation_actual_bps"] = float(
+                            entropy_diag[f"{lvl_name}_rotation_bytes"] * 8.0 / nl
+                        )
+        assert hier_dec_ep is not None
+        if not (
+            bool(torch.equal(ep.scaling_mean, hier_dec_ep.scaling_mean))
+            and bool(torch.equal(ep.scaling_std, hier_dec_ep.scaling_std))
+            and bool(torch.equal(ep.scaling_step, hier_dec_ep.scaling_step))
+            and (
+                (not use_explicit_rotation)
+                or (
+                    ep.rotation_mean is not None
+                    and hier_dec_ep.rotation_mean is not None
+                    and bool(torch.equal(ep.rotation_mean, hier_dec_ep.rotation_mean))
+                    and bool(torch.equal(ep.rotation_std, hier_dec_ep.rotation_std))
+                    and bool(torch.equal(ep.rotation_step, hier_dec_ep.rotation_step))
+                )
+            )
+        ):
+            raise RuntimeError("HierQKV encode vs decode context prediction mismatch!")
         entropy_diag["context_encode_decode_bitexact"] = True
     mlp_diag = _inspect_mlp_activations(inf_model) if with_mlp_diag else None
 

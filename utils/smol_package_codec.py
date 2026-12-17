@@ -52,7 +52,9 @@ from utils.smol_attribute_codec import (
     SMOLAC_VERSION,
     _build_entropy_context_from_serialized,
     decode_attributes,
+    decode_hier_geom_streams,
     encode_attributes,
+    encode_hier_geom_streams,
     serialize_mlp_h_weights,
 )
 from utils.smol_entropy_model import EntropyParameters, SmolEntropyContextModel
@@ -383,35 +385,56 @@ def export_smol_package(
         scale_param_mode = validate_scale_param_mode(
             getattr(model, "scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
         )
-        ep: EntropyParameters = ser_ctx.predict_entropy_parameters(
-            xyz=canonical_xyz,
-            mode="encode",
-            detach_coords=True,
-            chunk_size=int(context_batch_size),
-            aabb=geo_dec.aabb,
-            morton_codes=geo_dec.morton_codes,
-        )
-        quantized_log_scaling, scaling_symbols = hard_quantization(
-            raw=model._scaling_controller.detach(),
-            step=ep.scaling_step,
-            max_abs_symbol=MAX_ABS_SYMBOL,
-            check_bounds=True,
-        )
         use_explicit_rotation = bool(getattr(model, "use_explicit_rotation", False))
-        quantized_rotation: Optional[torch.Tensor] = None
-        rotation_symbols: Optional[torch.Tensor] = None
-        if use_explicit_rotation:
-            if ep.rotation_step is None or ep.rotation_mean is None or ep.rotation_std is None:
-                raise RuntimeError(
-                    "Entropy parameters missing rotation predictions when use_explicit_rotation=True."
-                )
-            assert model._explicit_rotation is not None
-            quantized_rotation, rotation_symbols = hard_quantization(
-                raw=model._explicit_rotation.detach(),
-                step=ep.rotation_step,
+        hier_enc_res: Optional[Dict[str, Any]] = None
+        if ser_ctx.is_hierarchical_causal:
+            raw_rot_in = model._explicit_rotation.detach() if use_explicit_rotation else None
+            hier_enc_res = encode_hier_geom_streams(
+                ser_ctx=ser_ctx,
+                canonical_xyz=canonical_xyz,
+                raw_log_scaling=model._scaling_controller.detach(),
+                raw_rotation=raw_rot_in,
+                aabb=geo_dec.aabb,
+                morton_codes=geo_dec.morton_codes,
+                context_batch_size=int(context_batch_size),
+                cuda_chunk_size=int(cuda_chunk_size),
+                max_cdf_bytes=int(max_cdf_bytes),
+                return_int_cdf_hashes=bool(return_int_cdf_hashes),
+            )
+            ep = hier_enc_res["entropy_params"]
+            quantized_log_scaling = hier_enc_res["quantized_log_scaling"]
+            scaling_symbols = hier_enc_res["scaling_symbols"]
+            quantized_rotation = hier_enc_res["quantized_rotation"]
+            rotation_symbols = hier_enc_res["rotation_symbols"]
+        else:
+            ep = ser_ctx.predict_entropy_parameters(
+                xyz=canonical_xyz,
+                mode="encode",
+                detach_coords=True,
+                chunk_size=int(context_batch_size),
+                aabb=geo_dec.aabb,
+                morton_codes=geo_dec.morton_codes,
+            )
+            quantized_log_scaling, scaling_symbols = hard_quantization(
+                raw=model._scaling_controller.detach(),
+                step=ep.scaling_step,
                 max_abs_symbol=MAX_ABS_SYMBOL,
                 check_bounds=True,
             )
+            quantized_rotation = None
+            rotation_symbols = None
+            if use_explicit_rotation:
+                if ep.rotation_step is None or ep.rotation_mean is None or ep.rotation_std is None:
+                    raise RuntimeError(
+                        "Entropy parameters missing rotation predictions when use_explicit_rotation=True."
+                    )
+                assert model._explicit_rotation is not None
+                quantized_rotation, rotation_symbols = hard_quantization(
+                    raw=model._explicit_rotation.detach(),
+                    step=ep.rotation_step,
+                    max_abs_symbol=MAX_ABS_SYMBOL,
+                    check_bounds=True,
+                )
         quantized_feature, feature_symbols = hard_quantization(
             raw=model._feature.detach(),
             step=ep.feature_step,
@@ -469,19 +492,23 @@ def export_smol_package(
 
         _sync_if_cuda(device)
         t_s0 = time.perf_counter()
-        scaling_bytes, scaling_stats = encode_attributes(
-            symbols=scaling_symbols,
-            mean=ep.scaling_mean,
-            std=ep.scaling_std,
-            step=ep.scaling_step,
-            max_cdf_bytes=int(max_cdf_bytes),
-            max_span=MAX_SYMBOL_SPAN,
-            cuda_chunk_size=int(cuda_chunk_size),
-            return_int_cdf_hashes=bool(return_int_cdf_hashes),
-            mean2=ep.scaling_mean2,
-            std2=ep.scaling_std2,
-            weight1=ep.scaling_weight1,
-        )
+        if hier_enc_res is not None:
+            scaling_bytes = hier_enc_res["scaling_bytes"]
+            scaling_stats = hier_enc_res["scaling_stats"]
+        else:
+            scaling_bytes, scaling_stats = encode_attributes(
+                symbols=scaling_symbols,
+                mean=ep.scaling_mean,
+                std=ep.scaling_std,
+                step=ep.scaling_step,
+                max_cdf_bytes=int(max_cdf_bytes),
+                max_span=MAX_SYMBOL_SPAN,
+                cuda_chunk_size=int(cuda_chunk_size),
+                return_int_cdf_hashes=bool(return_int_cdf_hashes),
+                mean2=ep.scaling_mean2,
+                std2=ep.scaling_std2,
+                weight1=ep.scaling_weight1,
+            )
         _sync_if_cuda(device)
         scaling_encode_ms = (time.perf_counter() - t_s0) * 1000.0
 
@@ -489,25 +516,29 @@ def export_smol_package(
         rotation_stats: Optional[Any] = None
         rotation_encode_ms = 0.0
         if use_explicit_rotation:
-            assert rotation_symbols is not None
-            assert ep.rotation_mean is not None and ep.rotation_std is not None and ep.rotation_step is not None
-            _sync_if_cuda(device)
-            t_r0 = time.perf_counter()
-            rotation_bytes, rotation_stats = encode_attributes(
-                symbols=rotation_symbols,
-                mean=ep.rotation_mean,
-                std=ep.rotation_std,
-                step=ep.rotation_step,
-                max_cdf_bytes=int(max_cdf_bytes),
-                max_span=MAX_SYMBOL_SPAN,
-                cuda_chunk_size=int(cuda_chunk_size),
-                return_int_cdf_hashes=bool(return_int_cdf_hashes),
-                mean2=ep.rotation_mean2,
-                std2=ep.rotation_std2,
-                weight1=ep.rotation_weight1,
-            )
-            _sync_if_cuda(device)
-            rotation_encode_ms = (time.perf_counter() - t_r0) * 1000.0
+            if hier_enc_res is not None:
+                rotation_bytes = hier_enc_res["rotation_bytes"]
+                rotation_stats = hier_enc_res["rotation_stats"]
+            else:
+                assert rotation_symbols is not None
+                assert ep.rotation_mean is not None and ep.rotation_std is not None and ep.rotation_step is not None
+                _sync_if_cuda(device)
+                t_r0 = time.perf_counter()
+                rotation_bytes, rotation_stats = encode_attributes(
+                    symbols=rotation_symbols,
+                    mean=ep.rotation_mean,
+                    std=ep.rotation_std,
+                    step=ep.rotation_step,
+                    max_cdf_bytes=int(max_cdf_bytes),
+                    max_span=MAX_SYMBOL_SPAN,
+                    cuda_chunk_size=int(cuda_chunk_size),
+                    return_int_cdf_hashes=bool(return_int_cdf_hashes),
+                    mean2=ep.rotation_mean2,
+                    std2=ep.rotation_std2,
+                    weight1=ep.rotation_weight1,
+                )
+                _sync_if_cuda(device)
+                rotation_encode_ms = (time.perf_counter() - t_r0) * 1000.0
 
         # 5. Build comprehensive versioned manifest.json
         payload_blobs: Dict[str, bytes] = {
@@ -571,6 +602,14 @@ def export_smol_package(
                 "pos_hidden_dim": int(ser_ctx.config.pos_hidden_dim),
                 "knn_k": int(ser_ctx.config.knn_k),
                 "morton_window": int(ser_ctx.config.morton_window),
+                **(
+                    {
+                        "cross_k": int(ser_ctx.config.cross_k),
+                        "cross_attn_mode": str(ser_ctx.config.cross_attn_mode),
+                    }
+                    if ser_ctx.is_hierarchical_causal
+                    else {}
+                ),
                 "mlp_h": ser_ctx.config.mlp_config.to_dict(),
                 "p_min": float(p_min),
                 "mlp_dtype": str(mlp_dtype),
@@ -999,6 +1038,10 @@ def decode_smol_package(
         ctx_cfg_dict["knn_k"] = int(prob_cfg_raw["knn_k"])
     if "morton_window" in prob_cfg_raw:
         ctx_cfg_dict["morton_window"] = int(prob_cfg_raw["morton_window"])
+    if "cross_k" in prob_cfg_raw:
+        ctx_cfg_dict["cross_k"] = int(prob_cfg_raw["cross_k"])
+    if "cross_attn_mode" in prob_cfg_raw:
+        ctx_cfg_dict["cross_attn_mode"] = str(prob_cfg_raw["cross_attn_mode"])
     ctx_cfg = SmolEntropyContextConfig.from_dict(ctx_cfg_dict)
     ser_ctx, ctx_ser_meta = _build_entropy_context_from_serialized(
         hash_bytes=blobs["hash.smolhash"],
@@ -1009,62 +1052,99 @@ def decode_smol_package(
     decoded_scale_mode = validate_scale_param_mode(
         manifest.get("scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
     )
-    ep: EntropyParameters = ser_ctx.predict_entropy_parameters(
-        xyz=canonical_xyz,
-        mode="decode",
-        detach_coords=True,
-        chunk_size=context_batch_size,
-        aabb=geo_dec.aabb,
-        morton_codes=geo_dec.morton_codes,
-    )
-    _sync_if_cuda(target_dev)
-    context_reconstruct_ms = (time.perf_counter() - t_ctx0) * 1000.0
-
-    # Step G & H: Decode scales, optional rotations, and features
-    _sync_if_cuda(target_dev)
-    t_attr0 = time.perf_counter()
-    scaling_symbols, quantized_log_scaling, scaling_decode_stats = decode_attributes(
-        payload=blobs["scales.smolac"],
-        mean=ep.scaling_mean,
-        std=ep.scaling_std,
-        step=ep.scaling_step,
-        expected_shape=(num_pts, scaling_dim),
-        max_cdf_bytes=max_cdf_bytes,
-        return_int_cdf_hashes=bool(return_int_cdf_hashes),
-        mean2=ep.scaling_mean2,
-        std2=ep.scaling_std2,
-        weight1=ep.scaling_weight1,
-    )
-    rotation_symbols: Optional[torch.Tensor] = None
-    quantized_rotation: Optional[torch.Tensor] = None
-    rotation_decode_stats: Optional[Any] = None
-    if rot_dim > 0:
-        if ep.rotation_mean is None or ep.rotation_std is None or ep.rotation_step is None:
-            raise RuntimeError("Decoded entropy context missing rotation predictions for rotations.smolac.")
-        rotation_symbols, quantized_rotation, rotation_decode_stats = decode_attributes(
-            payload=blobs["rotations.smolac"],
-            mean=ep.rotation_mean,
-            std=ep.rotation_std,
-            step=ep.rotation_step,
-            expected_shape=(num_pts, rot_dim),
+    if ser_ctx.is_hierarchical_causal:
+        hier_dec_res = decode_hier_geom_streams(
+            ser_ctx=ser_ctx,
+            canonical_xyz=canonical_xyz,
+            scaling_bytes=blobs["scales.smolac"],
+            rotation_bytes=(blobs["rotations.smolac"] if rot_dim > 0 else None),
+            aabb=geo_dec.aabb,
+            morton_codes=geo_dec.morton_codes,
+            context_batch_size=context_batch_size,
             max_cdf_bytes=max_cdf_bytes,
             return_int_cdf_hashes=bool(return_int_cdf_hashes),
-            mean2=ep.rotation_mean2,
-            std2=ep.rotation_std2,
-            weight1=ep.rotation_weight1,
         )
-    feature_symbols, quantized_feature, feature_decode_stats = decode_attributes(
-        payload=blobs["features.smolac"],
-        mean=ep.feature_mean,
-        std=ep.feature_std,
-        step=ep.feature_step,
-        expected_shape=(num_pts, feat_dim),
-        max_cdf_bytes=max_cdf_bytes,
-        return_int_cdf_hashes=bool(return_int_cdf_hashes),
-        mean2=ep.feature_mean2,
-        std2=ep.feature_std2,
-        weight1=ep.feature_weight1,
-    )
+        ep = hier_dec_res["entropy_params"]
+        _sync_if_cuda(target_dev)
+        context_reconstruct_ms = (time.perf_counter() - t_ctx0) * 1000.0
+
+        _sync_if_cuda(target_dev)
+        t_attr0 = time.perf_counter()
+        scaling_symbols = hier_dec_res["scaling_symbols"]
+        quantized_log_scaling = hier_dec_res["quantized_log_scaling"]
+        scaling_decode_stats = hier_dec_res["scaling_decode_stats"]
+        rotation_symbols = hier_dec_res["rotation_symbols"]
+        quantized_rotation = hier_dec_res["quantized_rotation"]
+        rotation_decode_stats = hier_dec_res["rotation_decode_stats"]
+        feature_symbols, quantized_feature, feature_decode_stats = decode_attributes(
+            payload=blobs["features.smolac"],
+            mean=ep.feature_mean,
+            std=ep.feature_std,
+            step=ep.feature_step,
+            expected_shape=(num_pts, feat_dim),
+            max_cdf_bytes=max_cdf_bytes,
+            return_int_cdf_hashes=bool(return_int_cdf_hashes),
+            mean2=ep.feature_mean2,
+            std2=ep.feature_std2,
+            weight1=ep.feature_weight1,
+        )
+    else:
+        ep = ser_ctx.predict_entropy_parameters(
+            xyz=canonical_xyz,
+            mode="decode",
+            detach_coords=True,
+            chunk_size=context_batch_size,
+            aabb=geo_dec.aabb,
+            morton_codes=geo_dec.morton_codes,
+        )
+        _sync_if_cuda(target_dev)
+        context_reconstruct_ms = (time.perf_counter() - t_ctx0) * 1000.0
+
+        # Step G & H: Decode scales, optional rotations, and features
+        _sync_if_cuda(target_dev)
+        t_attr0 = time.perf_counter()
+        scaling_symbols, quantized_log_scaling, scaling_decode_stats = decode_attributes(
+            payload=blobs["scales.smolac"],
+            mean=ep.scaling_mean,
+            std=ep.scaling_std,
+            step=ep.scaling_step,
+            expected_shape=(num_pts, scaling_dim),
+            max_cdf_bytes=max_cdf_bytes,
+            return_int_cdf_hashes=bool(return_int_cdf_hashes),
+            mean2=ep.scaling_mean2,
+            std2=ep.scaling_std2,
+            weight1=ep.scaling_weight1,
+        )
+        rotation_symbols = None
+        quantized_rotation = None
+        rotation_decode_stats = None
+        if rot_dim > 0:
+            if ep.rotation_mean is None or ep.rotation_std is None or ep.rotation_step is None:
+                raise RuntimeError("Decoded entropy context missing rotation predictions for rotations.smolac.")
+            rotation_symbols, quantized_rotation, rotation_decode_stats = decode_attributes(
+                payload=blobs["rotations.smolac"],
+                mean=ep.rotation_mean,
+                std=ep.rotation_std,
+                step=ep.rotation_step,
+                expected_shape=(num_pts, rot_dim),
+                max_cdf_bytes=max_cdf_bytes,
+                return_int_cdf_hashes=bool(return_int_cdf_hashes),
+                mean2=ep.rotation_mean2,
+                std2=ep.rotation_std2,
+                weight1=ep.rotation_weight1,
+            )
+        feature_symbols, quantized_feature, feature_decode_stats = decode_attributes(
+            payload=blobs["features.smolac"],
+            mean=ep.feature_mean,
+            std=ep.feature_std,
+            step=ep.feature_step,
+            expected_shape=(num_pts, feat_dim),
+            max_cdf_bytes=max_cdf_bytes,
+            return_int_cdf_hashes=bool(return_int_cdf_hashes),
+            mean2=ep.feature_mean2,
+            std2=ep.feature_std2,
+            weight1=ep.feature_weight1,
+        )
     effective_scaling = activate_quantized_scaling_controller(
         quantized_log_scaling,
         check_finite=True,

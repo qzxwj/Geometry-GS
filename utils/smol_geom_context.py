@@ -47,6 +47,14 @@ DEFAULT_OCTREE_T_MIN: int = 2
 DEFAULT_POS_HIDDEN_DIM: int = 16
 DEFAULT_POS_FEAT_DIM: int = 13
 DEFAULT_GEOM_CHUNK_SIZE: int = 16384
+DEFAULT_HIER_L0_T0: int = 24
+DEFAULT_HIER_L0_T_MIN: int = 3
+DEFAULT_HIER_MID_T0: int = 8
+DEFAULT_HIER_MID_T_MIN: int = 1
+DEFAULT_CROSS_K: int = 8
+DEFAULT_DEC_SHAPE_DIM: int = 9
+DEFAULT_PAIR_GEOM_DIM: int = 6
+SUPPORTED_CROSS_ATTN_MODES = ("qkv", "fixed_dist")
 
 
 @dataclass
@@ -514,3 +522,767 @@ class SmolLocalGeomPredictorMLP0(nn.Module):
 
     def forward(self, h_pos: torch.Tensor) -> torch.Tensor:
         return self.fc2(F.relu(self.fc1(h_pos)))
+
+
+@dataclass
+class CrossLayerEdgeCache:
+    """Deterministic static pure-position pairwise features for cross-layer Top-K attention."""
+
+    num_queries: int
+    num_refs: int
+    k: int
+    nbr_ref_local_idx: torch.Tensor  # [M, k] int64 indices into 0..R-1 (ref pool)
+    unit_dir: torch.Tensor  # [M, k, 3] float32 unit vector (x_j - x_i) / d_ij
+    log_one_plus_d_ratio: torch.Tensor  # [M, k] float32 log(1 + d_ij / bar_d_i) >= 0
+    g1_rel_dist: torch.Tensor  # [M, k] float32 tanh(log(max(d_ij, vox) / bar_d_i))
+    g2_target_align: torch.Tensor  # [M, k] float32 u_ij^T C_i u_ij in [0, 1]
+    g5_boundary_align: torch.Tensor  # [M, k] float32 u_ij . u_bar_i in [-1, 1]
+
+
+@dataclass
+class HierPositionGeometryCache:
+    """Deterministic 3-level adaptive octree partition + All->All 13D cache + L1->L0 / L2->L01 cross caches."""
+
+    pos_cache: PositionGeometryCache
+    l0_idx: torch.Tensor  # [N0] int64 ascending canonical indices
+    l1_idx: torch.Tensor  # [N1] int64 ascending canonical indices
+    l2_idx: torch.Tensor  # [N2] int64 ascending canonical indices
+    l01_idx: torch.Tensor  # [N0+N1] int64 = cat([l0_idx, l1_idx])
+    l0_mask: torch.Tensor  # [N] bool
+    l1_mask: torch.Tensor  # [N] bool
+    l2_mask: torch.Tensor  # [N] bool
+    l0_ratio: float
+    l1_ratio: float
+    l2_ratio: float
+    l1_to_l0: CrossLayerEdgeCache
+    l2_to_l01: CrossLayerEdgeCache
+    cross_k: int
+    is_frozen: bool = False
+    built_step: int = -1
+
+    @property
+    def num_pts(self) -> int:
+        return int(self.pos_cache.num_pts)
+
+    @property
+    def pos_feats(self) -> torch.Tensor:
+        return self.pos_cache.pos_feats
+
+    @property
+    def bar_ell_d(self) -> torch.Tensor:
+        return self.pos_cache.bar_ell_d
+
+    @property
+    def log_d_med(self) -> float:
+        return float(self.pos_cache.log_d_med)
+
+    @property
+    def voxel_step(self) -> float:
+        return float(self.pos_cache.voxel_step)
+
+
+@torch.no_grad()
+def partition_octree_3level(
+    canon_morton: torch.Tensor,
+    xyz_hat: torch.Tensor,
+    l0_t0: int = DEFAULT_HIER_L0_T0,
+    l0_t_min: int = DEFAULT_HIER_L0_T_MIN,
+    mid_t0: int = DEFAULT_HIER_MID_T0,
+    mid_t_min: int = DEFAULT_HIER_MID_T_MIN,
+    l_min: int = DEFAULT_OCTREE_L_MIN,
+    l_max: int = DEFAULT_OCTREE_L_MAX,
+    depth: int = DEFAULT_OCTREE_DEPTH,
+) -> Dict[str, Any]:
+    """Deterministic zero-side-info 3-level mutually-exclusive adaptive octree partition.
+
+    - L0 (~10%): coarse representatives (T0=24, t_min=3)
+    - L1 (~25%): mid representatives (T0=8, t_min=1) minus L0
+    - L2 (~65%): remaining points
+    """
+    n = int(canon_morton.shape[0])
+    dev = canon_morton.device
+    if n == 0:
+        empty_b = torch.zeros((0,), dtype=torch.bool, device=dev)
+        empty_i = torch.empty((0,), dtype=torch.int64, device=dev)
+        return {
+            "l0_mask": empty_b,
+            "l1_mask": empty_b,
+            "l2_mask": empty_b,
+            "l0_idx": empty_i,
+            "l1_idx": empty_i,
+            "l2_idx": empty_i,
+            "l01_idx": empty_i,
+            "l0_ratio": 0.0,
+            "l1_ratio": 0.0,
+            "l2_ratio": 0.0,
+        }
+
+    p_l0 = partition_octree_adaptive(
+        canon_morton=canon_morton,
+        xyz_hat=xyz_hat,
+        t0=int(l0_t0),
+        t_min=int(l0_t_min),
+        l_min=int(l_min),
+        l_max=int(l_max),
+        depth=int(depth),
+    )
+    p_mid = partition_octree_adaptive(
+        canon_morton=canon_morton,
+        xyz_hat=xyz_hat,
+        t0=int(mid_t0),
+        t_min=int(mid_t_min),
+        l_min=int(l_min),
+        l_max=int(l_max),
+        depth=int(depth),
+    )
+    l0_mask = p_l0["l0_mask"].clone()
+    if not bool(l0_mask.any().item()):
+        # Tiny synthetic point cloud safeguard: guarantee non-empty L0 pool
+        l0_mask[0] = True
+    mid_mask = p_mid["l0_mask"]
+    l01_mask = l0_mask | mid_mask
+    l1_mask = l01_mask & (~l0_mask)
+    l2_mask = ~l01_mask
+
+    l0_idx = torch.nonzero(l0_mask, as_tuple=False).squeeze(-1)
+    l1_idx = torch.nonzero(l1_mask, as_tuple=False).squeeze(-1)
+    l2_idx = torch.nonzero(l2_mask, as_tuple=False).squeeze(-1)
+    l01_idx = torch.cat([l0_idx, l1_idx], dim=0)
+    return {
+        "l0_mask": l0_mask,
+        "l1_mask": l1_mask,
+        "l2_mask": l2_mask,
+        "l0_idx": l0_idx,
+        "l1_idx": l1_idx,
+        "l2_idx": l2_idx,
+        "l01_idx": l01_idx,
+        "l0_ratio": float(l0_idx.numel()) / float(n),
+        "l1_ratio": float(l1_idx.numel()) / float(n),
+        "l2_ratio": float(l2_idx.numel()) / float(n),
+    }
+
+
+@torch.no_grad()
+def _cross_window_candidates(
+    ref_codes_sorted: torch.Tensor,
+    ref_order: torch.Tensor,
+    query_codes: torch.Tensor,
+    window: int,
+) -> torch.Tensor:
+    """For each query code, gather `window` local indices into ref pool (0..R-1) via searchsorted."""
+    r = int(ref_codes_sorted.shape[0])
+    dev = ref_codes_sorted.device
+    w = min(int(window), r)
+    pos = torch.searchsorted(ref_codes_sorted, query_codes, side="left")
+    half = w // 2
+    start = (pos - half).clamp(min=0, max=max(0, r - w))
+    offsets = torch.arange(w, dtype=torch.int64, device=dev).unsqueeze(0)
+    win_pos = start.unsqueeze(1) + offsets  # [M, w]
+    return ref_order[win_pos]  # [M, w] in 0..R-1
+
+
+@torch.no_grad()
+def retrieve_cross_layer_neighbors_dual_morton(
+    xyz: torch.Tensor,
+    morton_codes: torch.Tensor,
+    q_coords: torch.Tensor,
+    q_idx: torch.Tensor,
+    ref_idx: torch.Tensor,
+    window_each: int = DEFAULT_MORTON_WINDOW,
+    k: int = DEFAULT_CROSS_K,
+    shift_offset: int = SHIFT_OFFSET_16,
+    dist_chunk_size: int = 32768,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Deterministic cross-layer Top-K retrieval (q_idx -> ref_idx) via dual-shifted Morton windows.
+
+    Returns:
+        top_ref_local_idx: [M, k] int64 indices into 0..R-1 (indexing `ref_idx`).
+        top_dist: [M, k] float64 exact physical 3D Euclidean distances.
+    """
+    m = int(q_idx.numel())
+    r = int(ref_idx.numel())
+    dev = xyz.device
+    k_int = int(k)
+    if m == 0 or r == 0:
+        return (
+            torch.empty((m, k_int), dtype=torch.int64, device=dev),
+            torch.empty((m, k_int), dtype=torch.float64, device=dev),
+        )
+
+    eff_window = max(int(window_each), 2 * k_int)
+
+    # Stream 1: original 16-bit Morton order on ref pool
+    ref_m1 = morton_codes[ref_idx]
+    order1 = torch.argsort(ref_m1, stable=True)
+    ref_m1_sorted = ref_m1[order1]
+    cand1 = _cross_window_candidates(ref_m1_sorted, order1, morton_codes[q_idx], window=eff_window)
+
+    # Stream 2: 17-bit shifted Morton order on ref pool
+    q_shift = q_coords.to(torch.int64) + int(shift_offset)
+    m_shift = morton_encode(q_shift, depth=17)
+    ref_m2 = m_shift[ref_idx]
+    order2 = torch.argsort(ref_m2, stable=True)
+    ref_m2_sorted = ref_m2[order2]
+    cand2 = _cross_window_candidates(ref_m2_sorted, order2, m_shift[q_idx], window=eff_window)
+
+    cand_all = torch.cat([cand1, cand2], dim=1)  # [M, 2*W] in 0..R-1
+    xyz_f64 = xyz.to(torch.float64)
+    ref_xyz_f64 = xyz_f64[ref_idx]  # [R, 3]
+    q_xyz_f64 = xyz_f64[q_idx]  # [M, 3]
+
+    top_idx = torch.empty((m, k_int), dtype=torch.int64, device=dev)
+    top_dist = torch.empty((m, k_int), dtype=torch.float64, device=dev)
+    k_avail = min(k_int, r)
+
+    chunk = max(1, int(dist_chunk_size))
+    for s in range(0, m, chunk):
+        e = min(m, s + chunk)
+        c_sub = cand_all[s:e]  # [B, C]
+        c_sorted, _ = torch.sort(c_sub, dim=1)
+        is_dup = torch.zeros_like(c_sorted, dtype=torch.bool)
+        is_dup[:, 1:] = c_sorted[:, 1:] == c_sorted[:, :-1]
+
+        diff = ref_xyz_f64[c_sorted] - q_xyz_f64[s:e].unsqueeze(1)  # [B, C, 3]
+        dist2 = (diff * diff).sum(dim=-1)
+        dist2 = torch.where(is_dup, torch.full_like(dist2, float("inf")), dist2)
+
+        sort_dist2, sort_pos = torch.sort(dist2, dim=1, descending=False, stable=True)
+        chosen_idx = torch.gather(c_sorted, dim=1, index=sort_pos[:, :k_avail])
+        chosen_dist = torch.sqrt(sort_dist2[:, :k_avail].clamp_min(0.0))
+
+        # Guard if deduped candidates < k_avail (only possible on tiny synthetic clouds)
+        bad_slot = ~torch.isfinite(sort_dist2[:, :k_avail])
+        if bool(bad_slot.any().item()):
+            chosen_idx = torch.where(bad_slot, chosen_idx[:, 0:1].expand_as(chosen_idx), chosen_idx)
+            chosen_dist = torch.where(bad_slot, chosen_dist[:, 0:1].expand_as(chosen_dist), chosen_dist)
+
+        if k_avail == k_int:
+            top_idx[s:e] = chosen_idx
+            top_dist[s:e] = chosen_dist
+        else:
+            pad_n = k_int - k_avail
+            top_idx[s:e, :k_avail] = chosen_idx
+            top_idx[s:e, k_avail:] = chosen_idx[:, -1:].expand(-1, pad_n)
+            top_dist[s:e, :k_avail] = chosen_dist
+            top_dist[s:e, k_avail:] = chosen_dist[:, -1:].expand(-1, pad_n)
+
+    return top_idx, top_dist
+
+
+@torch.no_grad()
+def _build_cross_layer_edge_cache(
+    xyz_f64: torch.Tensor,
+    pos_feats: torch.Tensor,
+    bar_ell_d_1d: torch.Tensor,
+    voxel_step: float,
+    morton_codes: torch.Tensor,
+    q_coords: torch.Tensor,
+    q_idx: torch.Tensor,
+    ref_idx: torch.Tensor,
+    cross_k: int,
+    window_each: int,
+) -> CrossLayerEdgeCache:
+    """Build deterministic static pairwise pure-position geometry cache for cross-layer attention."""
+    m = int(q_idx.numel())
+    r = int(ref_idx.numel())
+    k_int = int(cross_k)
+    dev = xyz_f64.device
+    if m == 0 or r == 0:
+        return CrossLayerEdgeCache(
+            num_queries=m,
+            num_refs=r,
+            k=k_int,
+            nbr_ref_local_idx=torch.empty((m, k_int), dtype=torch.int64, device=dev),
+            unit_dir=torch.empty((m, k_int, 3), dtype=torch.float32, device=dev),
+            log_one_plus_d_ratio=torch.empty((m, k_int), dtype=torch.float32, device=dev),
+            g1_rel_dist=torch.empty((m, k_int), dtype=torch.float32, device=dev),
+            g2_target_align=torch.empty((m, k_int), dtype=torch.float32, device=dev),
+            g5_boundary_align=torch.empty((m, k_int), dtype=torch.float32, device=dev),
+        )
+
+    nbr_local, raw_dist = retrieve_cross_layer_neighbors_dual_morton(
+        xyz=xyz_f64,
+        morton_codes=morton_codes,
+        q_coords=q_coords,
+        q_idx=q_idx,
+        ref_idx=ref_idx,
+        window_each=int(window_each),
+        k=k_int,
+    )
+
+    ref_xyz_f64 = xyz_f64[ref_idx]
+    q_xyz_f64 = xyz_f64[q_idx]
+    q_bar_ell = bar_ell_d_1d[q_idx].unsqueeze(1)  # [M, 1] float64
+    q_bar_d = torch.exp(q_bar_ell)  # [M, 1] float64 >= voxel_step
+    q_c6 = pos_feats[q_idx, 0:6].to(torch.float64)  # [M, 6]
+    q_ubar = pos_feats[q_idx, 8:11].to(torch.float64)  # [M, 3]
+
+    unit_dir = torch.empty((m, k_int, 3), dtype=torch.float32, device=dev)
+    log_one_plus_d = torch.empty((m, k_int), dtype=torch.float32, device=dev)
+    g1_rel = torch.empty((m, k_int), dtype=torch.float32, device=dev)
+    g2_align = torch.empty((m, k_int), dtype=torch.float32, device=dev)
+    g5_bound = torch.empty((m, k_int), dtype=torch.float32, device=dev)
+
+    chunk = 32768
+    for s in range(0, m, chunk):
+        e = min(m, s + chunk)
+        rd = raw_dist[s:e]  # [B, k] float64
+        safe_d = rd.clamp_min(float(voxel_step))
+        log_d = torch.log(safe_d)
+        bd = q_bar_d[s:e]
+        be = q_bar_ell[s:e]
+
+        diff = ref_xyz_f64[nbr_local[s:e]] - q_xyz_f64[s:e].unsqueeze(1)  # [B, k, 3]
+        valid = rd > 1e-12
+        u = torch.where(
+            valid.unsqueeze(-1),
+            diff / rd.clamp_min(1e-12).unsqueeze(-1),
+            torch.zeros_like(diff),
+        )  # [B, k, 3] float64
+
+        ux, uy, uz = u[..., 0], u[..., 1], u[..., 2]
+        c_sub = q_c6[s:e]  # [B, 6]
+        c_xx = c_sub[:, 0:1]
+        c_yy = c_sub[:, 1:2]
+        c_zz = c_sub[:, 2:3]
+        c_xy = c_sub[:, 3:4]
+        c_xz = c_sub[:, 4:5]
+        c_yz = c_sub[:, 5:6]
+        u_c_u = (
+            ux * ux * c_xx
+            + uy * uy * c_yy
+            + uz * uz * c_zz
+            + 2.0 * (ux * uy * c_xy + ux * uz * c_xz + uy * uz * c_yz)
+        ).clamp(0.0, 1.0)
+
+        ub = q_ubar[s:e].unsqueeze(1)  # [B, 1, 3]
+        u_dot_ubar = (u * ub).sum(dim=-1).clamp(-1.0, 1.0)
+
+        unit_dir[s:e] = u.to(torch.float32)
+        log_one_plus_d[s:e] = torch.log1p((rd / bd).clamp_min(0.0)).to(torch.float32)
+        g1_rel[s:e] = torch.tanh(log_d - be).to(torch.float32)
+        g2_align[s:e] = u_c_u.to(torch.float32)
+        g5_bound[s:e] = u_dot_ubar.to(torch.float32)
+
+    return CrossLayerEdgeCache(
+        num_queries=m,
+        num_refs=r,
+        k=k_int,
+        nbr_ref_local_idx=nbr_local.contiguous(),
+        unit_dir=unit_dir.contiguous(),
+        log_one_plus_d_ratio=log_one_plus_d.contiguous(),
+        g1_rel_dist=g1_rel.contiguous(),
+        g2_target_align=g2_align.contiguous(),
+        g5_boundary_align=g5_bound.contiguous(),
+    )
+
+
+@torch.no_grad()
+def build_hier_position_geometry_cache(
+    xyz: torch.Tensor,
+    aabb: Optional[SmolAABB] = None,
+    morton_codes: Optional[torch.Tensor] = None,
+    depth: int = DEFAULT_OCTREE_DEPTH,
+    k: int = DEFAULT_KNN_K,
+    cross_k: int = DEFAULT_CROSS_K,
+    window_each: int = DEFAULT_MORTON_WINDOW,
+    is_frozen: bool = False,
+    built_step: int = -1,
+) -> HierPositionGeometryCache:
+    """Build deterministic 3-level adaptive octree + All->All 13D cache + L1->L0 & L2->L01 cross caches."""
+    pos_cache = build_position_geometry_cache(
+        xyz=xyz,
+        aabb=aabb,
+        morton_codes=morton_codes,
+        depth=int(depth),
+        k=int(k),
+        window_each=int(window_each),
+        is_frozen=bool(is_frozen),
+        built_step=int(built_step),
+    )
+    n = int(pos_cache.num_pts)
+    dev = xyz.device
+    ck = int(cross_k)
+    if n == 0:
+        empty_b = torch.zeros((0,), dtype=torch.bool, device=dev)
+        empty_i = torch.empty((0,), dtype=torch.int64, device=dev)
+        empty_edge = CrossLayerEdgeCache(
+            num_queries=0,
+            num_refs=0,
+            k=ck,
+            nbr_ref_local_idx=torch.empty((0, ck), dtype=torch.int64, device=dev),
+            unit_dir=torch.empty((0, ck, 3), dtype=torch.float32, device=dev),
+            log_one_plus_d_ratio=torch.empty((0, ck), dtype=torch.float32, device=dev),
+            g1_rel_dist=torch.empty((0, ck), dtype=torch.float32, device=dev),
+            g2_target_align=torch.empty((0, ck), dtype=torch.float32, device=dev),
+            g5_boundary_align=torch.empty((0, ck), dtype=torch.float32, device=dev),
+        )
+        return HierPositionGeometryCache(
+            pos_cache=pos_cache,
+            l0_idx=empty_i,
+            l1_idx=empty_i,
+            l2_idx=empty_i,
+            l01_idx=empty_i,
+            l0_mask=empty_b,
+            l1_mask=empty_b,
+            l2_mask=empty_b,
+            l0_ratio=0.0,
+            l1_ratio=0.0,
+            l2_ratio=0.0,
+            l1_to_l0=empty_edge,
+            l2_to_l01=empty_edge,
+            cross_k=ck,
+            is_frozen=bool(is_frozen),
+            built_step=int(built_step),
+        )
+
+    xyz_det = xyz.detach().to(device=dev, dtype=torch.float32)
+    xyz_f64 = xyz_det.to(torch.float64)
+    resolved_aabb = aabb if aabb is not None else compute_aabb(xyz_det, depth=int(depth))
+    if morton_codes is not None:
+        m_codes = morton_codes.detach().to(device=dev, dtype=torch.int64)
+        q_coords = morton_decode(m_codes, depth=int(depth)).to(torch.int64)
+        is_sorted = bool((n <= 1) or bool(torch.all(m_codes[1:] >= m_codes[:-1]).item()))
+    else:
+        q_coords = quantize_xyz(
+            xyz_det,
+            aabb=resolved_aabb,
+            depth=int(depth),
+            out_of_bounds="clamp",
+        ).to(torch.int64)
+        m_codes = morton_encode(q_coords, depth=int(depth)).to(torch.int64)
+        is_sorted = bool((n <= 1) or bool(torch.all(m_codes[1:] >= m_codes[:-1]).item()))
+
+    if is_sorted:
+        p3 = partition_octree_3level(canon_morton=m_codes, xyz_hat=xyz_f64, depth=int(depth))
+        l0_mask = p3["l0_mask"]
+        l1_mask = p3["l1_mask"]
+        l2_mask = p3["l2_mask"]
+    else:
+        order_m = torch.argsort(m_codes, stable=True)
+        p3 = partition_octree_3level(
+            canon_morton=m_codes[order_m],
+            xyz_hat=xyz_f64[order_m],
+            depth=int(depth),
+        )
+        l0_mask = torch.zeros((n,), dtype=torch.bool, device=dev)
+        l1_mask = torch.zeros((n,), dtype=torch.bool, device=dev)
+        l2_mask = torch.zeros((n,), dtype=torch.bool, device=dev)
+        l0_mask[order_m] = p3["l0_mask"]
+        l1_mask[order_m] = p3["l1_mask"]
+        l2_mask[order_m] = p3["l2_mask"]
+
+    l0_idx = torch.nonzero(l0_mask, as_tuple=False).squeeze(-1)
+    l1_idx = torch.nonzero(l1_mask, as_tuple=False).squeeze(-1)
+    l2_idx = torch.nonzero(l2_mask, as_tuple=False).squeeze(-1)
+    l01_idx = torch.cat([l0_idx, l1_idx], dim=0)
+
+    bar_ell_d_1d = pos_cache.bar_ell_d.squeeze(-1).to(torch.float64)
+    l1_to_l0 = _build_cross_layer_edge_cache(
+        xyz_f64=xyz_f64,
+        pos_feats=pos_cache.pos_feats,
+        bar_ell_d_1d=bar_ell_d_1d,
+        voxel_step=float(pos_cache.voxel_step),
+        morton_codes=m_codes,
+        q_coords=q_coords,
+        q_idx=l1_idx,
+        ref_idx=l0_idx,
+        cross_k=ck,
+        window_each=int(window_each),
+    )
+    l2_to_l01 = _build_cross_layer_edge_cache(
+        xyz_f64=xyz_f64,
+        pos_feats=pos_cache.pos_feats,
+        bar_ell_d_1d=bar_ell_d_1d,
+        voxel_step=float(pos_cache.voxel_step),
+        morton_codes=m_codes,
+        q_coords=q_coords,
+        q_idx=l2_idx,
+        ref_idx=l01_idx,
+        cross_k=ck,
+        window_each=int(window_each),
+    )
+
+    return HierPositionGeometryCache(
+        pos_cache=pos_cache,
+        l0_idx=l0_idx.contiguous(),
+        l1_idx=l1_idx.contiguous(),
+        l2_idx=l2_idx.contiguous(),
+        l01_idx=l01_idx.contiguous(),
+        l0_mask=l0_mask.contiguous(),
+        l1_mask=l1_mask.contiguous(),
+        l2_mask=l2_mask.contiguous(),
+        l0_ratio=float(l0_idx.numel()) / float(n),
+        l1_ratio=float(l1_idx.numel()) / float(n),
+        l2_ratio=float(l2_idx.numel()) / float(n),
+        l1_to_l0=l1_to_l0,
+        l2_to_l01=l2_to_l01,
+        cross_k=ck,
+        is_frozen=bool(is_frozen),
+        built_step=int(built_step),
+    )
+
+
+def v_rp_to_rotation_matrix(v_rp: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """Convert Classical Rodrigues Parameters [M, 3] to [M, 3, 3] rotation matrix (columns = axes).
+
+    Matches utils.smol_quantization.v_rp_to_quaternion + utils.smol_adc.quaternion_to_rotation_matrix.
+    """
+    if v_rp.shape[0] == 0:
+        return torch.empty((0, 3, 3), dtype=v_rp.dtype, device=v_rp.device)
+    ones = torch.ones((v_rp.shape[0], 1), dtype=v_rp.dtype, device=v_rp.device)
+    raw = torch.cat([ones, v_rp], dim=-1)
+    q = raw / torch.linalg.norm(raw, dim=-1, keepdim=True).clamp_min(float(eps))
+    r, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+    xx, yy, zz = x * x, y * y, z * z
+    xy, xz, yz = x * y, x * z, y * z
+    rx, ry, rz = r * x, r * y, r * z
+    row0 = torch.stack((1.0 - 2.0 * (yy + zz), 2.0 * (xy - rz), 2.0 * (xz + ry)), dim=-1)
+    row1 = torch.stack((2.0 * (xy + rz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - rx)), dim=-1)
+    row2 = torch.stack((2.0 * (xz - ry), 2.0 * (yz + rx), 1.0 - 2.0 * (xx + yy)), dim=-1)
+    return torch.stack((row0, row1, row2), dim=-2)
+
+
+def compute_decoded_ellipsoid_features(
+    log_s: torch.Tensor,
+    v_rp: Optional[torch.Tensor],
+    bar_ell_d: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute O24/D2-invariant 9D decoded ellipsoid features from lower-layer (log_s, v_rp).
+
+    Returns:
+        f_dec:  [R, 9] = [vec_sym(E_tilde) (6D), tanh(sort_desc(log_s) - bar_ell_d) (3D)] in [-1, 1]
+        e_sym6: [R, 6] = [E_xx, E_yy, E_zz, E_xy, E_xz, E_yz] where E_tilde = Sigma / tr(Sigma)
+        s_max:  [R]    = max(log_s, dim=-1)
+    """
+    r = int(log_s.shape[0])
+    dev = log_s.device
+    dtype = log_s.dtype
+    if r == 0:
+        return (
+            torch.empty((0, DEFAULT_DEC_SHAPE_DIM), dtype=dtype, device=dev),
+            torch.empty((0, 6), dtype=dtype, device=dev),
+            torch.empty((0,), dtype=dtype, device=dev),
+        )
+
+    s_sorted, _ = torch.sort(log_s, dim=-1, descending=True)  # [R, 3]
+    s_max = s_sorted[:, 0]  # [R]
+    s_rel3 = torch.tanh(s_sorted - bar_ell_d)  # [R, 3] in (-1, 1)
+
+    if v_rp is not None:
+        rot = v_rp_to_rotation_matrix(v_rp)  # [R, 3, 3]
+        p = torch.softmax(2.0 * log_s, dim=-1)  # [R, 3], strictly invariant to constant shift
+        r_scaled = rot * p.unsqueeze(1)  # [R, 3, 3]
+        e_mat = torch.bmm(r_scaled, rot.transpose(1, 2))  # [R, 3, 3] symmetric trace=1
+        e_sym6 = torch.stack(
+            (
+                e_mat[:, 0, 0],
+                e_mat[:, 1, 1],
+                e_mat[:, 2, 2],
+                e_mat[:, 0, 1],
+                e_mat[:, 0, 2],
+                e_mat[:, 1, 2],
+            ),
+            dim=-1,
+        ).clamp(-1.0, 1.0)
+    else:
+        e_sym6 = torch.zeros((r, 6), dtype=dtype, device=dev)
+        e_sym6[:, 0:3] = 1.0 / 3.0
+
+    f_dec = torch.cat([e_sym6, s_rel3], dim=-1)
+    return f_dec, e_sym6, s_max
+
+
+class SmolDecodedShapeEncoder(nn.Module):
+    """Shared lower-layer decoded ellipsoid encoder: [R, 9] -> 9 -> 2d -> d -> LayerNorm(d)."""
+
+    def __init__(self, in_dim: int = DEFAULT_DEC_SHAPE_DIM, hidden_dim: int = DEFAULT_POS_HIDDEN_DIM) -> None:
+        super().__init__()
+        self.in_dim = int(in_dim)
+        self.hidden_dim = int(hidden_dim)
+        self.mid_dim = 2 * self.hidden_dim
+        self.fc1 = nn.Linear(self.in_dim, self.mid_dim)
+        self.fc2 = nn.Linear(self.mid_dim, self.hidden_dim)
+        self.norm = nn.LayerNorm(self.hidden_dim)
+
+    def forward(self, f_dec: torch.Tensor) -> torch.Tensor:
+        z = F.relu(self.fc1(f_dec))
+        return self.norm(self.fc2(z))
+
+
+class SmolCrossLayerGeomBlock(nn.Module):
+    """Single cross-layer Geometric Cross-Attention (Option K-B + S1 Scale Reference) + 2-layer MLP head.
+
+    Supports `attn_mode='qkv'` (learned Q-K-V with bounded distance prior) and
+    `attn_mode='fixed_dist'` (ablation baseline using fixed bounded weights ~ 1 / (1 + d_ij / bar_d_i)).
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int = DEFAULT_POS_HIDDEN_DIM,
+        pair_dim: int = DEFAULT_PAIR_GEOM_DIM,
+        rotation_dim: int = 3,
+        attn_mode: str = "qkv",
+    ) -> None:
+        super().__init__()
+        if attn_mode not in SUPPORTED_CROSS_ATTN_MODES:
+            raise ValueError(f"Unsupported attn_mode={attn_mode!r}; expected {SUPPORTED_CROSS_ATTN_MODES}.")
+        self.hidden_dim = int(hidden_dim)
+        self.pair_dim = int(pair_dim)
+        self.rotation_dim = int(rotation_dim)
+        self.attn_mode = str(attn_mode)
+
+        if self.attn_mode == "qkv":
+            self.w_q = nn.Linear(self.hidden_dim, self.hidden_dim)
+            self.w_k = nn.Linear(self.hidden_dim, self.hidden_dim)
+            self.mlp_k_g_fc1 = nn.Linear(self.pair_dim, self.hidden_dim)
+            self.mlp_k_g_fc2 = nn.Linear(self.hidden_dim, self.hidden_dim)
+            self.k_norm = nn.LayerNorm(self.hidden_dim)
+            # softplus(raw_tau) initialized to 1.0 -> raw_tau = log(exp(1.0) - 1.0)
+            init_raw_tau = math.log(math.expm1(1.0))
+            self.raw_tau = nn.Parameter(torch.tensor([init_raw_tau], dtype=torch.float32))
+        else:
+            self.w_q = None
+            self.w_k = None
+            self.mlp_k_g_fc1 = None
+            self.mlp_k_g_fc2 = None
+            self.k_norm = None
+            self.raw_tau = None
+
+        self.w_v_dec = nn.Linear(self.hidden_dim, self.hidden_dim)
+        self.w_v_g = nn.Linear(self.pair_dim, self.hidden_dim)
+        self.w_o = nn.Linear(self.hidden_dim, self.hidden_dim)
+        self.c_norm = nn.LayerNorm(self.hidden_dim)
+        self.mlp_head = SmolLocalGeomPredictorMLP0(
+            hidden_dim=self.hidden_dim,
+            rotation_dim=self.rotation_dim,
+        )
+
+    def ordered_tensors(self, prefix: str) -> list:
+        out = []
+        if self.attn_mode == "qkv":
+            assert self.w_q is not None and self.w_k is not None
+            assert self.mlp_k_g_fc1 is not None and self.mlp_k_g_fc2 is not None
+            assert self.k_norm is not None and self.raw_tau is not None
+            out.extend(
+                [
+                    (f"{prefix}.w_q.weight", self.w_q.weight),
+                    (f"{prefix}.w_q.bias", self.w_q.bias),
+                    (f"{prefix}.w_k.weight", self.w_k.weight),
+                    (f"{prefix}.w_k.bias", self.w_k.bias),
+                    (f"{prefix}.mlp_k_g_fc1.weight", self.mlp_k_g_fc1.weight),
+                    (f"{prefix}.mlp_k_g_fc1.bias", self.mlp_k_g_fc1.bias),
+                    (f"{prefix}.mlp_k_g_fc2.weight", self.mlp_k_g_fc2.weight),
+                    (f"{prefix}.mlp_k_g_fc2.bias", self.mlp_k_g_fc2.bias),
+                    (f"{prefix}.k_norm.weight", self.k_norm.weight),
+                    (f"{prefix}.k_norm.bias", self.k_norm.bias),
+                    (f"{prefix}.raw_tau", self.raw_tau),
+                ]
+            )
+        out.extend(
+            [
+                (f"{prefix}.w_v_dec.weight", self.w_v_dec.weight),
+                (f"{prefix}.w_v_dec.bias", self.w_v_dec.bias),
+                (f"{prefix}.w_v_g.weight", self.w_v_g.weight),
+                (f"{prefix}.w_v_g.bias", self.w_v_g.bias),
+                (f"{prefix}.w_o.weight", self.w_o.weight),
+                (f"{prefix}.w_o.bias", self.w_o.bias),
+                (f"{prefix}.c_norm.weight", self.c_norm.weight),
+                (f"{prefix}.c_norm.bias", self.c_norm.bias),
+                (f"{prefix}.mlp_head.fc1.weight", self.mlp_head.fc1.weight),
+                (f"{prefix}.mlp_head.fc1.bias", self.mlp_head.fc1.bias),
+                (f"{prefix}.mlp_head.fc2.weight", self.mlp_head.fc2.weight),
+                (f"{prefix}.mlp_head.fc2.bias", self.mlp_head.fc2.bias),
+            ]
+        )
+        return out
+
+    def forward_chunk(
+        self,
+        h_pos_q: torch.Tensor,  # [B, d]
+        q_c6: torch.Tensor,  # [B, 6]
+        q_bar_ell_d: torch.Tensor,  # [B, 1]
+        nbr_idx: torch.Tensor,  # [B, k] into 0..R-1
+        unit_dir: torch.Tensor,  # [B, k, 3]
+        log_one_plus_d: torch.Tensor,  # [B, k]
+        g1_rel_dist: torch.Tensor,  # [B, k]
+        g2_target_align: torch.Tensor,  # [B, k]
+        g5_boundary_align: torch.Tensor,  # [B, k]
+        k_node_all: Optional[torch.Tensor],  # [R, d] pre-projected W_K(h_dec_k) (detached ref)
+        v_node_all: torch.Tensor,  # [R, d] pre-projected W_{V,dec}(h_dec_v) (grad-enabled ref)
+        e_sym6_det_all: torch.Tensor,  # [R, 6] detached E_tilde upper tri
+        s_max_det_all: torch.Tensor,  # [R] detached max(log_s)
+        ref_log_s_all: torch.Tensor,  # [R, 3] grad-enabled lower-layer log_s for Scale Reference
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run one chunk of cross-layer attention -> returns (mlp_out [B, 7|14], s_ref [B, 3], alpha [B, k])."""
+        e_nbr = e_sym6_det_all[nbr_idx]  # [B, k, 6]
+        s_max_nbr = s_max_det_all[nbr_idx]  # [B, k]
+
+        # g3 = u_ij^T E_tilde_j u_ij in [0, 1]
+        ux, uy, uz = unit_dir[..., 0], unit_dir[..., 1], unit_dir[..., 2]
+        g3_nbr_align = (
+            ux * ux * e_nbr[..., 0]
+            + uy * uy * e_nbr[..., 1]
+            + uz * uz * e_nbr[..., 2]
+            + 2.0
+            * (
+                ux * uy * e_nbr[..., 3]
+                + ux * uz * e_nbr[..., 4]
+                + uy * uz * e_nbr[..., 5]
+            )
+        ).clamp(0.0, 1.0)
+
+        # g4 = tr(C_i E_tilde_j) in [0, 1]
+        c_q = q_c6.unsqueeze(1)  # [B, 1, 6]
+        g4_shape_sim = (
+            c_q[..., 0] * e_nbr[..., 0]
+            + c_q[..., 1] * e_nbr[..., 1]
+            + c_q[..., 2] * e_nbr[..., 2]
+            + 2.0
+            * (
+                c_q[..., 3] * e_nbr[..., 3]
+                + c_q[..., 4] * e_nbr[..., 4]
+                + c_q[..., 5] * e_nbr[..., 5]
+            )
+        ).clamp(0.0, 1.0)
+
+        # g6 = tanh(max(s_j) - bar_ell_d_i) in (-1, 1)
+        g6_scale_diff = torch.tanh(s_max_nbr - q_bar_ell_d)
+
+        g_ij = torch.stack(
+            (
+                g1_rel_dist,
+                g2_target_align,
+                g3_nbr_align,
+                g4_shape_sim,
+                g5_boundary_align,
+                g6_scale_diff,
+            ),
+            dim=-1,
+        )  # [B, k, 6]
+
+        if self.attn_mode == "qkv":
+            assert self.w_q is not None and self.mlp_k_g_fc1 is not None and self.mlp_k_g_fc2 is not None
+            assert self.k_norm is not None and self.raw_tau is not None and k_node_all is not None
+            q = self.w_q(h_pos_q)  # [B, d]
+            k_g = self.mlp_k_g_fc2(F.relu(self.mlp_k_g_fc1(g_ij)))  # [B, k, d]
+            k_ij = self.k_norm(k_node_all[nbr_idx] + k_g)  # [B, k, d]
+            tau = F.softplus(self.raw_tau)  # [1] > 0
+            logits = (q.unsqueeze(1) * k_ij).sum(dim=-1) / math.sqrt(float(self.hidden_dim)) - tau * log_one_plus_d
+            alpha = torch.softmax(logits, dim=-1)  # [B, k]
+        else:
+            # Fixed bounded distance weighting: alpha_ij ~ 1 / (1 + d_ij / bar_d_i)
+            alpha = torch.softmax(-log_one_plus_d, dim=-1)  # [B, k]
+
+        # Exact linear factorization: sum_j alpha_ij (W_{V,dec} h_j + W_{V,g} g_ij)
+        #                           = sum_j alpha_ij v_node[j] + W_{V,g}(sum_j alpha_ij g_ij)
+        agg_v_dec = (alpha.unsqueeze(-1) * v_node_all[nbr_idx]).sum(dim=1)  # [B, d]
+        agg_g = (alpha.unsqueeze(-1) * g_ij).sum(dim=1)  # [B, 6]
+        agg_v = agg_v_dec + self.w_v_g(agg_g)  # [B, d]
+
+        c_i = self.c_norm(h_pos_q + self.w_o(agg_v))  # [B, d]
+        mlp_out = self.mlp_head(c_i)  # [B, 7 or 14]
+
+        # Option S1: Shared-weight Scale Reference
+        s_ref = (alpha.unsqueeze(-1) * ref_log_s_all[nbr_idx]).sum(dim=1)  # [B, 3]
+        return mlp_out, s_ref, alpha

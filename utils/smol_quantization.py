@@ -973,76 +973,120 @@ def prepare_compression_batch(
     scale_param_mode = validate_scale_param_mode(
         getattr(model, "scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
     )
-    entropy_params = model.predict_entropy_parameters(
-        xyz=xyz,
-        mode=entropy_mode,
-        detach_coords=detach_coords,
-        chunk_size=chunk_size,
-        return_stats=return_stats,
+    is_hier_causal = (
+        getattr(model, "entropy_context", None) is not None
+        and bool(getattr(model.entropy_context, "is_hierarchical_causal", False))
     )
-
-    scaling_step = entropy_params.scaling_step
-    has_explicit_rot = bool(getattr(model, "use_explicit_rotation", False)) and (
-        entropy_params.rotation_step is not None
-    )
-    rotation_step = entropy_params.rotation_step if has_explicit_rot else None
-
-    quantized_rotation: Optional[torch.Tensor] = None
-    out_rotation_symbols: Optional[torch.Tensor] = None
-
-    if norm_mode == "decode":
-        if feature_symbols is None or scaling_symbols is None:
-            raise ValueError("feature_symbols and scaling_symbols must be provided in mode='decode'.")
-        if has_explicit_rot and rotation_symbols is None:
-            raise ValueError(
-                "rotation_symbols must be provided in mode='decode' when rotation coding is active."
+    if is_hier_causal:
+        if norm_mode == "decode":
+            raise RuntimeError(
+                "prepare_compression_batch(mode='decode') is not supported for causal hier_qkv_geom; "
+                "use decode_hier_geom_streams() instead."
             )
-    elif feature_symbols is not None or scaling_symbols is not None or rotation_symbols is not None:
+        has_explicit_rot = bool(getattr(model, "use_explicit_rotation", False)) and (
+            int(model.entropy_context.mlp_h.config.rotation_dim) > 0
+        )
+        raw_rot_in = model.get_rotation_raw if has_explicit_rot else None
+        (
+            entropy_params,
+            quantized_log_scaling,
+            out_scaling_symbols,
+            quantized_rotation,
+            out_rotation_symbols,
+        ) = model.predict_hier_causal(
+            xyz=(None if override_xyz is None else override_xyz),
+            raw_scaling=model.get_scaling_controller_raw,
+            raw_rotation=raw_rot_in,
+            mode=entropy_mode,
+            generator=generator,
+            chunk_size=chunk_size,
+            max_abs_symbol=max_abs_symbol,
+            check_symbol_bounds=check_symbol_bounds,
+            return_stats=return_stats,
+        )
         if norm_mode == "train":
-            raise ValueError("Symbols cannot be passed in mode='train'.")
-        raise ValueError(f"Symbols cannot be passed in mode={mode!r}.")
-
-    def _quant_or_decode(
-        raw: Optional[torch.Tensor],
-        step: torch.Tensor,
-        symbols: Optional[torch.Tensor],
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        if norm_mode == "train":
-            assert raw is not None
-            return training_quantization(raw, step, generator=generator), None
-        if norm_mode in ("eval_hard", "encode"):
-            assert raw is not None
-            return hard_quantization(
-                raw=raw,
-                step=step,
+            quantized_feature = training_quantization(
+                model.get_feature, entropy_params.feature_step, generator=generator
+            )
+            out_feature_symbols = None
+        else:
+            quantized_feature, out_feature_symbols = hard_quantization(
+                raw=model.get_feature,
+                step=entropy_params.feature_step,
                 max_abs_symbol=max_abs_symbol,
                 check_bounds=check_symbol_bounds,
             )
-        assert symbols is not None
-        return dequantization(symbols=symbols, step=step, check_bounds=check_symbol_bounds), symbols
+    else:
+        entropy_params = model.predict_entropy_parameters(
+            xyz=xyz,
+            mode=entropy_mode,
+            detach_coords=detach_coords,
+            chunk_size=chunk_size,
+            return_stats=return_stats,
+        )
 
-    def _quant_or_decode_rotation() -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-        if not has_explicit_rot:
-            return None, None
-        assert rotation_step is not None
-        raw_rot: Optional[torch.Tensor] = None
-        if norm_mode != "decode":
-            raw_rot = model.get_rotation_raw
-            if raw_rot is None:
-                raise RuntimeError("model.get_rotation_raw is None when use_explicit_rotation=True.")
-        return _quant_or_decode(raw_rot, rotation_step, rotation_symbols)
+        scaling_step = entropy_params.scaling_step
+        has_explicit_rot = bool(getattr(model, "use_explicit_rotation", False)) and (
+            entropy_params.rotation_step is not None
+        )
+        rotation_step = entropy_params.rotation_step if has_explicit_rot else None
 
-    quantized_feature, out_feature_symbols = _quant_or_decode(
-        (model.get_feature if norm_mode != "decode" else None),
-        entropy_params.feature_step,
-        feature_symbols,
-    )
-    quantized_log_scaling, out_scaling_symbols = _quant_or_decode(
-        (model.get_scaling_controller_raw if norm_mode != "decode" else None),
-        scaling_step,
-        scaling_symbols,
-    )
-    quantized_rotation, out_rotation_symbols = _quant_or_decode_rotation()
+        quantized_rotation: Optional[torch.Tensor] = None
+        out_rotation_symbols: Optional[torch.Tensor] = None
+
+        if norm_mode == "decode":
+            if feature_symbols is None or scaling_symbols is None:
+                raise ValueError("feature_symbols and scaling_symbols must be provided in mode='decode'.")
+            if has_explicit_rot and rotation_symbols is None:
+                raise ValueError(
+                    "rotation_symbols must be provided in mode='decode' when rotation coding is active."
+                )
+        elif feature_symbols is not None or scaling_symbols is not None or rotation_symbols is not None:
+            if norm_mode == "train":
+                raise ValueError("Symbols cannot be passed in mode='train'.")
+            raise ValueError(f"Symbols cannot be passed in mode={mode!r}.")
+
+        def _quant_or_decode(
+            raw: Optional[torch.Tensor],
+            step: torch.Tensor,
+            symbols: Optional[torch.Tensor],
+        ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+            if norm_mode == "train":
+                assert raw is not None
+                return training_quantization(raw, step, generator=generator), None
+            if norm_mode in ("eval_hard", "encode"):
+                assert raw is not None
+                return hard_quantization(
+                    raw=raw,
+                    step=step,
+                    max_abs_symbol=max_abs_symbol,
+                    check_bounds=check_symbol_bounds,
+                )
+            assert symbols is not None
+            return dequantization(symbols=symbols, step=step, check_bounds=check_symbol_bounds), symbols
+
+        def _quant_or_decode_rotation() -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+            if not has_explicit_rot:
+                return None, None
+            assert rotation_step is not None
+            raw_rot: Optional[torch.Tensor] = None
+            if norm_mode != "decode":
+                raw_rot = model.get_rotation_raw
+                if raw_rot is None:
+                    raise RuntimeError("model.get_rotation_raw is None when use_explicit_rotation=True.")
+            return _quant_or_decode(raw_rot, rotation_step, rotation_symbols)
+
+        quantized_feature, out_feature_symbols = _quant_or_decode(
+            (model.get_feature if norm_mode != "decode" else None),
+            entropy_params.feature_step,
+            feature_symbols,
+        )
+        quantized_log_scaling, out_scaling_symbols = _quant_or_decode(
+            (model.get_scaling_controller_raw if norm_mode != "decode" else None),
+            scaling_step,
+            scaling_symbols,
+        )
+        quantized_rotation, out_rotation_symbols = _quant_or_decode_rotation()
 
     effective_scaling_controller = activate_quantized_scaling_controller(
         quantized_log_scaling,

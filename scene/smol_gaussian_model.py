@@ -972,6 +972,48 @@ class SmolGaussianModel(nn.Module):
             kwargs["morton_codes"] = self._committed_morton_codes
         return self.entropy_context.predict_entropy_parameters(target_xyz, **kwargs)
 
+    def predict_hier_causal(
+        self,
+        xyz: Optional[torch.Tensor] = None,
+        raw_scaling: Optional[torch.Tensor] = None,
+        raw_rotation: Optional[torch.Tensor] = None,
+        **kwargs: Any,
+    ) -> Tuple[
+        EntropyParameters,
+        torch.Tensor,
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+    ]:
+        """Causal 3-level hierarchical prediction + quantization for hier_qkv_geom."""
+        if self.entropy_context is None:
+            raise RuntimeError(
+                "entropy_context is not attached. Call attach_entropy_context() first."
+            )
+        use_model_xyz = xyz is None
+        target_xyz = self._xyz if use_model_xyz else xyz
+        target_s = self.get_scaling_controller_raw if raw_scaling is None else raw_scaling
+        target_r = (
+            (self.get_rotation_raw if self.use_explicit_rotation else None)
+            if raw_rotation is None
+            else raw_rotation
+        )
+        if "aabb" not in kwargs and self.aabb is not None:
+            kwargs["aabb"] = self.aabb
+        if (
+            "morton_codes" not in kwargs
+            and use_model_xyz
+            and self.geometry_committed
+            and self._committed_morton_codes is not None
+        ):
+            kwargs["morton_codes"] = self._committed_morton_codes
+        return self.entropy_context.predict_hier_causal(
+            xyz=target_xyz,
+            raw_scaling=target_s,
+            raw_rotation=target_r,
+            **kwargs,
+        )
+
     def verify_optimizer_registration(self) -> None:
         """Verify 1-to-1 optimizer registration with no duplicates, unmanaged params, or legacy groups."""
         if self.optimizer is None:

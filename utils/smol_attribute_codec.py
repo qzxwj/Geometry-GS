@@ -44,6 +44,7 @@ from utils.smol_entropy_model import (
     SmolEntropyContextConfig,
     SmolEntropyContextModel,
     SmolGlobalEntropyParams,
+    SmolHierQKVGeomEntropyParams,
     SmolLocalPosGeomEntropyParams,
     SmolProbabilityMLP,
     SmolProbabilityMLPConfig,
@@ -70,10 +71,15 @@ SMOLGE_MAGIC = b"SMOLGE01"
 SMOLGE_VERSION = 1
 SMOLGE02_MAGIC = b"SMOLGE02"
 SMOLGE02_VERSION = 1
+SMOLGE03_MAGIC = b"SMOLGE03"
+SMOLGE03_VERSION = 1
+SMOLHL01_MAGIC = b"SMOLHL01"
 _GLOBAL_HEADER_STRUCT = struct.Struct("<8sHHQIIII")
 _BLOCK_HEADER_STRUCT = struct.Struct("<QQiiIQ")
 _SMOLGE_HEADER_STRUCT = struct.Struct("<8sHBBBBBHfffffff")
 _SMOLGE02_HEADER_STRUCT = struct.Struct("<8sHBBBBBBHHIfffffff")
+_SMOLGE03_HEADER_STRUCT = struct.Struct("<8sHBBBBBBHBBHIfffffff")
+_SMOLHL01_HEADER_STRUCT = struct.Struct("<8sIII")
 
 MAX_SYMBOL_SPAN = 32_767  # K = span + 1 <= 32768, Lp = span + 2 <= 32769
 MAX_ABS_SYMBOL = (1 << 23) - 1  # 8_388_607: exact half-integer float32 mantissa
@@ -934,10 +940,10 @@ def decode_attributes(
 
 
 def serialize_mlp_h_weights(
-    mlp_h: Union[SmolGlobalEntropyParams, SmolLocalPosGeomEntropyParams],
+    mlp_h: Union[SmolGlobalEntropyParams, SmolLocalPosGeomEntropyParams, SmolHierQKVGeomEntropyParams],
     mlp_dtype: str = "float32",
 ) -> bytes:
-    """Serialize hash-free entropy parameters (SMOLGE01 global or SMOLGE02 local_pos_geom)."""
+    """Serialize hash-free entropy parameters (SMOLGE01 global, SMOLGE02 Phase 1, or SMOLGE03 Phase 2)."""
     if mlp_dtype not in SUPPORTED_MLP_DTYPES:
         raise ValueError(
             f"Unsupported mlp_dtype {mlp_dtype!r}; expected one of {SUPPORTED_MLP_DTYPES}."
@@ -1013,20 +1019,160 @@ def serialize_mlp_h_weights(
         )
         return header + b"".join(chunks)
 
+    if isinstance(mlp_h, SmolHierQKVGeomEntropyParams):
+        cfg = mlp_h.config
+        step_mode_code = 1 if cfg.scale_step_mode == "dual" else 0
+        attn_mode_code = 0 if str(mlp_h.cross_attn_mode) == "qkv" else 1
+        chunks_h: List[bytes] = []
+        total_params = 0
+        for _, tensor in mlp_h.ordered_serialized_tensors():
+            arr = (
+                tensor.detach()
+                .to(device="cpu", dtype=torch_dtype)
+                .contiguous()
+                .reshape(-1)
+                .numpy()
+                .astype(np_dtype, copy=False)
+            )
+            chunks_h.append(arr.tobytes())
+            total_params += int(arr.size)
+        header = _SMOLGE03_HEADER_STRUCT.pack(
+            SMOLGE03_MAGIC,
+            int(SMOLGE03_VERSION),
+            int(dtype_code),
+            int(cfg.feat_dim),
+            int(cfg.rotation_dim),
+            int(cfg.gmm_components),
+            int(step_mode_code),
+            int(mlp_h.knn_k),
+            int(mlp_h.pos_hidden_dim),
+            int(mlp_h.cross_k),
+            int(attn_mode_code),
+            int(mlp_h.morton_window),
+            int(total_params),
+            float(cfg.sigma_min),
+            float(cfg.q_min),
+            float(cfg.q_base_feature),
+            float(cfg.q_base_scaling),
+            float(cfg.q_base_rotation),
+            float(cfg.effective_q_base_s1),
+            float(cfg.effective_q_base_delta),
+        )
+        return header + b"".join(chunks_h)
+
     raise TypeError(
-        f"Expected SmolGlobalEntropyParams or SmolLocalPosGeomEntropyParams, got {type(mlp_h).__name__}."
+        "Expected SmolGlobalEntropyParams, SmolLocalPosGeomEntropyParams, or "
+        f"SmolHierQKVGeomEntropyParams, got {type(mlp_h).__name__}."
     )
 
 
 def deserialize_mlp_h_weights(
     payload: Union[bytes, bytearray, memoryview],
     device: Union[str, torch.device] = "cuda",
-) -> Tuple[Union[SmolGlobalEntropyParams, SmolLocalPosGeomEntropyParams], Dict[str, Any]]:
-    """Restore standalone SMOLGE01 (global) or SMOLGE02 (local_pos_geom) entropy parameters into float32."""
+) -> Tuple[
+    Union[SmolGlobalEntropyParams, SmolLocalPosGeomEntropyParams, SmolHierQKVGeomEntropyParams],
+    Dict[str, Any],
+]:
+    """Restore standalone SMOLGE01/02/03 entropy parameters into float32."""
     if not isinstance(payload, (bytes, bytearray, memoryview)):
         raise TypeError(f"payload must be bytes-like, got {type(payload).__name__}.")
     raw_bytes = bytes(payload)
     target_dev = torch.device(device)
+
+    if raw_bytes.startswith(SMOLGE03_MAGIC):
+        if len(raw_bytes) < _SMOLGE03_HEADER_STRUCT.size:
+            raise ValueError("Truncated SMOLGE03 entropy parameter payload.")
+        (
+            magic,
+            version,
+            dtype_code,
+            feat_dim,
+            rotation_dim,
+            gmm_components,
+            step_mode_code,
+            knn_k,
+            pos_hidden_dim,
+            cross_k,
+            attn_mode_code,
+            morton_window,
+            total_params,
+            sigma_min,
+            q_min,
+            q_base_feature,
+            q_base_scaling,
+            q_base_rotation,
+            q_base_s1,
+            q_base_delta,
+        ) = _SMOLGE03_HEADER_STRUCT.unpack_from(raw_bytes, 0)
+        if magic != SMOLGE03_MAGIC or int(version) != SMOLGE03_VERSION:
+            raise ValueError(f"Unsupported SMOLGE03 version {version!r}.")
+        if int(dtype_code) == 1:
+            mlp_dtype = "float16"
+            np_dtype = np.dtype("<f2")
+        elif int(dtype_code) == 0:
+            mlp_dtype = "float32"
+            np_dtype = np.dtype("<f4")
+        else:
+            raise ValueError(f"Unsupported SMOLGE03 dtype_code {dtype_code!r}.")
+        if int(attn_mode_code) == 0:
+            cross_attn_mode = "qkv"
+        elif int(attn_mode_code) == 1:
+            cross_attn_mode = "fixed_dist"
+        else:
+            raise ValueError(f"Unsupported SMOLGE03 attn_mode_code {attn_mode_code!r}.")
+        scale_step_mode = "dual" if int(step_mode_code) == 1 else "shared"
+        cfg = SmolProbabilityMLPConfig(
+            feat_dim=int(feat_dim),
+            sigma_min=float(sigma_min),
+            q_min=float(q_min),
+            q_base_feature=float(q_base_feature),
+            q_base_scaling=float(q_base_scaling),
+            scale_step_mode=scale_step_mode,
+            q_base_s1=(float(q_base_s1) if scale_step_mode == "dual" else None),
+            q_base_delta=(float(q_base_delta) if scale_step_mode == "dual" else None),
+            rotation_dim=int(rotation_dim),
+            q_base_rotation=float(q_base_rotation),
+            gmm_components=int(gmm_components),
+        )
+        mod = SmolHierQKVGeomEntropyParams(
+            config=cfg,
+            pos_hidden_dim=int(pos_hidden_dim),
+            knn_k=int(knn_k),
+            cross_k=int(cross_k),
+            morton_window=int(morton_window),
+            cross_attn_mode=cross_attn_mode,
+        ).to(device=target_dev, dtype=torch.float32)
+        tensors = mod.ordered_serialized_tensors()
+        expected_params = sum(int(t.numel()) for _, t in tensors)
+        if int(total_params) != expected_params:
+            raise ValueError(
+                f"SMOLGE03 param count mismatch: header={total_params}, expected={expected_params}."
+            )
+        body = raw_bytes[_SMOLGE03_HEADER_STRUCT.size :]
+        expected_body_bytes = int(total_params) * int(np_dtype.itemsize)
+        if len(body) != expected_body_bytes:
+            raise ValueError(
+                f"SMOLGE03 body length mismatch: got {len(body)}, expected {expected_body_bytes}."
+            )
+        flat_f32 = np.frombuffer(body, dtype=np_dtype).astype(np.float32, copy=True)
+        offset = 0
+        with torch.no_grad():
+            for _, tensor in tensors:
+                cnt = int(tensor.numel())
+                sl = flat_f32[offset : offset + cnt].reshape(tuple(tensor.shape))
+                tensor.copy_(torch.from_numpy(sl).to(device=target_dev, dtype=torch.float32))
+                offset += cnt
+        mod.eval()
+        return mod, {
+            "mlp_dtype": mlp_dtype,
+            "context_mode": "hier_qkv_geom",
+            "pos_hidden_dim": int(pos_hidden_dim),
+            "knn_k": int(knn_k),
+            "cross_k": int(cross_k),
+            "cross_attn_mode": cross_attn_mode,
+            "morton_window": int(morton_window),
+            "config": cfg.to_dict(),
+        }
 
     if raw_bytes.startswith(SMOLGE02_MAGIC):
         if len(raw_bytes) < _SMOLGE02_HEADER_STRUCT.size:
@@ -1195,6 +1341,8 @@ def _build_entropy_context_from_serialized(
             pos_hidden_dim=int(mlp_meta.get("pos_hidden_dim", 16)),
             knn_k=int(mlp_meta.get("knn_k", 8)),
             morton_window=int(mlp_meta.get("morton_window", 32)),
+            cross_k=int(mlp_meta.get("cross_k", 8)),
+            cross_attn_mode=str(mlp_meta.get("cross_attn_mode", "qkv")),
         )
     else:
         exp_mc = context_config.mlp_config
@@ -1224,11 +1372,410 @@ def _build_entropy_context_from_serialized(
             knn_k=int(mlp_meta.get("knn_k", context_config.knn_k)),
             morton_window=int(mlp_meta.get("morton_window", context_config.morton_window)),
             topology_refresh_interval=int(context_config.topology_refresh_interval),
+            cross_k=int(mlp_meta.get("cross_k", context_config.cross_k)),
+            cross_attn_mode=str(mlp_meta.get("cross_attn_mode", context_config.cross_attn_mode)),
         )
     ctx = SmolEntropyContextModel(config=resolved_cfg, device=target_dev)
     ctx.mlp_h = restored_mlp
     ctx.eval()
     return ctx, {"hash_meta": None, "mlp_meta": mlp_meta}
+
+
+def pack_hier_level_streams(b0: bytes, b1: bytes, b2: bytes) -> bytes:
+    """Wrap 3 causal level SMOLAC01 payloads (L0, L1, L2) with a 20-byte SMOLHL01 header."""
+    return _SMOLHL01_HEADER_STRUCT.pack(SMOLHL01_MAGIC, len(b0), len(b1), len(b2)) + b0 + b1 + b2
+
+
+def unpack_hier_level_streams(payload: Union[bytes, bytearray, memoryview]) -> Tuple[bytes, bytes, bytes]:
+    """Unpack 3 causal level SMOLAC01 payloads (L0, L1, L2) from a SMOLHL01 framed blob."""
+    raw = bytes(payload)
+    if len(raw) < _SMOLHL01_HEADER_STRUCT.size or not raw.startswith(SMOLHL01_MAGIC):
+        raise ValueError("Invalid or truncated SMOLHL01 hierarchical stream container.")
+    magic, n0, n1, n2 = _SMOLHL01_HEADER_STRUCT.unpack_from(raw, 0)
+    if magic != SMOLHL01_MAGIC:
+        raise ValueError(f"Invalid SMOLHL01 magic {magic!r}.")
+    off0 = _SMOLHL01_HEADER_STRUCT.size
+    off1 = off0 + int(n0)
+    off2 = off1 + int(n1)
+    off3 = off2 + int(n2)
+    if off3 != len(raw):
+        raise ValueError(f"SMOLHL01 length mismatch: header sum={off3}, actual={len(raw)}.")
+    return raw[off0:off1], raw[off1:off2], raw[off2:off3]
+
+
+@torch.no_grad()
+def encode_hier_geom_streams(
+    ser_ctx: SmolEntropyContextModel,
+    canonical_xyz: torch.Tensor,
+    raw_log_scaling: torch.Tensor,
+    raw_rotation: Optional[torch.Tensor],
+    aabb: Optional[Any] = None,
+    morton_codes: Optional[torch.Tensor] = None,
+    context_batch_size: int = DEFAULT_CONTEXT_BATCH_SIZE,
+    cuda_chunk_size: int = DEFAULT_CUDA_CHUNK_SIZE,
+    max_cdf_bytes: int = DEFAULT_MAX_CDF_BYTES,
+    return_int_cdf_hashes: bool = False,
+) -> Dict[str, Any]:
+    """Strictly causal L0 -> L1 -> L2 hard-quantization and arithmetic encoding for hier_qkv_geom."""
+    if not isinstance(ser_ctx.mlp_h, SmolHierQKVGeomEntropyParams):
+        raise TypeError("encode_hier_geom_streams requires SmolHierQKVGeomEntropyParams.")
+    mod = ser_ctx.mlp_h
+    n = int(canonical_xyz.shape[0])
+    dev = canonical_xyz.device
+    has_rot = (raw_rotation is not None) and (int(mod.config.rotation_dim) > 0)
+
+    geom_cache = ser_ctx.resolve_hier_geometry_cache(
+        xyz=canonical_xyz,
+        mode="encode",
+        aabb=aabb,
+        morton_codes=morton_codes,
+    )
+    f_mean, f_std, raw_q_f, f_step = mod.predict_feature_global(n)
+    h_pos = mod.encode_all_positions(geom_cache=geom_cache, chunk_size=int(context_batch_size), mode="encode")
+
+    def _enc_stream(sym: torch.Tensor, mu: torch.Tensor, sd: torch.Tensor, st: torch.Tensor):
+        return encode_attributes(
+            symbols=sym,
+            mean=mu,
+            std=sd,
+            step=st,
+            max_cdf_bytes=int(max_cdf_bytes),
+            max_span=MAX_SYMBOL_SPAN,
+            cuda_chunk_size=int(cuda_chunk_size),
+            return_int_cdf_hashes=bool(return_int_cdf_hashes),
+        )
+
+    # --- Level 0 ---
+    s_m0, s_s0, rqs0, s_st0, r_m0, r_s0, rqr0, r_st0 = mod.predict_level_l0(
+        geom_cache=geom_cache, h_pos=h_pos, chunk_size=int(context_batch_size), mode="encode"
+    )
+    q_s0, sym_s0 = hard_quantization(raw_log_scaling[geom_cache.l0_idx], s_st0, max_abs_symbol=MAX_ABS_SYMBOL, check_bounds=True)
+    sb0, st_s0 = _enc_stream(sym_s0, s_m0, s_s0, s_st0)
+    q_r0 = sym_r0 = rb0 = st_r0 = None
+    if has_rot:
+        assert raw_rotation is not None and r_m0 is not None and r_s0 is not None and r_st0 is not None
+        q_r0, sym_r0 = hard_quantization(raw_rotation[geom_cache.l0_idx], r_st0, max_abs_symbol=MAX_ABS_SYMBOL, check_bounds=True)
+        rb0, st_r0 = _enc_stream(sym_r0, r_m0, r_s0, r_st0)
+
+    # --- Level 1 (queries exact dequantized L0) ---
+    s_m1, s_s1, rqs1, s_st1, r_m1, r_s1, rqr1, r_st1, diag1 = mod.predict_level_cross(
+        level_idx=0,
+        geom_cache=geom_cache,
+        h_pos=h_pos,
+        ref_log_s=q_s0,
+        ref_v_rp=q_r0,
+        chunk_size=int(context_batch_size),
+        mode="encode",
+        return_attn_stats=True,
+    )
+    q_s1, sym_s1 = hard_quantization(raw_log_scaling[geom_cache.l1_idx], s_st1, max_abs_symbol=MAX_ABS_SYMBOL, check_bounds=True)
+    sb1, st_s1 = _enc_stream(sym_s1, s_m1, s_s1, s_st1)
+    q_r1 = sym_r1 = rb1 = st_r1 = None
+    if has_rot:
+        assert raw_rotation is not None and r_m1 is not None and r_s1 is not None and r_st1 is not None
+        q_r1, sym_r1 = hard_quantization(raw_rotation[geom_cache.l1_idx], r_st1, max_abs_symbol=MAX_ABS_SYMBOL, check_bounds=True)
+        rb1, st_r1 = _enc_stream(sym_r1, r_m1, r_s1, r_st1)
+
+    # --- Level 2 (queries exact dequantized L0 U L1) ---
+    q_s01 = torch.cat([q_s0, q_s1], dim=0)
+    q_r01 = torch.cat([q_r0, q_r1], dim=0) if (has_rot and q_r0 is not None and q_r1 is not None) else None
+    s_m2, s_s2, rqs2, s_st2, r_m2, r_s2, rqr2, r_st2, diag2 = mod.predict_level_cross(
+        level_idx=1,
+        geom_cache=geom_cache,
+        h_pos=h_pos,
+        ref_log_s=q_s01,
+        ref_v_rp=q_r01,
+        chunk_size=int(context_batch_size),
+        mode="encode",
+        return_attn_stats=True,
+    )
+    q_s2, sym_s2 = hard_quantization(raw_log_scaling[geom_cache.l2_idx], s_st2, max_abs_symbol=MAX_ABS_SYMBOL, check_bounds=True)
+    sb2, st_s2 = _enc_stream(sym_s2, s_m2, s_s2, s_st2)
+    q_r2 = sym_r2 = rb2 = st_r2 = None
+    if has_rot:
+        assert raw_rotation is not None and r_m2 is not None and r_s2 is not None and r_st2 is not None
+        q_r2, sym_r2 = hard_quantization(raw_rotation[geom_cache.l2_idx], r_st2, max_abs_symbol=MAX_ABS_SYMBOL, check_bounds=True)
+        rb2, st_r2 = _enc_stream(sym_r2, r_m2, r_s2, r_st2)
+
+    scaling_bytes = pack_hier_level_streams(sb0, sb1, sb2)
+    rotation_bytes = (
+        pack_hier_level_streams(rb0, rb1, rb2)
+        if (has_rot and rb0 is not None and rb1 is not None and rb2 is not None)
+        else None
+    )
+
+    perm = torch.cat([geom_cache.l0_idx, geom_cache.l1_idx, geom_cache.l2_idx], dim=0)
+    inv_perm = torch.empty_like(perm)
+    inv_perm[perm] = torch.arange(n, dtype=torch.int64, device=dev)
+
+    def _asm(a0: torch.Tensor, a1: torch.Tensor, a2: torch.Tensor) -> torch.Tensor:
+        return torch.cat([a0, a1, a2], dim=0)[inv_perm]
+
+    norm_stats: Dict[str, Any] = {
+        "l0_ratio": float(geom_cache.l0_ratio),
+        "l1_ratio": float(geom_cache.l1_ratio),
+        "l2_ratio": float(geom_cache.l2_ratio),
+        "l0_num_pts": int(geom_cache.l0_idx.numel()),
+        "l1_num_pts": int(geom_cache.l1_idx.numel()),
+        "l2_num_pts": int(geom_cache.l2_idx.numel()),
+        "log_d_med": float(geom_cache.log_d_med),
+        "voxel_step": float(geom_cache.voxel_step),
+        "cross_k": int(mod.cross_k),
+        "cross_attn_mode": str(mod.cross_attn_mode),
+        "l0_scaling_bytes": len(sb0),
+        "l1_scaling_bytes": len(sb1),
+        "l2_scaling_bytes": len(sb2),
+    }
+    if has_rot and rb0 is not None and rb1 is not None and rb2 is not None:
+        norm_stats["l0_rotation_bytes"] = len(rb0)
+        norm_stats["l1_rotation_bytes"] = len(rb1)
+        norm_stats["l2_rotation_bytes"] = len(rb2)
+    for k_d, v_d in diag1.items():
+        norm_stats[f"l1_{k_d}"] = float(v_d)
+    for k_d, v_d in diag2.items():
+        norm_stats[f"l2_{k_d}"] = float(v_d)
+
+    ep = EntropyParameters(
+        feature_mean=f_mean,
+        feature_std=f_std,
+        scaling_mean=_asm(s_m0, s_m1, s_m2),
+        scaling_std=_asm(s_s0, s_s1, s_s2),
+        feature_quant_adjustment=raw_q_f,
+        scaling_quant_adjustment=_asm(rqs0, rqs1, rqs2),
+        feature_step=f_step,
+        scaling_step=_asm(s_st0, s_st1, s_st2),
+        rotation_mean=(_asm(r_m0, r_m1, r_m2) if has_rot else None),
+        rotation_std=(_asm(r_s0, r_s1, r_s2) if has_rot else None),
+        rotation_quant_adjustment=(_asm(rqr0, rqr1, rqr2) if has_rot else None),
+        rotation_step=(_asm(r_st0, r_st1, r_st2) if has_rot else None),
+        norm_stats=norm_stats,
+        mode="encode",
+        scale_domain=mod.config.scale_domain,
+        std_parameterization="standard_deviation",
+        scale_step_mode=mod.config.scale_step_mode,
+        gmm_components=int(mod.config.gmm_components),
+    )
+
+    def _merge_encode_stats(
+        st_list: Sequence[AttributeCodecStats],
+        framed_bytes: bytes,
+    ) -> AttributeCodecStats:
+        k_mins = [s.k_min_global for s in st_list if s.k_min_global is not None]
+        k_maxs = [s.k_max_global for s in st_list if s.k_max_global is not None]
+        return AttributeCodecStats(
+            num_rows=n,
+            num_cols=3,
+            num_elements=n * 3,
+            total_bytes=len(framed_bytes),
+            global_header_bytes=_SMOLHL01_HEADER_STRUCT.size + sum(int(s.global_header_bytes) for s in st_list),
+            block_headers_bytes=sum(int(s.block_headers_bytes) for s in st_list),
+            chunk_cnt_bytes=sum(int(s.chunk_cnt_bytes) for s in st_list),
+            raw_payload_bytes=sum(int(s.raw_payload_bytes) for s in st_list),
+            num_blocks=sum(int(s.num_blocks) for s in st_list),
+            num_cuda_chunks=sum(int(s.num_cuda_chunks) for s in st_list),
+            cuda_chunk_size=int(cuda_chunk_size),
+            max_cdf_bytes=int(max_cdf_bytes),
+            max_span=int(MAX_SYMBOL_SPAN),
+            k_min_global=(min(k_mins) if k_mins else None),
+            k_max_global=(max(k_maxs) if k_maxs else None),
+            max_block_span=max((int(s.max_block_span) for s in st_list), default=0),
+            max_block_cdf_bytes=max((int(s.max_block_cdf_bytes) for s in st_list), default=0),
+            encode_time_ms=sum(float(s.encode_time_ms) for s in st_list),
+            block_specs=[b for s in st_list for b in s.block_specs],
+            int_cdf_hashes=(
+                [h for s in st_list for h in (s.int_cdf_hashes or [])]
+                if return_int_cdf_hashes
+                else None
+            ),
+        )
+
+    scaling_stats = _merge_encode_stats([st_s0, st_s1, st_s2], scaling_bytes)
+    rotation_stats = None
+    if has_rot and st_r0 is not None and st_r1 is not None and st_r2 is not None and rotation_bytes is not None:
+        rotation_stats = _merge_encode_stats([st_r0, st_r1, st_r2], rotation_bytes)
+
+    return {
+        "geom_cache": geom_cache,
+        "entropy_params": ep,
+        "scaling_bytes": scaling_bytes,
+        "scaling_symbols": _asm(sym_s0, sym_s1, sym_s2),
+        "quantized_log_scaling": _asm(q_s0, q_s1, q_s2),
+        "scaling_stats": scaling_stats,
+        "rotation_bytes": rotation_bytes,
+        "rotation_symbols": (_asm(sym_r0, sym_r1, sym_r2) if (has_rot and sym_r0 is not None and sym_r1 is not None and sym_r2 is not None) else None),
+        "quantized_rotation": (_asm(q_r0, q_r1, q_r2) if (has_rot and q_r0 is not None and q_r1 is not None and q_r2 is not None) else None),
+        "rotation_stats": rotation_stats,
+    }
+
+
+@torch.no_grad()
+def decode_hier_geom_streams(
+    ser_ctx: SmolEntropyContextModel,
+    canonical_xyz: torch.Tensor,
+    scaling_bytes: Union[bytes, bytearray, memoryview],
+    rotation_bytes: Optional[Union[bytes, bytearray, memoryview]] = None,
+    aabb: Optional[Any] = None,
+    morton_codes: Optional[torch.Tensor] = None,
+    context_batch_size: int = DEFAULT_CONTEXT_BATCH_SIZE,
+    max_cdf_bytes: int = DEFAULT_MAX_CDF_BYTES,
+    return_int_cdf_hashes: bool = False,
+) -> Dict[str, Any]:
+    """Strictly causal L0 -> L1 -> L2 arithmetic decoding for hier_qkv_geom."""
+    if not isinstance(ser_ctx.mlp_h, SmolHierQKVGeomEntropyParams):
+        raise TypeError("decode_hier_geom_streams requires SmolHierQKVGeomEntropyParams.")
+    mod = ser_ctx.mlp_h
+    n = int(canonical_xyz.shape[0])
+    dev = canonical_xyz.device
+    has_rot = (rotation_bytes is not None) and (int(mod.config.rotation_dim) > 0)
+
+    sb0, sb1, sb2 = unpack_hier_level_streams(scaling_bytes)
+    rb0 = rb1 = rb2 = None
+    if has_rot:
+        assert rotation_bytes is not None
+        rb0, rb1, rb2 = unpack_hier_level_streams(rotation_bytes)
+
+    geom_cache = ser_ctx.resolve_hier_geometry_cache(
+        xyz=canonical_xyz,
+        mode="decode",
+        aabb=aabb,
+        morton_codes=morton_codes,
+    )
+    f_mean, f_std, raw_q_f, f_step = mod.predict_feature_global(n)
+    h_pos = mod.encode_all_positions(geom_cache=geom_cache, chunk_size=int(context_batch_size), mode="decode")
+
+    def _dec_stream(blob: bytes, mu: torch.Tensor, sd: torch.Tensor, st: torch.Tensor, rows: int):
+        return decode_attributes(
+            payload=blob,
+            mean=mu,
+            std=sd,
+            step=st,
+            expected_shape=(rows, 3),
+            max_cdf_bytes=int(max_cdf_bytes),
+            return_int_cdf_hashes=bool(return_int_cdf_hashes),
+        )
+
+    n0 = int(geom_cache.l0_idx.numel())
+    n1 = int(geom_cache.l1_idx.numel())
+    n2 = int(geom_cache.l2_idx.numel())
+
+    # --- Level 0 ---
+    s_m0, s_s0, rqs0, s_st0, r_m0, r_s0, rqr0, r_st0 = mod.predict_level_l0(
+        geom_cache=geom_cache, h_pos=h_pos, chunk_size=int(context_batch_size), mode="decode"
+    )
+    sym_s0, q_s0, st_s0 = _dec_stream(sb0, s_m0, s_s0, s_st0, n0)
+    sym_r0 = q_r0 = st_r0 = None
+    if has_rot:
+        assert rb0 is not None and r_m0 is not None and r_s0 is not None and r_st0 is not None
+        sym_r0, q_r0, st_r0 = _dec_stream(rb0, r_m0, r_s0, r_st0, n0)
+
+    # --- Level 1 ---
+    s_m1, s_s1, rqs1, s_st1, r_m1, r_s1, rqr1, r_st1, _ = mod.predict_level_cross(
+        level_idx=0,
+        geom_cache=geom_cache,
+        h_pos=h_pos,
+        ref_log_s=q_s0,
+        ref_v_rp=q_r0,
+        chunk_size=int(context_batch_size),
+        mode="decode",
+        return_attn_stats=False,
+    )
+    sym_s1, q_s1, st_s1 = _dec_stream(sb1, s_m1, s_s1, s_st1, n1)
+    sym_r1 = q_r1 = st_r1 = None
+    if has_rot:
+        assert rb1 is not None and r_m1 is not None and r_s1 is not None and r_st1 is not None
+        sym_r1, q_r1, st_r1 = _dec_stream(rb1, r_m1, r_s1, r_st1, n1)
+
+    # --- Level 2 ---
+    q_s01 = torch.cat([q_s0, q_s1], dim=0)
+    q_r01 = torch.cat([q_r0, q_r1], dim=0) if (has_rot and q_r0 is not None and q_r1 is not None) else None
+    s_m2, s_s2, rqs2, s_st2, r_m2, r_s2, rqr2, r_st2, _ = mod.predict_level_cross(
+        level_idx=1,
+        geom_cache=geom_cache,
+        h_pos=h_pos,
+        ref_log_s=q_s01,
+        ref_v_rp=q_r01,
+        chunk_size=int(context_batch_size),
+        mode="decode",
+        return_attn_stats=False,
+    )
+    sym_s2, q_s2, st_s2 = _dec_stream(sb2, s_m2, s_s2, s_st2, n2)
+    sym_r2 = q_r2 = st_r2 = None
+    if has_rot:
+        assert rb2 is not None and r_m2 is not None and r_s2 is not None and r_st2 is not None
+        sym_r2, q_r2, st_r2 = _dec_stream(rb2, r_m2, r_s2, r_st2, n2)
+
+    perm = torch.cat([geom_cache.l0_idx, geom_cache.l1_idx, geom_cache.l2_idx], dim=0)
+    inv_perm = torch.empty_like(perm)
+    inv_perm[perm] = torch.arange(n, dtype=torch.int64, device=dev)
+
+    def _asm(a0: torch.Tensor, a1: torch.Tensor, a2: torch.Tensor) -> torch.Tensor:
+        return torch.cat([a0, a1, a2], dim=0)[inv_perm]
+
+    ep = EntropyParameters(
+        feature_mean=f_mean,
+        feature_std=f_std,
+        scaling_mean=_asm(s_m0, s_m1, s_m2),
+        scaling_std=_asm(s_s0, s_s1, s_s2),
+        feature_quant_adjustment=raw_q_f,
+        scaling_quant_adjustment=_asm(rqs0, rqs1, rqs2),
+        feature_step=f_step,
+        scaling_step=_asm(s_st0, s_st1, s_st2),
+        rotation_mean=(_asm(r_m0, r_m1, r_m2) if has_rot else None),
+        rotation_std=(_asm(r_s0, r_s1, r_s2) if has_rot else None),
+        rotation_quant_adjustment=(_asm(rqr0, rqr1, rqr2) if has_rot else None),
+        rotation_step=(_asm(r_st0, r_st1, r_st2) if has_rot else None),
+        mode="decode",
+        scale_domain=mod.config.scale_domain,
+        std_parameterization="standard_deviation",
+        scale_step_mode=mod.config.scale_step_mode,
+        gmm_components=int(mod.config.gmm_components),
+    )
+
+    scaling_decode_stats = AttributeDecodeStats(
+        num_rows=n,
+        num_cols=3,
+        num_elements=n * 3,
+        total_bytes=len(bytes(scaling_bytes)),
+        num_blocks=int(st_s0.num_blocks + st_s1.num_blocks + st_s2.num_blocks),
+        num_cuda_chunks=int(st_s0.num_cuda_chunks + st_s1.num_cuda_chunks + st_s2.num_cuda_chunks),
+        cuda_chunk_size=int(st_s0.cuda_chunk_size),
+        decode_time_ms=float(st_s0.decode_time_ms + st_s1.decode_time_ms + st_s2.decode_time_ms),
+        crc32_hex=f"0x{zlib.crc32(bytes(scaling_bytes)) & 0xFFFFFFFF:08x}",
+        int_cdf_hashes=(
+            (st_s0.int_cdf_hashes or []) + (st_s1.int_cdf_hashes or []) + (st_s2.int_cdf_hashes or [])
+            if return_int_cdf_hashes
+            else None
+        ),
+    )
+    rotation_decode_stats = None
+    if has_rot and st_r0 is not None and st_r1 is not None and st_r2 is not None and rotation_bytes is not None:
+        rotation_decode_stats = AttributeDecodeStats(
+            num_rows=n,
+            num_cols=3,
+            num_elements=n * 3,
+            total_bytes=len(bytes(rotation_bytes)),
+            num_blocks=int(st_r0.num_blocks + st_r1.num_blocks + st_r2.num_blocks),
+            num_cuda_chunks=int(st_r0.num_cuda_chunks + st_r1.num_cuda_chunks + st_r2.num_cuda_chunks),
+            cuda_chunk_size=int(st_r0.cuda_chunk_size),
+            decode_time_ms=float(st_r0.decode_time_ms + st_r1.decode_time_ms + st_r2.decode_time_ms),
+            crc32_hex=f"0x{zlib.crc32(bytes(rotation_bytes)) & 0xFFFFFFFF:08x}",
+            int_cdf_hashes=(
+                (st_r0.int_cdf_hashes or []) + (st_r1.int_cdf_hashes or []) + (st_r2.int_cdf_hashes or [])
+                if return_int_cdf_hashes
+                else None
+            ),
+        )
+
+    return {
+        "geom_cache": geom_cache,
+        "entropy_params": ep,
+        "scaling_symbols": _asm(sym_s0, sym_s1, sym_s2),
+        "quantized_log_scaling": _asm(q_s0, q_s1, q_s2),
+        "scaling_decode_stats": scaling_decode_stats,
+        "rotation_symbols": (_asm(sym_r0, sym_r1, sym_r2) if (has_rot and sym_r0 is not None and sym_r1 is not None and sym_r2 is not None) else None),
+        "quantized_rotation": (_asm(q_r0, q_r1, q_r2) if (has_rot and q_r0 is not None and q_r1 is not None and q_r2 is not None) else None),
+        "rotation_decode_stats": rotation_decode_stats,
+    }
 
 
 @torch.no_grad()

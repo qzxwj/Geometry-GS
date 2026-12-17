@@ -695,6 +695,8 @@ def run_smol_stage_training(
     gmm_components = int(getattr(cli_args, "smol_gmm_components", 1))
     entropy_context_mode = str(getattr(cli_args, "smol_entropy_context_mode", "global_gmm"))
     pos_hidden_dim = int(getattr(cli_args, "smol_pos_hidden_dim", 16))
+    cross_k = int(getattr(cli_args, "smol_cross_k", 8))
+    cross_attn_mode = str(getattr(cli_args, "smol_cross_attn_mode", "qkv"))
     topology_refresh_interval = int(getattr(cli_args, "smol_topology_refresh_interval", 500))
     rotation_canon_domain = str(getattr(cli_args, "smol_rotation_canon_domain", "o24"))
     use_explicit_rotation = bool(getattr(dataset, "smol_use_explicit_rotation", False))
@@ -839,6 +841,8 @@ def run_smol_stage_training(
                     context_mode=entropy_context_mode,
                     pos_hidden_dim=pos_hidden_dim,
                     topology_refresh_interval=topology_refresh_interval,
+                    cross_k=cross_k,
+                    cross_attn_mode=cross_attn_mode,
                 ),
                 feature_nll_start_step=feature_nll_start_step,
                 rotation_canon_domain=rotation_canon_domain,

@@ -773,15 +773,28 @@ if __name__ == "__main__":
     parser.add_argument(
         "--smol_entropy_context_mode",
         type=str,
-        choices=["global_gmm", "local_pos_geom"],
+        choices=["global_gmm", "local_pos_geom", "hier_qkv_geom"],
         default="global_gmm",
-        help="Hash-free entropy context mode ('global_gmm' baseline or 'local_pos_geom' PositionEncoder+MLP_0).",
+        help="Hash-free entropy context mode ('global_gmm', 'local_pos_geom', or 'hier_qkv_geom').",
     )
     parser.add_argument(
         "--smol_pos_hidden_dim",
         type=int,
         default=16,
-        help="Hidden dimension d for LocalGeometricPositionEncoder and MLP_0 (default 16).",
+        help="Hidden dimension d for LocalGeometricPositionEncoder and cross-layer modules (default 16).",
+    )
+    parser.add_argument(
+        "--smol_cross_k",
+        type=int,
+        default=8,
+        help="Cross-layer neighbor count K_nbr for hier_qkv_geom L1->L0 and L2->L0UL1 (default 8).",
+    )
+    parser.add_argument(
+        "--smol_cross_attn_mode",
+        type=str,
+        choices=["qkv", "fixed_dist"],
+        default="qkv",
+        help="Cross-layer attention weighting mode for hier_qkv_geom ('qkv' or 'fixed_dist').",
     )
     parser.add_argument(
         "--smol_topology_refresh_interval",
