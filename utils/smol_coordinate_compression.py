@@ -125,6 +125,16 @@ class SmolCoordinateCompressionHooks(SmolFeatureCompressionHooks):
                 freeze_xyz=bool(self.config.freeze_xyz),
                 out_of_bounds="raise",
             )
+            o24_recanon_info: Optional[Dict[str, Any]] = None
+            if (
+                model.entropy_context is not None
+                and model.entropy_context.context_mode == "local_pos_geom"
+                and model.use_explicit_rotation
+                and model.rotation_param_mode == "rodrigues_rp"
+            ):
+                o24_recanon_info = model.recanonicalize_rodrigues_o24(
+                    canon_domain=self.config.rotation_canon_domain
+                )
             newly_committed = True
             info = {
                 "global_step": int(global_step),
@@ -134,6 +144,7 @@ class SmolCoordinateCompressionHooks(SmolFeatureCompressionHooks):
                 "num_removed": int(commit_res["num_removed"]),
                 "collision_ratio": float(commit_res["collision_ratio"]),
                 "metadata": dict(commit_res["metadata"]),
+                "o24_recanonicalization": o24_recanon_info,
             }
         else:
             if model.xyz_frozen != bool(self.config.freeze_xyz):
@@ -152,6 +163,20 @@ class SmolCoordinateCompressionHooks(SmolFeatureCompressionHooks):
                 "collision_ratio": float(meta.get("collision_ratio", 0.0)),
                 "metadata": meta,
             }
+
+        if model.entropy_context is not None and model.entropy_context.context_mode == "local_pos_geom":
+            cache = model.entropy_context.refresh_geometry_cache(
+                xyz=model.get_xyz.detach(),
+                aabb=model.aabb,
+                morton_codes=model._committed_morton_codes,
+                depth=int(self.config.octree_depth),
+                freeze=True,
+                step=int(global_step),
+            )
+            if cache is not None:
+                info["frozen_l0_ratio"] = float(cache.l0_ratio)
+                info["frozen_log_d_med"] = float(cache.log_d_med)
+                info["frozen_voxel_step"] = float(cache.voxel_step)
 
         model.entropy_context.train()
         self._coord_commit_info = info

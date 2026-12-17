@@ -388,6 +388,8 @@ def export_smol_package(
             mode="encode",
             detach_coords=True,
             chunk_size=int(context_batch_size),
+            aabb=geo_dec.aabb,
+            morton_codes=geo_dec.morton_codes,
         )
         quantized_log_scaling, scaling_symbols = hard_quantization(
             raw=model._scaling_controller.detach(),
@@ -566,6 +568,9 @@ def export_smol_package(
             },
             "probability_model_config": {
                 "context_mode": str(ser_ctx.context_mode),
+                "pos_hidden_dim": int(ser_ctx.config.pos_hidden_dim),
+                "knn_k": int(ser_ctx.config.knn_k),
+                "morton_window": int(ser_ctx.config.morton_window),
                 "mlp_h": ser_ctx.config.mlp_config.to_dict(),
                 "p_min": float(p_min),
                 "mlp_dtype": str(mlp_dtype),
@@ -982,11 +987,19 @@ def decode_smol_package(
     t_ctx0 = time.perf_counter()
     from utils.smol_entropy_model import SmolEntropyContextConfig
 
-    ctx_cfg = SmolEntropyContextConfig.from_dict(
-        {
-            "mlp_config": manifest["probability_model_config"]["mlp_h"],
-        }
-    )
+    prob_cfg_raw = manifest["probability_model_config"]
+    ctx_cfg_dict: Dict[str, Any] = {
+        "mlp_config": prob_cfg_raw["mlp_h"],
+    }
+    if "context_mode" in prob_cfg_raw:
+        ctx_cfg_dict["context_mode"] = str(prob_cfg_raw["context_mode"])
+    if "pos_hidden_dim" in prob_cfg_raw:
+        ctx_cfg_dict["pos_hidden_dim"] = int(prob_cfg_raw["pos_hidden_dim"])
+    if "knn_k" in prob_cfg_raw:
+        ctx_cfg_dict["knn_k"] = int(prob_cfg_raw["knn_k"])
+    if "morton_window" in prob_cfg_raw:
+        ctx_cfg_dict["morton_window"] = int(prob_cfg_raw["morton_window"])
+    ctx_cfg = SmolEntropyContextConfig.from_dict(ctx_cfg_dict)
     ser_ctx, ctx_ser_meta = _build_entropy_context_from_serialized(
         hash_bytes=blobs["hash.smolhash"],
         mlp_h_bytes=blobs["mlp_h.pt"],
@@ -1001,6 +1014,8 @@ def decode_smol_package(
         mode="decode",
         detach_coords=True,
         chunk_size=context_batch_size,
+        aabb=geo_dec.aabb,
+        morton_codes=geo_dec.morton_codes,
     )
     _sync_if_cuda(target_dev)
     context_reconstruct_ms = (time.perf_counter() - t_ctx0) * 1000.0

@@ -693,6 +693,9 @@ def run_smol_stage_training(
     raw_q_r = getattr(cli_args, "smol_q_base_rotation", None)
     q_base_rotation = None if raw_q_r is None else float(raw_q_r)
     gmm_components = int(getattr(cli_args, "smol_gmm_components", 1))
+    entropy_context_mode = str(getattr(cli_args, "smol_entropy_context_mode", "global_gmm"))
+    pos_hidden_dim = int(getattr(cli_args, "smol_pos_hidden_dim", 16))
+    topology_refresh_interval = int(getattr(cli_args, "smol_topology_refresh_interval", 500))
     rotation_canon_domain = str(getattr(cli_args, "smol_rotation_canon_domain", "o24"))
     use_explicit_rotation = bool(getattr(dataset, "smol_use_explicit_rotation", False))
     scale_step_mode = str(getattr(cli_args, "smol_scale_step_mode", "shared"))
@@ -833,6 +836,9 @@ def run_smol_stage_training(
                         gmm_components=gmm_components,
                     ),
                     lr_start_step=resolved_lr_start,
+                    context_mode=entropy_context_mode,
+                    pos_hidden_dim=pos_hidden_dim,
+                    topology_refresh_interval=topology_refresh_interval,
                 ),
                 feature_nll_start_step=feature_nll_start_step,
                 rotation_canon_domain=rotation_canon_domain,
@@ -1286,7 +1292,9 @@ def run_smol_stage_training(
             "q_base_scaling": q_base_scaling,
             "q_base_rotation": q_base_rotation,
             "gmm_components": int(gmm_components),
-            "entropy_context_mode": "global_gmm",
+            "entropy_context_mode": str(entropy_context_mode),
+            "pos_hidden_dim": int(pos_hidden_dim),
+            "topology_refresh_interval": int(topology_refresh_interval),
             "q_base_s1": q_base_s1,
             "q_base_delta": q_base_delta,
             "use_prefilter": bool(config.use_prefilter),

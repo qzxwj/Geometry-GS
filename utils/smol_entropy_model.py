@@ -32,6 +32,23 @@ from utils.smol_hash_grid import (
     SmolHashGridConfig,
 )
 from utils.smol_geometry import SmolAABB
+from utils.smol_geom_context import (
+    DEFAULT_GEOM_CHUNK_SIZE,
+    DEFAULT_KNN_K,
+    DEFAULT_MORTON_WINDOW,
+    DEFAULT_OCTREE_DEPTH,
+    DEFAULT_POS_FEAT_DIM,
+    DEFAULT_POS_HIDDEN_DIM,
+    PositionGeometryCache,
+    SmolLocalGeomPredictorMLP0,
+    SmolLocalPositionEncoder,
+    build_position_geometry_cache,
+)
+
+
+SUPPORTED_ENTROPY_CONTEXT_MODES: Tuple[str, ...] = ("global_gmm", "local_pos_geom")
+DEFAULT_ENTROPY_CONTEXT_MODE: str = "global_gmm"
+DEFAULT_TOPOLOGY_REFRESH_INTERVAL: int = 500
 
 
 DEFAULT_PROB_HIDDEN_DIM: int = 128
@@ -297,28 +314,58 @@ class SmolProbabilityMLPConfig:
 
 @dataclass(frozen=True)
 class SmolEntropyContextConfig:
-    """Configuration for hash-free global entropy parameters and local LR clock."""
+    """Configuration for hash-free entropy parameter model (global 1-GMM or local_pos_geom) and local LR clock."""
 
     mlp_config: SmolProbabilityMLPConfig = field(default_factory=SmolProbabilityMLPConfig)
     mlp_h_lr_init: float = DEFAULT_MLP_H_LR_INIT
     mlp_h_lr_final: float = DEFAULT_MLP_H_LR_FINAL
     lr_start_step: int = DEFAULT_LR_START_STEP
     lr_horizon: int = DEFAULT_LR_HORIZON
+    context_mode: str = DEFAULT_ENTROPY_CONTEXT_MODE
+    pos_hidden_dim: int = DEFAULT_POS_HIDDEN_DIM
+    knn_k: int = DEFAULT_KNN_K
+    morton_window: int = DEFAULT_MORTON_WINDOW
+    topology_refresh_interval: int = DEFAULT_TOPOLOGY_REFRESH_INTERVAL
 
     def __post_init__(self) -> None:
         _validate_positive_float("mlp_h_lr_init", self.mlp_h_lr_init)
         _validate_positive_float("mlp_h_lr_final", self.mlp_h_lr_final)
         _validate_positive_int("lr_start_step", self.lr_start_step, min_val=0)
         _validate_positive_int("lr_horizon", self.lr_horizon, min_val=1)
+        cm = str(self.context_mode)
+        if cm not in SUPPORTED_ENTROPY_CONTEXT_MODES:
+            raise ValueError(
+                f"Unsupported context_mode {self.context_mode!r}; expected one of {SUPPORTED_ENTROPY_CONTEXT_MODES}."
+            )
+        object.__setattr__(self, "context_mode", cm)
+        object.__setattr__(
+            self, "pos_hidden_dim", _validate_positive_int("pos_hidden_dim", self.pos_hidden_dim, min_val=4)
+        )
+        object.__setattr__(self, "knn_k", _validate_positive_int("knn_k", self.knn_k, min_val=1))
+        object.__setattr__(
+            self, "morton_window", _validate_positive_int("morton_window", self.morton_window, min_val=4)
+        )
+        object.__setattr__(
+            self,
+            "topology_refresh_interval",
+            _validate_positive_int("topology_refresh_interval", self.topology_refresh_interval, min_val=1),
+        )
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "mlp_config": self.mlp_config.to_dict(),
             "mlp_h_lr_init": float(self.mlp_h_lr_init),
             "mlp_h_lr_final": float(self.mlp_h_lr_final),
             "lr_start_step": int(self.lr_start_step),
             "lr_horizon": int(self.lr_horizon),
         }
+        if self.context_mode != DEFAULT_ENTROPY_CONTEXT_MODE:
+            out["context_mode"] = str(self.context_mode)
+            out["pos_hidden_dim"] = int(self.pos_hidden_dim)
+            out["knn_k"] = int(self.knn_k)
+            out["morton_window"] = int(self.morton_window)
+            out["topology_refresh_interval"] = int(self.topology_refresh_interval)
+        return out
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "SmolEntropyContextConfig":
@@ -328,6 +375,13 @@ class SmolEntropyContextConfig:
             mlp_h_lr_final=float(data.get("mlp_h_lr_final", DEFAULT_MLP_H_LR_FINAL)),
             lr_start_step=int(data.get("lr_start_step", DEFAULT_LR_START_STEP)),
             lr_horizon=int(data.get("lr_horizon", DEFAULT_LR_HORIZON)),
+            context_mode=str(data.get("context_mode", DEFAULT_ENTROPY_CONTEXT_MODE)),
+            pos_hidden_dim=int(data.get("pos_hidden_dim", DEFAULT_POS_HIDDEN_DIM)),
+            knn_k=int(data.get("knn_k", DEFAULT_KNN_K)),
+            morton_window=int(data.get("morton_window", DEFAULT_MORTON_WINDOW)),
+            topology_refresh_interval=int(
+                data.get("topology_refresh_interval", DEFAULT_TOPOLOGY_REFRESH_INTERVAL)
+            ),
         )
 
 
@@ -940,8 +994,260 @@ class SmolGlobalEntropyParams(nn.Module):
             )
 
 
+class SmolLocalPosGeomEntropyParams(nn.Module):
+    """Hash-free local position geometric context model (PositionEncoder + direct 14D MLP_0 + global feature 1-GMM).
+
+    - Feature stream uses global 1-GMM parameters (2 * feat_dim + 1 scalars, untouched in Phase 1).
+    - Scale stream is directly predicted by MLP_0 (with scaling_mean = bar_ell_d + out_mu_s) and per-point step q_s.
+    - Rotation stream (mu_r, sigma_r, q_r) is directly predicted by MLP_0.
+    """
+
+    def __init__(
+        self,
+        config: Optional[SmolProbabilityMLPConfig] = None,
+        pos_hidden_dim: int = DEFAULT_POS_HIDDEN_DIM,
+        knn_k: int = DEFAULT_KNN_K,
+        morton_window: int = DEFAULT_MORTON_WINDOW,
+    ) -> None:
+        super().__init__()
+        self.config = config if config is not None else SmolProbabilityMLPConfig()
+        if int(self.config.gmm_components) != 1:
+            raise ValueError(
+                f"SmolLocalPosGeomEntropyParams currently supports gmm_components=1, got {self.config.gmm_components}."
+            )
+        if self.config.scale_step_mode != "shared":
+            raise ValueError(
+                f"SmolLocalPosGeomEntropyParams currently supports scale_step_mode='shared', got {self.config.scale_step_mode!r}."
+            )
+        self.pos_hidden_dim = int(pos_hidden_dim)
+        self.knn_k = int(knn_k)
+        self.morton_window = int(morton_window)
+        # Global 1-GMM parameters strictly for the feature stream: [mean_f(C), raw_std_f(C), raw_q_f(1)]
+        self.feature_raw_logits = nn.Parameter(
+            torch.zeros((2 * self.config.feat_dim + 1,), dtype=torch.float32)
+        )
+        self.pos_encoder = SmolLocalPositionEncoder(
+            in_dim=DEFAULT_POS_FEAT_DIM,
+            hidden_dim=self.pos_hidden_dim,
+        )
+        self.mlp_0 = SmolLocalGeomPredictorMLP0(
+            hidden_dim=self.pos_hidden_dim,
+            rotation_dim=self.config.rotation_dim,
+        )
+
+    @property
+    def output_dim(self) -> int:
+        return self.config.output_dim
+
+    def ordered_serialized_tensors(self) -> List[Tuple[str, torch.Tensor]]:
+        """Deterministic tensor order for compact SMOLGE02 binary serialization."""
+        return [
+            ("feature_raw_logits", self.feature_raw_logits),
+            ("pos_encoder.fc1.weight", self.pos_encoder.fc1.weight),
+            ("pos_encoder.fc1.bias", self.pos_encoder.fc1.bias),
+            ("pos_encoder.fc2.weight", self.pos_encoder.fc2.weight),
+            ("pos_encoder.fc2.bias", self.pos_encoder.fc2.bias),
+            ("pos_encoder.norm.weight", self.pos_encoder.norm.weight),
+            ("pos_encoder.norm.bias", self.pos_encoder.norm.bias),
+            ("mlp_0.fc1.weight", self.mlp_0.fc1.weight),
+            ("mlp_0.fc1.bias", self.mlp_0.fc1.bias),
+            ("mlp_0.fc2.weight", self.mlp_0.fc2.weight),
+            ("mlp_0.fc2.bias", self.mlp_0.fc2.bias),
+        ]
+
+    def parameter_summary(self) -> Dict[str, Any]:
+        tensors = self.ordered_serialized_tensors()
+        total_params = sum(int(t.numel()) for _, t in tensors)
+        return {
+            "num_linear_layers": 4,
+            "num_tensors": len(tensors),
+            "total_params": total_params,
+            "float32_bytes": total_params * 4,
+            "float16_bytes": total_params * 2,
+            "float32_mb": float(total_params * 4) / (1024.0 * 1024.0),
+            "pos_hidden_dim": int(self.pos_hidden_dim),
+            "layers": [
+                {"name": name, "shape": list(t.shape), "numel": int(t.numel())}
+                for name, t in tensors
+            ],
+        }
+
+    def _split_feature_global(self) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        c = self.config.feat_dim
+        logits_1 = self.feature_raw_logits.float().unsqueeze(0)
+        if not torch.isfinite(logits_1).all():
+            raise ValueError("LocalPosGeom feature_raw_logits contains NaN or Inf values.")
+        f_mean = logits_1[:, :c]
+        f_std_raw = logits_1[:, c : 2 * c]
+        raw_q_f = logits_1[:, 2 * c : 2 * c + 1]
+        return f_mean, f_std_raw, raw_q_f
+
+    def _run_chunk(
+        self,
+        pos_feats: torch.Tensor,
+        bar_ell_d: torch.Tensor,
+    ) -> Tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+    ]:
+        cfg = self.config
+        h_pos = self.pos_encoder(pos_feats)  # [B, d]
+        out = self.mlp_0(h_pos)  # [B, 7 or 14]
+
+        out_mu_s = out[:, 0:3]
+        raw_std_s = out[:, 3:6]
+        raw_q_s = out[:, 6:7]
+
+        s_mean = bar_ell_d + out_mu_s
+        s_std = F.softplus(raw_std_s) + float(cfg.sigma_min)
+        s_step = _parameterize_quant_step(raw_q_s, cfg.q_base_scaling, cfg.q_min)
+
+        r_mean = r_std = raw_q_r = r_step = None
+        if cfg.rotation_dim > 0:
+            r_mean = out[:, 7:10]
+            raw_std_r = out[:, 10:13]
+            raw_q_r = out[:, 13:14]
+            r_std = F.softplus(raw_std_r) + float(cfg.sigma_min)
+            r_step = _parameterize_quant_step(raw_q_r, cfg.q_base_rotation, cfg.q_min)
+
+        return s_mean, s_std, raw_q_s, s_step, r_mean, r_std, raw_q_r, r_step
+
+    def forward(
+        self,
+        geom_cache: PositionGeometryCache,
+        norm_stats: Optional[Dict[str, Any]] = None,
+        mode: str = "train",
+        chunk_size: Optional[int] = None,
+        return_hash_feature: bool = False,
+        return_raw_logits: bool = False,
+        return_stats: bool = False,
+    ) -> EntropyParameters:
+        _ = (return_hash_feature, return_raw_logits)
+        cfg = self.config
+        n = int(geom_cache.num_pts)
+        dev = self.feature_raw_logits.device
+        deterministic_chunked = mode in ("eval", "encode", "decode") or (chunk_size is not None)
+        eff_chunk = int(DEFAULT_GEOM_CHUNK_SIZE if chunk_size is None else chunk_size)
+
+        prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+        if mode in ("eval", "encode", "decode"):
+            torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            with torch.cuda.amp.autocast(enabled=False):
+                f_mean_1, f_std_raw_1, raw_q_f_1 = self._split_feature_global()
+                f_std_1 = F.softplus(f_std_raw_1) + float(cfg.sigma_min)
+                f_step_1 = _parameterize_quant_step(raw_q_f_1, cfg.q_base_feature, cfg.q_min)
+
+                if n == 0:
+                    empty_r = (
+                        torch.empty((0, cfg.rotation_dim), dtype=torch.float32, device=dev)
+                        if cfg.rotation_dim > 0
+                        else None
+                    )
+                    empty_rq = (
+                        torch.empty((0, 1), dtype=torch.float32, device=dev)
+                        if cfg.rotation_dim > 0
+                        else None
+                    )
+                    return EntropyParameters(
+                        feature_mean=torch.empty((0, cfg.feat_dim), dtype=torch.float32, device=dev),
+                        feature_std=torch.empty((0, cfg.feat_dim), dtype=torch.float32, device=dev),
+                        scaling_mean=torch.empty((0, 3), dtype=torch.float32, device=dev),
+                        scaling_std=torch.empty((0, 3), dtype=torch.float32, device=dev),
+                        feature_quant_adjustment=torch.empty((0, 1), dtype=torch.float32, device=dev),
+                        scaling_quant_adjustment=torch.empty((0, 1), dtype=torch.float32, device=dev),
+                        feature_step=torch.empty((0, 1), dtype=torch.float32, device=dev),
+                        scaling_step=torch.empty((0, 1), dtype=torch.float32, device=dev),
+                        rotation_mean=empty_r,
+                        rotation_std=empty_r,
+                        rotation_quant_adjustment=empty_rq,
+                        rotation_step=empty_rq,
+                        hash_feature=None,
+                        raw_logits=None,
+                        norm_stats=norm_stats,
+                        mode=mode,
+                        scale_domain=cfg.scale_domain,
+                        std_parameterization="standard_deviation",
+                        scale_step_mode=cfg.scale_step_mode,
+                        gmm_components=int(cfg.gmm_components),
+                    )
+
+                if deterministic_chunked and n > eff_chunk:
+                    s_m_list, s_s_list, rq_s_list, st_s_list = [], [], [], []
+                    r_m_list, r_s_list, rq_r_list, st_r_list = [], [], [], []
+                    for start in range(0, n, eff_chunk):
+                        end = min(n, start + eff_chunk)
+                        sm, ss, rqs, sts, rm, rs, rqr, str_ = self._run_chunk(
+                            geom_cache.pos_feats[start:end],
+                            geom_cache.bar_ell_d[start:end],
+                        )
+                        s_m_list.append(sm); s_s_list.append(ss)
+                        rq_s_list.append(rqs); st_s_list.append(sts)
+                        if cfg.rotation_dim > 0:
+                            assert rm is not None and rs is not None and rqr is not None and str_ is not None
+                            r_m_list.append(rm); r_s_list.append(rs)
+                            rq_r_list.append(rqr); st_r_list.append(str_)
+                    s_mean = torch.cat(s_m_list, dim=0)
+                    s_std = torch.cat(s_s_list, dim=0)
+                    raw_q_s = torch.cat(rq_s_list, dim=0)
+                    s_step = torch.cat(st_s_list, dim=0)
+                    if cfg.rotation_dim > 0:
+                        r_mean = torch.cat(r_m_list, dim=0)
+                        r_std = torch.cat(r_s_list, dim=0)
+                        raw_q_r = torch.cat(rq_r_list, dim=0)
+                        r_step = torch.cat(st_r_list, dim=0)
+                    else:
+                        r_mean = r_std = raw_q_r = r_step = None
+                else:
+                    s_mean, s_std, raw_q_s, s_step, r_mean, r_std, raw_q_r, r_step = self._run_chunk(
+                        geom_cache.pos_feats,
+                        geom_cache.bar_ell_d,
+                    )
+
+                out_stats = dict(norm_stats) if isinstance(norm_stats, dict) else {}
+                if return_stats or mode in ("eval", "encode", "decode"):
+                    out_stats.update(
+                        {
+                            "l0_ratio": float(geom_cache.l0_ratio),
+                            "log_d_med": float(geom_cache.log_d_med),
+                            "voxel_step": float(geom_cache.voxel_step),
+                        }
+                    )
+
+                return EntropyParameters(
+                    feature_mean=f_mean_1.expand(n, -1),
+                    feature_std=f_std_1.expand(n, -1),
+                    scaling_mean=s_mean,
+                    scaling_std=s_std,
+                    feature_quant_adjustment=raw_q_f_1.expand(n, -1),
+                    scaling_quant_adjustment=raw_q_s,
+                    feature_step=f_step_1.expand(n, -1),
+                    scaling_step=s_step,
+                    rotation_mean=r_mean,
+                    rotation_std=r_std,
+                    rotation_quant_adjustment=raw_q_r,
+                    rotation_step=r_step,
+                    hash_feature=None,
+                    raw_logits=None,
+                    norm_stats=(out_stats if out_stats else None),
+                    mode=mode,
+                    scale_domain=cfg.scale_domain,
+                    std_parameterization="standard_deviation",
+                    scale_step_mode=cfg.scale_step_mode,
+                    gmm_components=int(cfg.gmm_components),
+                )
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
+
 class SmolEntropyContextModel(nn.Module):
-    """Hash-free global entropy parameter model (Global 1-GMM / GMM + global scalar steps)."""
+    """Hash-free entropy parameter model (Global 1-GMM or Local Position Geometric Context)."""
 
     def __init__(
         self,
@@ -954,11 +1260,20 @@ class SmolEntropyContextModel(nn.Module):
         self.config = config if config is not None else SmolEntropyContextConfig()
         target_dev = torch.device(device)
         self.hash_grid: Optional[nn.Module] = None
-        self.mlp_h = SmolGlobalEntropyParams(config=self.config.mlp_config).to(target_dev)
+        self._geom_cache: Optional[PositionGeometryCache] = None
+        if self.config.context_mode == "local_pos_geom":
+            self.mlp_h: nn.Module = SmolLocalPosGeomEntropyParams(
+                config=self.config.mlp_config,
+                pos_hidden_dim=self.config.pos_hidden_dim,
+                knn_k=self.config.knn_k,
+                morton_window=self.config.morton_window,
+            ).to(target_dev)
+        else:
+            self.mlp_h = SmolGlobalEntropyParams(config=self.config.mlp_config).to(target_dev)
 
     @property
     def context_mode(self) -> str:
-        return "global_gmm"
+        return str(self.config.context_mode)
 
     @property
     def uses_hash_grid(self) -> bool:
@@ -967,6 +1282,39 @@ class SmolEntropyContextModel(nn.Module):
     @property
     def has_hash_bound(self) -> bool:
         return False
+
+    @property
+    def geom_cache(self) -> Optional[PositionGeometryCache]:
+        return self._geom_cache
+
+    def clear_geometry_cache(self) -> None:
+        self._geom_cache = None
+
+    @torch.no_grad()
+    def refresh_geometry_cache(
+        self,
+        xyz: torch.Tensor,
+        aabb: Optional[SmolAABB] = None,
+        morton_codes: Optional[torch.Tensor] = None,
+        depth: int = DEFAULT_OCTREE_DEPTH,
+        freeze: bool = False,
+        step: int = -1,
+    ) -> Optional[PositionGeometryCache]:
+        """Build and cache deterministic All->All 8-NN edge features and L0/L1 partition."""
+        if self.config.context_mode != "local_pos_geom":
+            return None
+        cache = build_position_geometry_cache(
+            xyz=xyz,
+            aabb=aabb,
+            morton_codes=morton_codes,
+            depth=int(depth),
+            k=int(self.config.knn_k),
+            window_each=int(self.config.morton_window),
+            is_frozen=bool(freeze),
+            built_step=int(step),
+        )
+        self._geom_cache = cache
+        return cache
 
     def init_hash_bound_from_xyz(
         self,
@@ -980,7 +1328,7 @@ class SmolEntropyContextModel(nn.Module):
     def parameter_summary(self) -> Dict[str, Any]:
         mlp_sum = self.mlp_h.parameter_summary()
         return {
-            "context_mode": "global_gmm",
+            "context_mode": str(self.config.context_mode),
             "hash_grid": {
                 "total_params": 0,
                 "latent_float32_bytes": 0,
@@ -1002,9 +1350,12 @@ class SmolEntropyContextModel(nn.Module):
         return_hash_feature: bool = False,
         return_raw_logits: bool = False,
         return_stats: bool = False,
+        aabb: Optional[SmolAABB] = None,
+        morton_codes: Optional[torch.Tensor] = None,
+        geom_cache: Optional[PositionGeometryCache] = None,
     ) -> EntropyParameters:
         """Unified probability and step predictor shared by train, encode, and decode."""
-        _ = (hash_bound, coords_normalized, detach_coords, return_stats)
+        _ = (hash_bound, coords_normalized, detach_coords)
         if mode not in _VALID_PREDICT_MODES:
             raise ValueError(
                 f"Unsupported mode {mode!r}; expected one of {sorted(_VALID_PREDICT_MODES)}."
@@ -1014,6 +1365,46 @@ class SmolEntropyContextModel(nn.Module):
         if not isinstance(xyz, torch.Tensor):
             raise TypeError(f"xyz must be a torch.Tensor, got {type(xyz).__name__}.")
         num_pts = int(xyz.shape[0]) if xyz.ndim >= 1 else 0
+        if self.config.context_mode == "local_pos_geom":
+            assert isinstance(self.mlp_h, SmolLocalPosGeomEntropyParams)
+            if geom_cache is not None:
+                active_cache = geom_cache
+            elif mode in ("encode", "decode"):
+                # Always build fresh deterministic cache directly from codec coordinates
+                active_cache = build_position_geometry_cache(
+                    xyz=xyz.detach(),
+                    aabb=aabb,
+                    morton_codes=morton_codes,
+                    depth=DEFAULT_OCTREE_DEPTH,
+                    k=int(self.config.knn_k),
+                    window_each=int(self.config.morton_window),
+                    is_frozen=True,
+                )
+            else:
+                if (
+                    self._geom_cache is not None
+                    and self._geom_cache.num_pts == num_pts
+                    and self._geom_cache.pos_feats.device == xyz.device
+                ):
+                    active_cache = self._geom_cache
+                else:
+                    active_cache = self.refresh_geometry_cache(
+                        xyz=xyz.detach(),
+                        aabb=aabb,
+                        morton_codes=morton_codes,
+                        depth=DEFAULT_OCTREE_DEPTH,
+                        freeze=(morton_codes is not None),
+                    )
+                    assert active_cache is not None
+            return self.mlp_h(
+                geom_cache=active_cache,
+                norm_stats=None,
+                mode=mode,
+                chunk_size=chunk_size,
+                return_hash_feature=return_hash_feature,
+                return_raw_logits=return_raw_logits,
+                return_stats=return_stats,
+            )
         return self.mlp_h(
             num_pts=num_pts,
             norm_stats=None,

@@ -44,6 +44,7 @@ from utils.smol_entropy_model import (
     SmolEntropyContextConfig,
     SmolEntropyContextModel,
     SmolGlobalEntropyParams,
+    SmolLocalPosGeomEntropyParams,
     SmolProbabilityMLP,
     SmolProbabilityMLPConfig,
 )
@@ -67,9 +68,12 @@ SMOLAC_MAGIC = b"SMOLAC01"
 SMOLAC_VERSION = 1
 SMOLGE_MAGIC = b"SMOLGE01"
 SMOLGE_VERSION = 1
+SMOLGE02_MAGIC = b"SMOLGE02"
+SMOLGE02_VERSION = 1
 _GLOBAL_HEADER_STRUCT = struct.Struct("<8sHHQIIII")
 _BLOCK_HEADER_STRUCT = struct.Struct("<QQiiIQ")
 _SMOLGE_HEADER_STRUCT = struct.Struct("<8sHBBBBBHfffffff")
+_SMOLGE02_HEADER_STRUCT = struct.Struct("<8sHBBBBBBHHIfffffff")
 
 MAX_SYMBOL_SPAN = 32_767  # K = span + 1 <= 32768, Lp = span + 2 <= 32769
 MAX_ABS_SYMBOL = (1 << 23) - 1  # 8_388_607: exact half-integer float32 mantissa
@@ -930,58 +934,185 @@ def decode_attributes(
 
 
 def serialize_mlp_h_weights(
-    mlp_h: SmolGlobalEntropyParams,
+    mlp_h: Union[SmolGlobalEntropyParams, SmolLocalPosGeomEntropyParams],
     mlp_dtype: str = "float32",
 ) -> bytes:
-    """Serialize hash-free global entropy parameters (SMOLGE01 compact binary format)."""
-    if not isinstance(mlp_h, SmolGlobalEntropyParams):
-        raise TypeError(f"Expected SmolGlobalEntropyParams, got {type(mlp_h).__name__}.")
+    """Serialize hash-free entropy parameters (SMOLGE01 global or SMOLGE02 local_pos_geom)."""
     if mlp_dtype not in SUPPORTED_MLP_DTYPES:
         raise ValueError(
             f"Unsupported mlp_dtype {mlp_dtype!r}; expected one of {SUPPORTED_MLP_DTYPES}."
         )
-    cfg = mlp_h.config
     dtype_code = 1 if mlp_dtype == "float16" else 0
-    step_mode_code = 1 if cfg.scale_step_mode == "dual" else 0
     np_dtype = np.dtype("<f2") if mlp_dtype == "float16" else np.dtype("<f4")
-    raw_np = (
-        mlp_h.raw_logits.detach()
-        .to(device="cpu", dtype=_MLP_DTYPE_MAP[mlp_dtype])
-        .contiguous()
-        .numpy()
-        .astype(np_dtype, copy=False)
+    torch_dtype = _MLP_DTYPE_MAP[mlp_dtype]
+
+    if isinstance(mlp_h, SmolGlobalEntropyParams):
+        cfg = mlp_h.config
+        step_mode_code = 1 if cfg.scale_step_mode == "dual" else 0
+        raw_np = (
+            mlp_h.raw_logits.detach()
+            .to(device="cpu", dtype=torch_dtype)
+            .contiguous()
+            .numpy()
+            .astype(np_dtype, copy=False)
+        )
+        header = _SMOLGE_HEADER_STRUCT.pack(
+            SMOLGE_MAGIC,
+            int(SMOLGE_VERSION),
+            int(dtype_code),
+            int(cfg.feat_dim),
+            int(cfg.rotation_dim),
+            int(cfg.gmm_components),
+            int(step_mode_code),
+            int(raw_np.size),
+            float(cfg.sigma_min),
+            float(cfg.q_min),
+            float(cfg.q_base_feature),
+            float(cfg.q_base_scaling),
+            float(cfg.q_base_rotation),
+            float(cfg.effective_q_base_s1),
+            float(cfg.effective_q_base_delta),
+        )
+        return header + raw_np.tobytes()
+
+    if isinstance(mlp_h, SmolLocalPosGeomEntropyParams):
+        cfg = mlp_h.config
+        step_mode_code = 1 if cfg.scale_step_mode == "dual" else 0
+        chunks: List[bytes] = []
+        total_params = 0
+        for _, tensor in mlp_h.ordered_serialized_tensors():
+            arr = (
+                tensor.detach()
+                .to(device="cpu", dtype=torch_dtype)
+                .contiguous()
+                .reshape(-1)
+                .numpy()
+                .astype(np_dtype, copy=False)
+            )
+            chunks.append(arr.tobytes())
+            total_params += int(arr.size)
+        header = _SMOLGE02_HEADER_STRUCT.pack(
+            SMOLGE02_MAGIC,
+            int(SMOLGE02_VERSION),
+            int(dtype_code),
+            int(cfg.feat_dim),
+            int(cfg.rotation_dim),
+            int(cfg.gmm_components),
+            int(step_mode_code),
+            int(mlp_h.knn_k),
+            int(mlp_h.pos_hidden_dim),
+            int(mlp_h.morton_window),
+            int(total_params),
+            float(cfg.sigma_min),
+            float(cfg.q_min),
+            float(cfg.q_base_feature),
+            float(cfg.q_base_scaling),
+            float(cfg.q_base_rotation),
+            float(cfg.effective_q_base_s1),
+            float(cfg.effective_q_base_delta),
+        )
+        return header + b"".join(chunks)
+
+    raise TypeError(
+        f"Expected SmolGlobalEntropyParams or SmolLocalPosGeomEntropyParams, got {type(mlp_h).__name__}."
     )
-    header = _SMOLGE_HEADER_STRUCT.pack(
-        SMOLGE_MAGIC,
-        int(SMOLGE_VERSION),
-        int(dtype_code),
-        int(cfg.feat_dim),
-        int(cfg.rotation_dim),
-        int(cfg.gmm_components),
-        int(step_mode_code),
-        int(raw_np.size),
-        float(cfg.sigma_min),
-        float(cfg.q_min),
-        float(cfg.q_base_feature),
-        float(cfg.q_base_scaling),
-        float(cfg.q_base_rotation),
-        float(cfg.effective_q_base_s1),
-        float(cfg.effective_q_base_delta),
-    )
-    return header + raw_np.tobytes()
 
 
 def deserialize_mlp_h_weights(
     payload: Union[bytes, bytearray, memoryview],
     device: Union[str, torch.device] = "cuda",
-) -> Tuple[SmolGlobalEntropyParams, Dict[str, Any]]:
-    """Restore standalone SmolGlobalEntropyParams (SMOLGE01) into float32 weights."""
+) -> Tuple[Union[SmolGlobalEntropyParams, SmolLocalPosGeomEntropyParams], Dict[str, Any]]:
+    """Restore standalone SMOLGE01 (global) or SMOLGE02 (local_pos_geom) entropy parameters into float32."""
     if not isinstance(payload, (bytes, bytearray, memoryview)):
         raise TypeError(f"payload must be bytes-like, got {type(payload).__name__}.")
     raw_bytes = bytes(payload)
     target_dev = torch.device(device)
+
+    if raw_bytes.startswith(SMOLGE02_MAGIC):
+        if len(raw_bytes) < _SMOLGE02_HEADER_STRUCT.size:
+            raise ValueError("Truncated SMOLGE02 entropy parameter payload.")
+        (
+            magic,
+            version,
+            dtype_code,
+            feat_dim,
+            rotation_dim,
+            gmm_components,
+            step_mode_code,
+            knn_k,
+            pos_hidden_dim,
+            morton_window,
+            total_params,
+            sigma_min,
+            q_min,
+            q_base_feature,
+            q_base_scaling,
+            q_base_rotation,
+            q_base_s1,
+            q_base_delta,
+        ) = _SMOLGE02_HEADER_STRUCT.unpack_from(raw_bytes, 0)
+        if magic != SMOLGE02_MAGIC or int(version) != SMOLGE02_VERSION:
+            raise ValueError(f"Unsupported SMOLGE02 version {version!r}.")
+        if int(dtype_code) == 1:
+            mlp_dtype = "float16"
+            np_dtype = np.dtype("<f2")
+        elif int(dtype_code) == 0:
+            mlp_dtype = "float32"
+            np_dtype = np.dtype("<f4")
+        else:
+            raise ValueError(f"Unsupported SMOLGE02 dtype_code {dtype_code!r}.")
+        scale_step_mode = "dual" if int(step_mode_code) == 1 else "shared"
+        cfg = SmolProbabilityMLPConfig(
+            feat_dim=int(feat_dim),
+            sigma_min=float(sigma_min),
+            q_min=float(q_min),
+            q_base_feature=float(q_base_feature),
+            q_base_scaling=float(q_base_scaling),
+            scale_step_mode=scale_step_mode,
+            q_base_s1=(float(q_base_s1) if scale_step_mode == "dual" else None),
+            q_base_delta=(float(q_base_delta) if scale_step_mode == "dual" else None),
+            rotation_dim=int(rotation_dim),
+            q_base_rotation=float(q_base_rotation),
+            gmm_components=int(gmm_components),
+        )
+        mod = SmolLocalPosGeomEntropyParams(
+            config=cfg,
+            pos_hidden_dim=int(pos_hidden_dim),
+            knn_k=int(knn_k),
+            morton_window=int(morton_window),
+        ).to(device=target_dev, dtype=torch.float32)
+        tensors = mod.ordered_serialized_tensors()
+        expected_params = sum(int(t.numel()) for _, t in tensors)
+        if int(total_params) != expected_params:
+            raise ValueError(
+                f"SMOLGE02 param count mismatch: header={total_params}, expected={expected_params}."
+            )
+        body = raw_bytes[_SMOLGE02_HEADER_STRUCT.size :]
+        expected_body_bytes = int(total_params) * int(np_dtype.itemsize)
+        if len(body) != expected_body_bytes:
+            raise ValueError(
+                f"SMOLGE02 body length mismatch: got {len(body)}, expected {expected_body_bytes}."
+            )
+        flat_f32 = np.frombuffer(body, dtype=np_dtype).astype(np.float32, copy=True)
+        offset = 0
+        with torch.no_grad():
+            for _, tensor in tensors:
+                cnt = int(tensor.numel())
+                sl = flat_f32[offset : offset + cnt].reshape(tuple(tensor.shape))
+                tensor.copy_(torch.from_numpy(sl).to(device=target_dev, dtype=torch.float32))
+                offset += cnt
+        mod.eval()
+        return mod, {
+            "mlp_dtype": mlp_dtype,
+            "context_mode": "local_pos_geom",
+            "pos_hidden_dim": int(pos_hidden_dim),
+            "knn_k": int(knn_k),
+            "morton_window": int(morton_window),
+            "config": cfg.to_dict(),
+        }
+
     if not raw_bytes.startswith(SMOLGE_MAGIC) or len(raw_bytes) < _SMOLGE_HEADER_STRUCT.size:
-        raise ValueError("Invalid or truncated SMOLGE01 global entropy parameter payload.")
+        raise ValueError("Invalid or truncated SMOLGE01/SMOLGE02 entropy parameter payload.")
     (
         magic,
         version,
@@ -1056,8 +1187,15 @@ def _build_entropy_context_from_serialized(
         raise ValueError(f"Expected empty hash_bytes in hash-free mode, got {len(hash_bytes)} bytes.")
     restored_mlp, mlp_meta = deserialize_mlp_h_weights(mlp_h_bytes, device=target_dev)
     got_mc = restored_mlp.config
+    got_mode = str(mlp_meta.get("context_mode", "global_gmm"))
     if context_config is None:
-        resolved_cfg = SmolEntropyContextConfig(mlp_config=got_mc)
+        resolved_cfg = SmolEntropyContextConfig(
+            mlp_config=got_mc,
+            context_mode=got_mode,
+            pos_hidden_dim=int(mlp_meta.get("pos_hidden_dim", 16)),
+            knn_k=int(mlp_meta.get("knn_k", 8)),
+            morton_window=int(mlp_meta.get("morton_window", 32)),
+        )
     else:
         exp_mc = context_config.mlp_config
         if (
@@ -1065,6 +1203,7 @@ def _build_entropy_context_from_serialized(
             or exp_mc.rotation_dim != got_mc.rotation_dim
             or exp_mc.gmm_components != got_mc.gmm_components
             or exp_mc.scale_step_mode != got_mc.scale_step_mode
+            or str(context_config.context_mode) != got_mode
             or not math.isclose(exp_mc.sigma_min, got_mc.sigma_min, rel_tol=1e-6, abs_tol=1e-9)
             or not math.isclose(exp_mc.q_min, got_mc.q_min, rel_tol=1e-6, abs_tol=1e-9)
             or not math.isclose(exp_mc.q_base_feature, got_mc.q_base_feature, rel_tol=1e-6, abs_tol=1e-9)
@@ -1072,7 +1211,7 @@ def _build_entropy_context_from_serialized(
             or not math.isclose(exp_mc.q_base_rotation, got_mc.q_base_rotation, rel_tol=1e-6, abs_tol=1e-9)
         ):
             raise ValueError(
-                f"Serialized global entropy config mismatches context_config.mlp_config: {got_mc} != {exp_mc}."
+                f"Serialized entropy config mismatches context_config: mode={got_mode} vs {context_config.context_mode}, {got_mc} != {exp_mc}."
             )
         resolved_cfg = SmolEntropyContextConfig(
             mlp_config=got_mc,
@@ -1080,6 +1219,11 @@ def _build_entropy_context_from_serialized(
             mlp_h_lr_final=context_config.mlp_h_lr_final,
             lr_horizon=context_config.lr_horizon,
             lr_start_step=context_config.lr_start_step,
+            context_mode=got_mode,
+            pos_hidden_dim=int(mlp_meta.get("pos_hidden_dim", context_config.pos_hidden_dim)),
+            knn_k=int(mlp_meta.get("knn_k", context_config.knn_k)),
+            morton_window=int(mlp_meta.get("morton_window", context_config.morton_window)),
+            topology_refresh_interval=int(context_config.topology_refresh_interval),
         )
     ctx = SmolEntropyContextModel(config=resolved_cfg, device=target_dev)
     ctx.mlp_h = restored_mlp

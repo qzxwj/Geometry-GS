@@ -771,6 +771,25 @@ if __name__ == "__main__":
         help="Number of Gaussian mixture components per channel in global entropy model (default 1: single Gaussian).",
     )
     parser.add_argument(
+        "--smol_entropy_context_mode",
+        type=str,
+        choices=["global_gmm", "local_pos_geom"],
+        default="global_gmm",
+        help="Hash-free entropy context mode ('global_gmm' baseline or 'local_pos_geom' PositionEncoder+MLP_0).",
+    )
+    parser.add_argument(
+        "--smol_pos_hidden_dim",
+        type=int,
+        default=16,
+        help="Hidden dimension d for LocalGeometricPositionEncoder and MLP_0 (default 16).",
+    )
+    parser.add_argument(
+        "--smol_topology_refresh_interval",
+        type=int,
+        default=500,
+        help="Stage 4 (22k-30k) topology refresh interval in steps for local_pos_geom (default 500).",
+    )
+    parser.add_argument(
         "--smol_stage3_prune_mode",
         type=str,
         choices=["opacity", "d_l1_rel", "d_l1_abs"],

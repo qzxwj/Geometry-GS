@@ -561,6 +561,69 @@ class SmolGaussianModel(nn.Module):
             "v_rp_max_abs": float(v_rp.abs().max().item()) if v_rp.numel() > 0 else 0.0,
         }
 
+    @torch.no_grad()
+    def recanonicalize_rodrigues_o24(
+        self,
+        canon_domain: str = DEFAULT_ROTATION_CANON_DOMAIN,
+    ) -> Dict[str, Any]:
+        """Exact Sigma-invariant O24 re-canonicalization for existing Classical RP v_rp + log_scales.
+
+        Restores strict descending axis order (s0 >= s1 >= s2) and v_rp in [-1, 1]^3 at Stage 5 entry
+        without altering any rendered 3D Gaussian covariance matrix Sigma = R diag(s^2) R^T.
+        """
+        if not self.use_explicit_rotation or self._explicit_rotation is None:
+            return {"applied": False, "reason": "no_explicit_rotation"}
+        if self.rotation_param_mode != "rodrigues_rp":
+            return {"applied": False, "reason": f"mode={self.rotation_param_mode}"}
+        if self.scale_param_mode != "unordered_log" and canon_domain == "o24":
+            return {"applied": False, "reason": f"scale_mode={self.scale_param_mode}"}
+
+        from utils.smol_quantization import v_rp_to_quaternion
+
+        old_s = self._scaling_controller.detach()
+        old_r = self._explicit_rotation.detach()
+        pct_unordered_before = float(
+            (~((old_s[:, 0] >= old_s[:, 1]) & (old_s[:, 1] >= old_s[:, 2]))).float().mean().item() * 100.0
+        ) if old_s.shape[0] > 0 else 0.0
+        pct_oob_before = float(
+            (old_r.abs().max(dim=-1).values > 1.0).float().mean().item() * 100.0
+        ) if old_r.shape[0] > 0 else 0.0
+
+        q_unit = v_rp_to_quaternion(old_r)
+        new_v_rp, new_log_s = regularize_rotation_to_v_rp(
+            raw_quat=q_unit,
+            log_scales=old_s,
+            canon_domain=canon_domain,
+        )
+        if self.optimizer is not None:
+            self.replace_tensor_to_optimizer(
+                new_v_rp.to(device=self.device, dtype=torch.float32),
+                "explicit_rotation",
+            )
+            if canon_domain == "o24":
+                self.replace_tensor_to_optimizer(
+                    new_log_s.to(device=self.device, dtype=torch.float32),
+                    "scaling_controller",
+                )
+        else:
+            self._explicit_rotation = nn.Parameter(
+                new_v_rp.to(device=self.device, dtype=torch.float32).requires_grad_(True)
+            )
+            if canon_domain == "o24":
+                self._scaling_controller = nn.Parameter(
+                    new_log_s.to(device=self.device, dtype=torch.float32).requires_grad_(True)
+                )
+
+        self.validate_dynamic_state(check_optimizer=(self.optimizer is not None))
+        return {
+            "applied": True,
+            "canon_domain": str(canon_domain),
+            "num_gaussians": int(self.num_gaussians),
+            "pct_unordered_before": pct_unordered_before,
+            "pct_v_rp_oob_before": pct_oob_before,
+            "v_rp_max_abs_after": float(new_v_rp.abs().max().item()) if new_v_rp.numel() > 0 else 0.0,
+        }
+
     @property
     def get_opacity_mlp(self) -> nn.Module:
         return self.attribute_decoder.mlp_opacity
@@ -891,12 +954,22 @@ class SmolGaussianModel(nn.Module):
         xyz: Optional[torch.Tensor] = None,
         **kwargs: Any,
     ) -> EntropyParameters:
-        """Predict feature and log-scale probability parameters + shared steps."""
+        """Predict feature, log-scale, and rotation probability parameters + quantization steps."""
         if self.entropy_context is None:
             raise RuntimeError(
                 "entropy_context is not attached. Call attach_entropy_context() first."
             )
-        target_xyz = self._xyz if xyz is None else xyz
+        use_model_xyz = xyz is None
+        target_xyz = self._xyz if use_model_xyz else xyz
+        if "aabb" not in kwargs and self.aabb is not None:
+            kwargs["aabb"] = self.aabb
+        if (
+            "morton_codes" not in kwargs
+            and use_model_xyz
+            and self.geometry_committed
+            and self._committed_morton_codes is not None
+        ):
+            kwargs["morton_codes"] = self._committed_morton_codes
         return self.entropy_context.predict_entropy_parameters(target_xyz, **kwargs)
 
     def verify_optimizer_registration(self) -> None:

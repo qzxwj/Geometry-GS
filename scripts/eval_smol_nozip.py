@@ -352,6 +352,9 @@ def evaluate_ckpt_nozip(
         mode="encode",
         detach_coords=True,
         chunk_size=int(DEFAULT_CONTEXT_BATCH_SIZE),
+        aabb=geo_dec.aabb,
+        morton_codes=geo_dec.morton_codes,
+        return_stats=True,
     )
     quantized_log_scaling, scaling_symbols = hard_quantization(
         raw=model._scaling_controller.detach(),
@@ -557,7 +560,9 @@ def evaluate_ckpt_nozip(
         "f_step_mean": float(f_step.mean().item()),
         "f_step_p50": float(f_step.quantile(0.5).item()),
         "s_step_mean": float(s_step.mean().item()),
+        "s_step_p10": float(s_step.quantile(0.1).item()),
         "s_step_p50": float(s_step.quantile(0.5).item()),
+        "s_step_p90": float(s_step.quantile(0.9).item()),
         "s1_step_mean": float(s1_step.mean().item()),
         "s1_step_p50": float(s1_step.quantile(0.5).item()),
         "delta_step_mean": float(delta_step.mean().item()),
@@ -600,7 +605,9 @@ def evaluate_ckpt_nozip(
             {
                 "q_base_rotation": float(ser_ctx.mlp_h.config.q_base_rotation),
                 "r_step_mean": float(r_step.mean().item()),
+                "r_step_p10": float(r_step.quantile(0.1).item()),
                 "r_step_p50": float(r_step.quantile(0.5).item()),
+                "r_step_p90": float(r_step.quantile(0.9).item()),
                 "r_cond_std_mean": r_cond_std,
                 "r_raw_std_mean": r_raw_std,
                 "r_cond_raw_ratio": float(r_cond_std / max(1e-9, r_raw_std)),
@@ -608,6 +615,67 @@ def evaluate_ckpt_nozip(
                 "rotation_bitexact_roundtrip": True,
             }
         )
+    if ser_ctx.context_mode == "local_pos_geom":
+        from utils.smol_geom_context import build_position_geometry_cache
+
+        if isinstance(ep.norm_stats, dict):
+            for k_stat in (
+                "l0_ratio",
+                "log_d_med",
+                "voxel_step",
+            ):
+                if k_stat in ep.norm_stats:
+                    entropy_diag[k_stat] = float(ep.norm_stats[k_stat])
+        eval_cache = build_position_geometry_cache(
+            xyz=canonical_xyz,
+            aabb=geo_dec.aabb,
+            morton_codes=geo_dec.morton_codes,
+            depth=int(geo_dec.depth),
+            k=int(ser_ctx.config.knn_k),
+            window_each=int(ser_ctx.config.morton_window),
+            is_frozen=True,
+        )
+        l0_mask = eval_cache.l0_mask
+        l1_mask = ~l0_mask
+        n0 = int(l0_mask.sum().item())
+        n1 = int(l1_mask.sum().item())
+        entropy_diag["l0_num_pts"] = n0
+        entropy_diag["l1_num_pts"] = n1
+        entropy_diag["l0_ratio"] = float(eval_cache.l0_ratio)
+        if n0 > 0:
+            entropy_diag["l0_scaling_nll_bps"] = float(nll["bits_s"][l0_mask].sum().item() / n0)
+            if use_explicit_rotation and nll.get("bits_r") is not None:
+                entropy_diag["l0_rotation_nll_bps"] = float(nll["bits_r"][l0_mask].sum().item() / n0)
+        if n1 > 0:
+            entropy_diag["l1_scaling_nll_bps"] = float(nll["bits_s"][l1_mask].sum().item() / n1)
+            if use_explicit_rotation and nll.get("bits_r") is not None:
+                entropy_diag["l1_rotation_nll_bps"] = float(nll["bits_r"][l1_mask].sum().item() / n1)
+        # Also verify exact decode-mode context prediction bit-exactness against encode-mode
+        ep_dec = ser_ctx.predict_entropy_parameters(
+            xyz=canonical_xyz,
+            mode="decode",
+            detach_coords=True,
+            chunk_size=int(DEFAULT_CONTEXT_BATCH_SIZE),
+            aabb=geo_dec.aabb,
+            morton_codes=geo_dec.morton_codes,
+        )
+        if not (
+            bool(torch.equal(ep.scaling_mean, ep_dec.scaling_mean))
+            and bool(torch.equal(ep.scaling_std, ep_dec.scaling_std))
+            and bool(torch.equal(ep.scaling_step, ep_dec.scaling_step))
+            and (
+                (not use_explicit_rotation)
+                or (
+                    ep.rotation_mean is not None
+                    and ep_dec.rotation_mean is not None
+                    and bool(torch.equal(ep.rotation_mean, ep_dec.rotation_mean))
+                    and bool(torch.equal(ep.rotation_std, ep_dec.rotation_std))
+                    and bool(torch.equal(ep.rotation_step, ep_dec.rotation_step))
+                )
+            )
+        ):
+            raise RuntimeError("LocalPosGeom encode vs decode context prediction mismatch!")
+        entropy_diag["context_encode_decode_bitexact"] = True
     mlp_diag = _inspect_mlp_activations(inf_model) if with_mlp_diag else None
 
     total_ms = (time.perf_counter() - t_all0) * 1000.0
