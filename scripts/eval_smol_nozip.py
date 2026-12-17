@@ -329,10 +329,10 @@ def evaluate_ckpt_nozip(
     _sync_cuda(device)
     geo_ms = (time.perf_counter() - t0) * 1000.0
 
-    # 2. Real 1-bit Binary Hash Grid + serialized MLP_h + serialized Decoder MLPs in memory
+    # 2. Hash-free serialized global entropy parameters + serialized Decoder MLPs in memory
     _sync_cuda(device)
     t0 = time.perf_counter()
-    hash_bytes = export_binary_hash(model.entropy_context.hash_grid, include_bound=True)
+    hash_bytes = b""
     mlp_h_bytes = serialize_mlp_h_weights(model.entropy_context.mlp_h, mlp_dtype=mlp_dtype)
     decoder_mlps_bytes = serialize_decoder_mlps(model.attribute_decoder, mlp_dtype=mlp_dtype)
     _sync_cuda(device)
@@ -461,7 +461,8 @@ def evaluate_ckpt_nozip(
             raise RuntimeError("Explicit rotation arithmetic decode roundtrip mismatch!")
         quantized_rotation = dec_quant_rot
     use_gmm2 = int(ser_ctx.config.mlp_config.gmm_components) > 1
-    if use_gmm2:
+    verify_all_streams_roundtrip = use_gmm2 or (not ser_ctx.uses_hash_grid)
+    if verify_all_streams_roundtrip:
         dec_scale_syms, dec_quant_scale, _ = decode_attributes(
             payload=scaling_bytes,
             mean=ep.scaling_mean,
@@ -575,7 +576,10 @@ def evaluate_ckpt_nozip(
         "feature_nll_bps": float(nll["bits_f"].sum().item() / max(1, num_pts)),
         "scaling_nll_bps": float(nll["bits_s"].sum().item() / max(1, num_pts)),
     }
+    entropy_diag["context_mode"] = str(ser_ctx.context_mode)
     entropy_diag["gmm_components"] = int(ser_ctx.mlp_h.config.gmm_components)
+    if verify_all_streams_roundtrip:
+        entropy_diag["all_streams_bitexact_roundtrip"] = True
     if use_gmm2:
         entropy_diag["gmm_bitexact_roundtrip"] = True
         for prefix, m1, s1, m2, s2, w1 in (

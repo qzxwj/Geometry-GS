@@ -175,7 +175,6 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
                 or ec_cfg.mlp_config.rotation_dim != expected_rot_dim
             ):
                 ec_cfg = SmolEntropyContextConfig(
-                    hash_config=ec_cfg.hash_config,
                     mlp_config=SmolProbabilityMLPConfig(
                         input_dim=ec_cfg.mlp_config.input_dim,
                         hidden_dim=ec_cfg.mlp_config.hidden_dim,
@@ -192,8 +191,6 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
                         q_base_rotation=ec_cfg.mlp_config.q_base_rotation,
                         gmm_components=ec_cfg.mlp_config.gmm_components,
                     ),
-                    hash_lr_init=ec_cfg.hash_lr_init,
-                    hash_lr_final=ec_cfg.hash_lr_final,
                     mlp_h_lr_init=ec_cfg.mlp_h_lr_init,
                     mlp_h_lr_final=ec_cfg.mlp_h_lr_final,
                     lr_horizon=ec_cfg.lr_horizon,
@@ -202,13 +199,11 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
                 self.config.entropy_context_config = ec_cfg
             model.attach_entropy_context(
                 config=ec_cfg,
-                init_hash_bound=True,
+                init_hash_bound=False,
                 register_in_optimizer=True,
             )
             newly_attached = True
         else:
-            if not model.entropy_context.has_hash_bound and model.num_gaussians > 0:
-                model.entropy_context.init_hash_bound_from_xyz(model._xyz.detach())
             model.verify_optimizer_registration()
             newly_attached = False
 
@@ -217,7 +212,8 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
             "global_step": int(global_step),
             "newly_attached": bool(newly_attached),
             "num_gaussians": int(model.num_gaussians),
-            "hash_bound": model.entropy_context.get_hash_bound().to_dict(),
+            "context_mode": "global_gmm",
+            "hash_bound": None,
             "rotation_conversion": rot_conv_info,
         }
         self._entered_info = info
@@ -349,16 +345,6 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
                     else None
                 ),
             )
-
-        if (
-            nll_start is not None
-            and not self._hash_bound_refreshed_after_warmup
-            and int(global_step) == int(nll_start)
-            and not bool(model.geometry_committed)
-            and model.num_gaussians > 0
-        ):
-            model.entropy_context.init_hash_bound_from_xyz(model._xyz.detach())
-            self._hash_bound_refreshed_after_warmup = True
 
         batch = prepare_compression_batch(
             model=model,

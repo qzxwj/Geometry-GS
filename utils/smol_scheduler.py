@@ -684,8 +684,25 @@ class SmolTrainerConfig:
     stage3_d1_prune: SmolStage3D1PruningConfig = field(
         default_factory=SmolStage3D1PruningConfig
     )
+    stage2_d1_start_step: int = 2000
+    stage2_d1_interval: int = 1500
+    stage2_d1_stop_step: int = 12500
+    stage2_d1_prune: SmolStage3D1PruningConfig = field(
+        default_factory=lambda: SmolStage3D1PruningConfig(
+            mode="d_l1_abs",
+            threshold=2e-8,
+            max_round_prune_frac=0.35,
+            stop_step=12500,
+        )
+    )
 
     def __post_init__(self) -> None:
+        if int(self.stage2_d1_interval) < 0:
+            raise ValueError(f"stage2_d1_interval must be >= 0, got {self.stage2_d1_interval}.")
+        if int(self.stage2_d1_start_step) < 0:
+            raise ValueError(f"stage2_d1_start_step must be >= 0, got {self.stage2_d1_start_step}.")
+        if int(self.stage2_d1_stop_step) < 0:
+            raise ValueError(f"stage2_d1_stop_step must be >= 0, got {self.stage2_d1_stop_step}.")
         if not math.isfinite(float(self.scale_order_lambda)) or float(self.scale_order_lambda) < 0.0:
             raise ValueError(
                 f"scale_order_lambda must be finite and >= 0.0, got {self.scale_order_lambda}."
@@ -1099,21 +1116,34 @@ class SmolStageTrainer:
         grad_clipped_groups = 0
         if bool(cfg.skip_nonfinite_grad):
             offending_groups: List[str] = []
-            for group in self.model.optimizer.param_groups:
-                gname = str(group.get("name", "unknown"))
-                for param in group["params"]:
-                    if param.grad is not None and not bool(torch.isfinite(param.grad).all().item()):
-                        offending_groups.append(gname)
-                        break
+            # Single batched GPU reduction to avoid ~15 per-param .item() CUDA syncs every step.
+            finite_flags = [
+                torch.isfinite(param.grad).all()
+                for group in self.model.optimizer.param_groups
+                for param in group["params"]
+                if param.grad is not None
+            ]
             if decision.collect_grad:
                 vs_pts = render_pkg.get("viewspace_points")
-                if (
-                    vs_pts is not None
-                    and torch.is_tensor(vs_pts)
-                    and vs_pts.grad is not None
-                    and not bool(torch.isfinite(vs_pts.grad).all().item())
-                ):
-                    offending_groups.append("viewspace_points")
+                if vs_pts is not None and torch.is_tensor(vs_pts) and vs_pts.grad is not None:
+                    finite_flags.append(torch.isfinite(vs_pts.grad).all())
+            all_finite = True if not finite_flags else bool(torch.stack(finite_flags).all().item())
+            if not all_finite:
+                for group in self.model.optimizer.param_groups:
+                    gname = str(group.get("name", "unknown"))
+                    for param in group["params"]:
+                        if param.grad is not None and not bool(torch.isfinite(param.grad).all().item()):
+                            offending_groups.append(gname)
+                            break
+                if decision.collect_grad:
+                    vs_pts = render_pkg.get("viewspace_points")
+                    if (
+                        vs_pts is not None
+                        and torch.is_tensor(vs_pts)
+                        and vs_pts.grad is not None
+                        and not bool(torch.isfinite(vs_pts.grad).all().item())
+                    ):
+                        offending_groups.append("viewspace_points")
             if offending_groups:
                 skipped_nonfinite_grad = True
                 warnings.warn(
@@ -1169,7 +1199,7 @@ class SmolStageTrainer:
                     g_params = [p for p in group["params"] if p.grad is not None]
                     if g_params:
                         total_norm = torch.nn.utils.clip_grad_norm_(g_params, max_norm=clip_max)
-                        if float(total_norm) > clip_max:
+                        if collect_compression_metrics and float(total_norm) > clip_max:
                             grad_clipped_groups += 1
 
             if decision.collect_grad or decision.collect_opacity:
@@ -1200,7 +1230,7 @@ class SmolStageTrainer:
                     psnr(r_clamped.unsqueeze(0), g_clamped.unsqueeze(0)).mean().item()
                 )
 
-        if compression_active and not collect_compression_metrics:
+        if not collect_compression_metrics:
             loss_scalars: Dict[str, Any] = {
                 "rate_unit": "bits/splat",
             }
@@ -1322,7 +1352,63 @@ class SmolStageTrainer:
             if prune_overrides:
                 effective_prune_cfg = dataclass_replace(cfg.prune, **prune_overrides)
 
-        if did_densify and did_prune:
+        should_stage2_d1 = (
+            decision.stage == SmolTrainingStage.DENSIFICATION
+            and int(cfg.stage2_d1_interval) > 0
+            and cfg.stage2_d1_prune.enabled
+            and int(completed_step) >= int(cfg.stage2_d1_start_step)
+            and int(completed_step) < int(cfg.schedule.densification_end)
+            and (
+                int(cfg.stage2_d1_stop_step) <= 0
+                or int(completed_step) <= int(cfg.stage2_d1_stop_step)
+            )
+            and ((int(completed_step) - int(cfg.stage2_d1_start_step)) % int(cfg.stage2_d1_interval) == 0)
+        )
+
+        if should_stage2_d1:
+            res_s2 = execute_stage3_d1_pruning(
+                model=self.model,
+                train_cameras=self.train_cameras,
+                pipe=self.pipe,
+                bg_color=self.bg_color,
+                config=cfg.stage2_d1_prune,
+                base_prune_config=effective_prune_cfg,
+                use_prefilter=bool(cfg.use_prefilter),
+                completed_step=completed_step,
+                reset_opacity_stats=True,
+                reset_visibility_window=True,
+            )
+            self.model.reset_adc_window_statistics(
+                reset_grad=True,
+                reset_opacity=False,
+                reset_visibility_window=False,
+            )
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            adc_event_summary.update(
+                {
+                    "triggered": True,
+                    "did_densify": False,
+                    "did_prune": True,
+                    "num_after": int(res_s2["num_after"]),
+                    "num_pruned": int(res_s2["num_pruned"]),
+                    "stage2_d1_prune_event": res_s2,
+                    "prune_stats": {
+                        "out_of_bounds_count": int(res_s2.get("oob_count", 0)),
+                        "invisible_only_count": int(res_s2.get("invisible_count", 0)),
+                        "dead_pruned": int(res_s2.get("dead_pruned", 0)),
+                        "active_pruned": int(res_s2.get("active_pruned", 0)),
+                    },
+                    "aabb_changed": False,
+                }
+            )
+            self.scheduler.mark_adc_executed(
+                completed_step=completed_step,
+                did_densify=False,
+                did_prune=True,
+                reset_window=True,
+            )
+        elif did_densify and did_prune:
             res = densify_and_prune_gaussians(
                 model=self.model,
                 viewpoint_camera=cam,
@@ -1333,12 +1419,16 @@ class SmolStageTrainer:
                 reset_opacity_stats=True,
                 reset_visibility_window=True,
                 window_steps=window_steps,
+                completed_step=completed_step,
             )
             adc_event_summary.update(
                 {
                     "num_after": int(res["num_after"]),
                     "num_added": int(res["num_added"]),
                     "num_pruned": int(res["num_pruned"]),
+                    "num_cloned": int(res.get("num_cloned", 0)),
+                    "num_split_parents": int(res.get("num_split_parents", 0)),
+                    "num_split_children": int(res.get("num_split_children", 0)),
                     "overlap_excluded_count": int(res["overlap_excluded_count"]),
                     "prune_stats": {
                         "low_opacity_only_count": res["prune_stats"]["low_opacity_only_count"],
@@ -1411,6 +1501,8 @@ class SmolStageTrainer:
                         reset_opacity_stats=True,
                         reset_visibility_window=True,
                     )
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
                     adc_event_summary.update(
                         {
                             "num_after": int(res_s3["num_after"]),
@@ -1438,6 +1530,7 @@ class SmolStageTrainer:
                     reset_opacity_stats=True,
                     reset_visibility_window=True,
                     window_steps=window_steps,
+                    completed_step=completed_step,
                 )
                 adc_event_summary.update(
                     {
@@ -1488,9 +1581,17 @@ class SmolStageTrainer:
             log_mem_peak_mb: Optional[float] = float(
                 torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
             )
+            log_mem_resv_mb: Optional[float] = float(
+                torch.cuda.memory_reserved() / (1024.0 * 1024.0)
+            )
+            log_mem_peak_resv_mb: Optional[float] = float(
+                torch.cuda.max_memory_reserved() / (1024.0 * 1024.0)
+            )
         else:
             log_mem_alloc_mb = None
             log_mem_peak_mb = None
+            log_mem_resv_mb = None
+            log_mem_peak_resv_mb = None
 
         # L. Advance global_step and construct structured stage log.
         self.global_step = completed_step
@@ -1532,6 +1633,8 @@ class SmolStageTrainer:
             "iter_time_ms": full_iter_time_ms,
             "gpu_memory_allocated_mb": log_mem_alloc_mb,
             "gpu_memory_peak_mb": log_mem_peak_mb,
+            "gpu_memory_reserved_mb": log_mem_resv_mb,
+            "gpu_memory_peak_reserved_mb": log_mem_peak_resv_mb,
             "geometry_cache_version": geom_version,
         }
         self.history.append(log_entry)

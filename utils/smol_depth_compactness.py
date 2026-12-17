@@ -41,6 +41,7 @@ class SmolDepthCompactnessConfig:
     alpha_min: float = 0.90
     edge_sigma: float = 0.10
     z_min: float = 0.01
+    interval: int = 4
 
     def __post_init__(self) -> None:
         if not math.isfinite(float(self.lambda_depth_var)) or float(self.lambda_depth_var) < 0.0:
@@ -65,6 +66,8 @@ class SmolDepthCompactnessConfig:
             raise ValueError(f"edge_sigma must be finite and >= 0.0, got {self.edge_sigma}.")
         if not math.isfinite(float(self.z_min)) or float(self.z_min) <= 0.0:
             raise ValueError(f"z_min must be finite and > 0.0, got {self.z_min}.")
+        if int(self.interval) < 1:
+            raise ValueError(f"interval must be >= 1, got {self.interval}.")
 
     def effective_lambda(self, global_step: int) -> float:
         base = float(self.lambda_depth_var)
@@ -75,6 +78,10 @@ class SmolDepthCompactnessConfig:
             return 0.0
         if int(self.end_step) > 0 and step >= int(self.end_step):
             return 0.0
+        itv = int(self.interval)
+        completed_step = step + 1
+        if itv > 1 and ((completed_step - int(self.start_step)) % itv != 0):
+            return 0.0
         ramp = int(self.ramp_steps)
         if ramp > 0:
             frac = min(1.0, float(step - int(self.start_step) + 1) / float(ramp))
@@ -82,7 +89,7 @@ class SmolDepthCompactnessConfig:
         return base
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out = {
             "lambda_depth_var": float(self.lambda_depth_var),
             "start_step": int(self.start_step),
             "end_step": int(self.end_step),
@@ -91,7 +98,9 @@ class SmolDepthCompactnessConfig:
             "alpha_min": float(self.alpha_min),
             "edge_sigma": float(self.edge_sigma),
             "z_min": float(self.z_min),
+            "interval": int(self.interval),
         }
+        return out
 
 
 def _compute_gt_edge_weight(gt_image: torch.Tensor, edge_sigma: float) -> torch.Tensor:

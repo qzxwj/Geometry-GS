@@ -21,12 +21,16 @@ from utils.loss_utils import l1_loss, ssim
 
 @dataclass
 class SmolDensificationConfig:
-    """Configuration for Smol-GS gradient-based densification (Sec. 3.5)."""
+    """Configuration for 3DGS-style clone+split gradient-based densification."""
 
     gradient_threshold: float = 2e-4
     min_grad_observations: int = 1
     max_new_gaussians_per_step: Optional[int] = None
     max_sampling_scale: Optional[float] = None
+    percent_dense: float = 0.01
+    scene_extent: Optional[float] = None
+    split_num_children: int = 2
+    split_scale_factor: float = 1.6
 
     def __post_init__(self) -> None:
         if self.gradient_threshold < 0.0:
@@ -47,6 +51,18 @@ class SmolDensificationConfig:
         ):
             raise ValueError(
                 f"max_sampling_scale must be finite and > 0 when set, got {self.max_sampling_scale}"
+            )
+        if not math.isfinite(float(self.percent_dense)) or float(self.percent_dense) <= 0.0:
+            raise ValueError(f"percent_dense must be finite and > 0, got {self.percent_dense}")
+        if self.scene_extent is not None and (
+            not math.isfinite(float(self.scene_extent)) or float(self.scene_extent) <= 0.0
+        ):
+            raise ValueError(f"scene_extent must be finite and > 0, got {self.scene_extent}")
+        if int(self.split_num_children) < 2:
+            raise ValueError(f"split_num_children must be >= 2, got {self.split_num_children}")
+        if not math.isfinite(float(self.split_scale_factor)) or float(self.split_scale_factor) <= 1.0:
+            raise ValueError(
+                f"split_scale_factor must be finite and > 1.0, got {self.split_scale_factor}"
             )
 
 
@@ -388,6 +404,106 @@ def _compute_aabb_delta(
     return False, 0.0, 0.0
 
 
+def _build_3dgs_clone_split_children(
+    model: SmolGaussianModel,
+    parent_attrs: Dict[str, Any],
+    selected_indices: torch.Tensor,
+    cfg: SmolDensificationConfig,
+    generator: Optional[torch.Generator] = None,
+) -> Dict[str, Any]:
+    """Build 3DGS-style clone + split child tensors and split-parent removal indices.
+
+    Requires explicit physical scaling (`use_mlp_scaling=False`) and explicit rotation
+    (`use_explicit_rotation=True`). Large parents (`max(scale) > percent_dense * scene_extent`)
+    are split into `split_num_children` smaller children (`log_s -= log(split_scale_factor)`)
+    and removed; small parents are cloned in place.
+    """
+    if model.use_mlp_scaling or not model.use_explicit_rotation:
+        raise RuntimeError(
+            "densify_mode='3dgs_clone_split' requires explicit physical geometry "
+            "(use_mlp_scaling=False and use_explicit_rotation=True)."
+        )
+    if cfg.scene_extent is None or float(cfg.scene_extent) <= 0.0:
+        if model.aabb is not None:
+            extent = float(torch.linalg.norm(model.aabb.xyz_max - model.aabb.xyz_min).item()) * 0.5
+            resolved_extent = max(extent, 1e-3)
+        else:
+            resolved_extent = 1.0
+    else:
+        resolved_extent = float(cfg.scene_extent)
+    if model.scale_param_mode != "unordered_log":
+        raise RuntimeError(
+            f"3DGS clone+split currently supports unordered_log scales, got {model.scale_param_mode!r}."
+        )
+
+    pred_scale = parent_attrs["predicted_scale"]
+    split_thresh = float(cfg.percent_dense) * resolved_extent
+    split_mask_local = pred_scale.max(dim=-1).values > split_thresh
+    clone_mask_local = ~split_mask_local
+
+    xyz_parts = []
+    feat_parts = []
+    scale_parts = []
+    rot_parts = []
+    offset_norm_parts = []
+
+    n_clone = int(clone_mask_local.sum().item())
+    n_split_parents = int(split_mask_local.sum().item())
+    n_split_children = 0
+
+    if n_clone > 0:
+        xyz_parts.append(parent_attrs["xyz_parent"][clone_mask_local].detach().clone())
+        feat_parts.append(parent_attrs["feature_parent"][clone_mask_local].detach().clone())
+        scale_parts.append(parent_attrs["scaling_controller_log_parent"][clone_mask_local].detach().clone())
+        rot_parts.append(parent_attrs["rotation_parent"][clone_mask_local].detach().clone())
+        offset_norm_parts.append(torch.zeros((n_clone,), device=model.device, dtype=torch.float32))
+
+    split_parent_indices = selected_indices[split_mask_local]
+    if n_split_parents > 0:
+        n_rep = int(cfg.split_num_children)
+        n_split_children = n_split_parents * n_rep
+        s_xyz = parent_attrs["xyz_parent"][split_mask_local].repeat(n_rep, 1)
+        s_scale_phys = pred_scale[split_mask_local]
+        if cfg.max_sampling_scale is not None:
+            s_scale_phys = s_scale_phys.clamp(max=float(cfg.max_sampling_scale))
+        s_scale_phys = s_scale_phys.repeat(n_rep, 1)
+        s_rot_pred = parent_attrs["predicted_rotation"][split_mask_local].repeat(n_rep, 1)
+        split_xyz, split_offset = sample_new_centers_from_covariance(
+            xyz_parent=s_xyz,
+            predicted_scale=s_scale_phys,
+            predicted_rotation=s_rot_pred,
+            generator=generator,
+        )
+        log_shrink = math.log(float(cfg.split_scale_factor))
+        split_log_s = (
+            parent_attrs["scaling_controller_log_parent"][split_mask_local]
+            .detach()
+            .repeat(n_rep, 1)
+            - log_shrink
+        )
+        xyz_parts.append(split_xyz)
+        feat_parts.append(parent_attrs["feature_parent"][split_mask_local].detach().repeat(n_rep, 1))
+        scale_parts.append(split_log_s)
+        rot_parts.append(parent_attrs["rotation_parent"][split_mask_local].detach().repeat(n_rep, 1))
+        offset_norm_parts.append(torch.linalg.norm(split_offset, dim=-1).float())
+
+    return {
+        "xyz_new": torch.cat(xyz_parts, dim=0) if xyz_parts else None,
+        "new_feature": torch.cat(feat_parts, dim=0) if feat_parts else None,
+        "new_scaling_controller": torch.cat(scale_parts, dim=0) if scale_parts else None,
+        "new_rotation": torch.cat(rot_parts, dim=0) if rot_parts else None,
+        "offset_norms": (
+            torch.cat(offset_norm_parts, dim=0)
+            if offset_norm_parts
+            else torch.empty((0,), device=model.device, dtype=torch.float32)
+        ),
+        "split_parent_indices": split_parent_indices,
+        "n_clone": n_clone,
+        "n_split_parents": n_split_parents,
+        "n_split_children": n_split_children,
+    }
+
+
 @torch.no_grad()
 def densify_gaussians(
     model: SmolGaussianModel,
@@ -398,7 +514,7 @@ def densify_gaussians(
     reset_grad_stats: bool = True,
     refresh_aabb: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Execute Smol-GS gradient-based densification (Sec. 3.5) without pruning."""
+    """Execute Smol-GS or 3DGS-style gradient-based densification without general pruning."""
     cfg = config if config is not None else SmolDensificationConfig()
     num_before = model.num_gaussians
     aabb_before = _snapshot_aabb(model)
@@ -425,6 +541,9 @@ def densify_gaussians(
             "num_before": num_before,
             "num_after": num_before,
             "num_added": 0,
+            "num_split_parents_removed": 0,
+            "num_cloned": 0,
+            "num_split_children": 0,
             "raw_candidate_count": selection["raw_candidate_count"],
             "selected_count": 0,
             "safety_cap_triggered": selection["safety_cap_triggered"],
@@ -461,6 +580,9 @@ def densify_gaussians(
             "num_before": num_before,
             "num_after": num_before,
             "num_added": 0,
+            "num_split_parents_removed": 0,
+            "num_cloned": 0,
+            "num_split_children": 0,
             "raw_candidate_count": selection["raw_candidate_count"],
             "selected_count": 0,
             "safety_cap_triggered": selection["safety_cap_triggered"],
@@ -478,35 +600,38 @@ def densify_gaussians(
             "is_noop": True,
         }
 
-    sampling_scale = parent_attrs["predicted_scale"]
-    if cfg.max_sampling_scale is not None:
-        sampling_scale = sampling_scale.clamp(max=float(cfg.max_sampling_scale))
+    n_split_parents_removed = 0
+    predicted_scales = parent_attrs["predicted_scale"]
 
-    xyz_new, offset_world = sample_new_centers_from_covariance(
-        xyz_parent=parent_attrs["xyz_parent"],
-        predicted_scale=sampling_scale,
-        predicted_rotation=parent_attrs["predicted_rotation"],
+    cs = _build_3dgs_clone_split_children(
+        model=model,
+        parent_attrs=parent_attrs,
+        selected_indices=selected_indices,
+        cfg=cfg,
         generator=generator,
     )
-
-    # Child Gaussians inherit parent abstract_feature and log-space scaling_controller directly;
-    # parent Gaussians are left completely unmodified (no scale shrinking or split).
-    new_feature = parent_attrs["feature_parent"].detach().clone()
-    new_scaling_controller = parent_attrs["scaling_controller_log_parent"].detach().clone()
-    new_rotation = (
-        parent_attrs["rotation_parent"].detach().clone()
-        if model.use_explicit_rotation and parent_attrs.get("rotation_parent") is not None
-        else None
-    )
-
+    n_cloned = int(cs["n_clone"])
+    n_split_children = int(cs["n_split_children"])
+    offset_norms = cs["offset_norms"]
     append_out = model.append_gaussians(
-        new_xyz=xyz_new,
-        new_feature=new_feature,
-        new_scaling_controller=new_scaling_controller,
+        new_xyz=cs["xyz_new"],
+        new_feature=cs["new_feature"],
+        new_scaling_controller=cs["new_scaling_controller"],
         metadata=None,
         refresh_aabb=refresh_aabb,
-        new_rotation=new_rotation,
+        new_rotation=cs["new_rotation"],
     )
+    split_idx = cs["split_parent_indices"]
+    if split_idx.numel() > 0:
+        keep_mask = torch.ones((model.num_gaussians,), dtype=torch.bool, device=model.device)
+        keep_mask[split_idx] = False
+        prune_split_out = model.prune_gaussians(
+            keep_mask=keep_mask,
+            min_num_gaussians=1,
+            allow_empty_fallback=True,
+            refresh_aabb=refresh_aabb,
+        )
+        n_split_parents_removed = int(prune_split_out["num_pruned"])
 
     if reset_grad_stats:
         model.reset_adc_window_statistics(
@@ -515,16 +640,19 @@ def densify_gaussians(
             reset_visibility_window=False,
         )
 
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
     aabb_after = _snapshot_aabb(model)
     aabb_changed, aabb_min_delta, aabb_max_delta = _compute_aabb_delta(aabb_before, aabb_after)
 
-    offset_norms = torch.linalg.norm(offset_world, dim=-1)
-    predicted_scales = parent_attrs["predicted_scale"]
-
     return {
         "num_before": num_before,
-        "num_after": int(append_out["num_gaussians"]),
+        "num_after": int(model.num_gaussians),
         "num_added": int(append_out["num_added"]),
+        "num_split_parents_removed": n_split_parents_removed,
+        "num_cloned": n_cloned,
+        "num_split_children": n_split_children,
         "raw_candidate_count": selection["raw_candidate_count"],
         "selected_count": int(selected_indices.numel()),
         "dropped_unsampleable_parents": int(_n_drop),
@@ -532,14 +660,14 @@ def densify_gaussians(
         "parent_indices": selected_indices,
         "parent_gaussian_ids": parent_gaussian_ids,
         "new_gaussian_ids": append_out["new_gaussian_ids"],
-        "offset_norm_mean": float(offset_norms.mean().item()),
-        "offset_norm_max": float(offset_norms.max().item()),
+        "offset_norm_mean": float(offset_norms.mean().item()) if offset_norms.numel() > 0 else 0.0,
+        "offset_norm_max": float(offset_norms.max().item()) if offset_norms.numel() > 0 else 0.0,
         "predicted_scale_mean": float(predicted_scales.mean().item()),
         "predicted_scale_max": float(predicted_scales.max().item()),
         "aabb_changed": aabb_changed,
         "aabb_min_delta": aabb_min_delta,
         "aabb_max_delta": aabb_max_delta,
-        "is_noop": bool(append_out["is_noop"]),
+        "is_noop": bool(append_out["is_noop"]) and (n_split_parents_removed == 0),
     }
 
 
@@ -619,6 +747,7 @@ def select_pruning_candidates(
     model: SmolGaussianModel,
     config: Optional[SmolPruningConfig] = None,
     window_steps: Optional[int] = None,
+    completed_step: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Select Gaussians to prune via low average predicted opacity OR persistent invisibility."""
     cfg = config if config is not None else SmolPruningConfig()
@@ -669,6 +798,7 @@ def select_pruning_candidates(
         )
     else:
         out_of_bounds_mask = torch.zeros((model.num_gaussians,), dtype=torch.bool, device=model.device)
+    _ = completed_step
 
     prune_mask = low_opacity_mask | consistently_invisible_mask | out_of_bounds_mask
     keep_mask = ~prune_mask
@@ -711,13 +841,19 @@ def prune_gaussians_by_criteria(
     reset_visibility_window: bool = True,
     refresh_aabb: Optional[bool] = None,
     window_steps: Optional[int] = None,
+    completed_step: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Prune Gaussians meeting Smol-GS low-opacity or persistent-invisibility rules."""
+    """Prune Gaussians meeting Smol-GS low-opacity, invisibility, OOB, or world-scale rules."""
     cfg = config if config is not None else SmolPruningConfig()
     num_before = model.num_gaussians
     aabb_before = _snapshot_aabb(model)
 
-    selection = select_pruning_candidates(model=model, config=cfg, window_steps=window_steps)
+    selection = select_pruning_candidates(
+        model=model,
+        config=cfg,
+        window_steps=window_steps,
+        completed_step=completed_step,
+    )
     prune_out = model.prune_gaussians(
         keep_mask=selection["keep_mask"],
         min_num_gaussians=cfg.min_num_gaussians,
@@ -731,6 +867,9 @@ def prune_gaussians_by_criteria(
             reset_opacity=reset_opacity_stats,
             reset_visibility_window=reset_visibility_window,
         )
+
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     aabb_after = _snapshot_aabb(model)
     aabb_changed, aabb_min_delta, aabb_max_delta = _compute_aabb_delta(aabb_before, aabb_after)
@@ -768,16 +907,9 @@ def densify_and_prune_gaussians(
     reset_visibility_window: bool = True,
     refresh_aabb: Optional[bool] = None,
     window_steps: Optional[int] = None,
+    completed_step: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Execute combined Smol-GS pruning and densification in a deterministic engineering order.
-
-    Order convention (Step 5.2 Sec. 4.2):
-    1. Evaluate both pruning and raw densification masks on the same pre-mutation [0..N-1] state.
-    2. Exclude pruned candidates from parenting (`effective_parents = grad_cand & ~prune_mask`).
-    3. Decode attributes and sample new child centers under the pre-mutation global state.
-    4. Apply `prune_gaussians` first, then `append_gaussians` so newly spawned children are
-       protected with fresh ADC statistics.
-    """
+    """Execute combined Smol-GS / 3DGS pruning and densification in a deterministic order."""
     d_cfg = densify_config if densify_config is not None else SmolDensificationConfig()
     p_cfg = prune_config if prune_config is not None else SmolPruningConfig()
 
@@ -785,7 +917,12 @@ def densify_and_prune_gaussians(
     aabb_before = _snapshot_aabb(model)
     _require_finite_gaussian_params(model)
 
-    prune_sel = select_pruning_candidates(model=model, config=p_cfg, window_steps=window_steps)
+    prune_sel = select_pruning_candidates(
+        model=model,
+        config=p_cfg,
+        window_steps=window_steps,
+        completed_step=completed_step,
+    )
     raw_grad_sel = select_densification_parents(
         model=model,
         gradient_threshold=d_cfg.gradient_threshold,
@@ -813,6 +950,10 @@ def densify_and_prune_gaussians(
     parent_gaussian_ids = torch.empty((0,), device=model.device, dtype=torch.long)
     offset_norms = torch.empty((0,), device=model.device, dtype=torch.float32)
     predicted_scales = torch.empty((0, 3), device=model.device, dtype=torch.float32)
+    split_parent_indices = torch.empty((0,), device=model.device, dtype=torch.long)
+    n_cloned = 0
+    n_split_parents = 0
+    n_split_children = 0
     _n_drop = 0
 
     if densify_sel["selected_count"] > 0:
@@ -826,54 +967,92 @@ def densify_and_prune_gaussians(
             parent_attrs, parent_gaussian_ids, selected_indices
         )
         if parent_attrs is not None:
-            sampling_scale = parent_attrs["predicted_scale"]
-            if d_cfg.max_sampling_scale is not None:
-                sampling_scale = sampling_scale.clamp(max=float(d_cfg.max_sampling_scale))
-            xyz_new, offset_world = sample_new_centers_from_covariance(
-                xyz_parent=parent_attrs["xyz_parent"],
-                predicted_scale=sampling_scale,
-                predicted_rotation=parent_attrs["predicted_rotation"],
+            predicted_scales = parent_attrs["predicted_scale"]
+            cs = _build_3dgs_clone_split_children(
+                model=model,
+                parent_attrs=parent_attrs,
+                selected_indices=selected_indices,
+                cfg=d_cfg,
                 generator=generator,
             )
-            new_feature = parent_attrs["feature_parent"].detach().clone()
-            new_scaling_controller = parent_attrs["scaling_controller_log_parent"].detach().clone()
-            new_rotation = (
-                parent_attrs["rotation_parent"].detach().clone()
-                if model.use_explicit_rotation and parent_attrs.get("rotation_parent") is not None
-                else None
+            xyz_new = cs["xyz_new"]
+            new_feature = cs["new_feature"]
+            new_scaling_controller = cs["new_scaling_controller"]
+            new_rotation = cs["new_rotation"]
+            offset_norms = cs["offset_norms"]
+            split_parent_indices = cs["split_parent_indices"]
+            n_cloned = int(cs["n_clone"])
+            n_split_parents = int(cs["n_split_parents"])
+            n_split_children = int(cs["n_split_children"])
+
+    if split_parent_indices.numel() > 0:
+        # Append children first, then prune both general pruned points and split parents in one pass
+        # so newly spawned children are strictly protected and empty-model fallback cannot fire.
+        if xyz_new is not None and new_feature is not None and new_scaling_controller is not None:
+            append_out = model.append_gaussians(
+                new_xyz=xyz_new,
+                new_feature=new_feature,
+                new_scaling_controller=new_scaling_controller,
+                metadata=None,
+                refresh_aabb=refresh_aabb,
+                new_rotation=new_rotation,
             )
-            offset_norms = torch.linalg.norm(offset_world, dim=-1)
-            predicted_scales = parent_attrs["predicted_scale"]
-
-    prune_out = model.prune_gaussians(
-        keep_mask=prune_sel["keep_mask"],
-        min_num_gaussians=p_cfg.min_num_gaussians,
-        allow_empty_fallback=p_cfg.allow_empty_fallback,
-        refresh_aabb=refresh_aabb,
-    )
-
-    if xyz_new is not None and new_feature is not None and new_scaling_controller is not None:
-        append_out = model.append_gaussians(
-            new_xyz=xyz_new,
-            new_feature=new_feature,
-            new_scaling_controller=new_scaling_controller,
-            metadata=None,
+        else:
+            append_out = {
+                "num_gaussians": int(model.num_gaussians),
+                "num_added": 0,
+                "new_gaussian_ids": torch.empty((0,), device=model.device, dtype=torch.long),
+                "is_noop": True,
+            }
+        n_added = int(append_out["num_added"])
+        old_keep = prune_sel["keep_mask"].clone()
+        old_keep[split_parent_indices] = False
+        if n_added > 0:
+            full_keep = torch.cat(
+                (old_keep, torch.ones((n_added,), dtype=torch.bool, device=model.device)),
+                dim=0,
+            )
+        else:
+            full_keep = old_keep
+        prune_out = model.prune_gaussians(
+            keep_mask=full_keep,
+            min_num_gaussians=p_cfg.min_num_gaussians,
+            allow_empty_fallback=p_cfg.allow_empty_fallback,
             refresh_aabb=refresh_aabb,
-            new_rotation=new_rotation,
         )
     else:
-        append_out = {
-            "num_gaussians": int(prune_out["num_gaussians"]),
-            "num_added": 0,
-            "new_gaussian_ids": torch.empty((0,), device=model.device, dtype=torch.long),
-            "is_noop": True,
-        }
+        prune_out = model.prune_gaussians(
+            keep_mask=prune_sel["keep_mask"],
+            min_num_gaussians=p_cfg.min_num_gaussians,
+            allow_empty_fallback=p_cfg.allow_empty_fallback,
+            refresh_aabb=refresh_aabb,
+        )
+
+        if xyz_new is not None and new_feature is not None and new_scaling_controller is not None:
+            append_out = model.append_gaussians(
+                new_xyz=xyz_new,
+                new_feature=new_feature,
+                new_scaling_controller=new_scaling_controller,
+                metadata=None,
+                refresh_aabb=refresh_aabb,
+                new_rotation=new_rotation,
+            )
+        else:
+            append_out = {
+                "num_gaussians": int(prune_out["num_gaussians"]),
+                "num_added": 0,
+                "new_gaussian_ids": torch.empty((0,), device=model.device, dtype=torch.long),
+                "is_noop": True,
+            }
 
     model.reset_adc_window_statistics(
         reset_grad=reset_grad_stats,
         reset_opacity=reset_opacity_stats,
         reset_visibility_window=reset_visibility_window,
     )
+
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     aabb_after = _snapshot_aabb(model)
     aabb_changed, aabb_min_delta, aabb_max_delta = _compute_aabb_delta(aabb_before, aabb_after)
@@ -883,6 +1062,9 @@ def densify_and_prune_gaussians(
         "num_after": int(model.num_gaussians),
         "num_pruned": int(prune_out["num_pruned"]),
         "num_added": int(append_out["num_added"]),
+        "num_cloned": n_cloned,
+        "num_split_parents": n_split_parents,
+        "num_split_children": n_split_children,
         "overlap_excluded_count": overlap_excluded_count,
         "prune_stats": {
             "low_opacity_only_count": prune_sel["low_opacity_only_count"],
