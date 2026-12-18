@@ -812,7 +812,7 @@ if __name__ == "__main__":
         "--smol_hier_local_rot_frame",
         action="store_true",
         default=False,
-        help="Enable Phase 4 deterministic local reference frame R_loc (D2 RP residual + causal scale-conditioned 3-axis rotation steps).",
+        help="Enable Phase 4 deterministic local reference frame R_loc (zero-eigensolver sign-aligned neighbor frame + D2 RP residual + causal scale-conditioned 3-axis rotation steps).",
     )
     parser.add_argument(
         "--smol_topology_refresh_interval",

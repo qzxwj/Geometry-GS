@@ -58,7 +58,7 @@ from utils.smol_geom_context import (
     compute_scale_anisotropy_features,
     global_v_rp_to_local_d2_v_rp,
     local_v_rp_to_global_d2_v_rp,
-    precompute_ref_nematic_tensors,
+    precompute_ref_principal_axes,
 )
 
 
@@ -1726,12 +1726,12 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
                 e_sym6_det = e_sym6.detach()
                 s_max_det = s_max.detach()
 
-                e_n_ref: Optional[torch.Tensor] = None
-                e_t_ref: Optional[torch.Tensor] = None
+                e_min_ref: Optional[torch.Tensor] = None
+                e_max_ref: Optional[torch.Tensor] = None
                 q_pca_q_all: Optional[torch.Tensor] = None
                 if self.enable_local_rot_frame:
                     assert ref_v_rp is not None
-                    e_n_ref, e_t_ref = precompute_ref_nematic_tensors(ref_log_s=ref_log_s, ref_v_rp=ref_v_rp)
+                    e_min_ref, e_max_ref = precompute_ref_principal_axes(ref_log_s=ref_log_s, ref_v_rp=ref_v_rp)
                     pca_q_all, _, _ = geom_cache.get_pca_local_frames()
                     q_pca_q_all = pca_q_all[q_idx]
 
@@ -1810,10 +1810,10 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
                         if self.enable_local_rot_frame:
                             c_list.append(ci_c)
                             if deterministic_chunked:
-                                assert e_n_ref is not None and e_t_ref is not None and q_pca_q_all is not None
+                                assert e_min_ref is not None and e_max_ref is not None and q_pca_q_all is not None
                                 ql_c, cn_c, ct_c = compute_nbr_local_frames(
-                                    e_n_ref=e_n_ref,
-                                    e_t_ref=e_t_ref,
+                                    e_min_ref=e_min_ref,
+                                    e_max_ref=e_max_ref,
                                     nbr_idx=edge.nbr_ref_local_idx[s:e],
                                     alpha_det=alpha_c.detach(),
                                     fallback_pca_q_loc=q_pca_q_all[s:e],
@@ -1846,10 +1846,10 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
                             cohn_all = torch.cat(cohn_list, dim=0)
                             coht_all = torch.cat(coht_list, dim=0)
                         else:
-                            assert e_n_ref is not None and e_t_ref is not None and q_pca_q_all is not None
+                            assert e_min_ref is not None and e_max_ref is not None and q_pca_q_all is not None
                             qloc_all, cohn_all, coht_all = compute_nbr_local_frames(
-                                e_n_ref=e_n_ref,
-                                e_t_ref=e_t_ref,
+                                e_min_ref=e_min_ref,
+                                e_max_ref=e_max_ref,
                                 nbr_idx=edge.nbr_ref_local_idx,
                                 alpha_det=torch.cat(alpha_det_list, dim=0),
                                 fallback_pca_q_loc=q_pca_q_all,
@@ -1883,10 +1883,10 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
                         ref_feat_all=ref_feat,
                     )
                     if self.enable_local_rot_frame:
-                        assert e_n_ref is not None and e_t_ref is not None and q_pca_q_all is not None
+                        assert e_min_ref is not None and e_max_ref is not None and q_pca_q_all is not None
                         qloc_all, cohn_all, coht_all = compute_nbr_local_frames(
-                            e_n_ref=e_n_ref,
-                            e_t_ref=e_t_ref,
+                            e_min_ref=e_min_ref,
+                            e_max_ref=e_max_ref,
                             nbr_idx=edge.nbr_ref_local_idx,
                             alpha_det=alpha_all.detach(),
                             fallback_pca_q_loc=q_pca_q_all,

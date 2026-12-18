@@ -1421,48 +1421,98 @@ def compute_pca_local_frames(
     return q_loc, r_loc, coh_n, coh_t
 
 
+def _canonicalize_unit_vec_sign_f32(v: torch.Tensor) -> torch.Tensor:
+    """Flip sign of unit vectors [..., 3] (float32) so largest-magnitude component is positive."""
+    ax = v[..., 0].abs()
+    ay = v[..., 1].abs()
+    az = v[..., 2].abs()
+    dom = torch.where(
+        (ax >= ay) & (ax >= az),
+        v[..., 0],
+        torch.where(ay >= az, v[..., 1], v[..., 2]),
+    )
+    sgn = torch.where(dom < 0.0, -1.0, 1.0).unsqueeze(-1)
+    return v * sgn
+
+
+def _deterministic_orth_vec_f32(u: torch.Tensor) -> torch.Tensor:
+    """Return a deterministic unit vector orthogonal to unit vector u [..., 3] (float32)."""
+    ax = u[..., 0].abs()
+    ay = u[..., 1].abs()
+    az = u[..., 2].abs()
+    use_x = (ax <= ay) & (ax <= az)
+    use_y = (~use_x) & (ay <= az)
+    bx = torch.where(use_x, torch.ones_like(ax), torch.zeros_like(ax))
+    by = torch.where(use_y, torch.ones_like(ay), torch.zeros_like(ay))
+    bz = torch.where((~use_x) & (~use_y), torch.ones_like(az), torch.zeros_like(az))
+    b = torch.stack((bx, by, bz), dim=-1)
+    w = torch.cross(u, b, dim=-1)
+    w = w / torch.linalg.norm(w, dim=-1, keepdim=True).clamp_min(1e-8)
+    return _canonicalize_unit_vec_sign_f32(w)
+
+
 @torch.no_grad()
-def precompute_ref_nematic_tensors(
+def rotmat_cols_to_quat_deterministic_f32(
+    c0: torch.Tensor,
+    c1: torch.Tensor,
+    c2: torch.Tensor,
+) -> torch.Tensor:
+    """Pure-float32 branchless Shepperd conversion from rotation matrix columns [c0, c1, c2] to unit quat [B, 4]."""
+    m00, m01, m02 = c0[:, 0], c1[:, 0], c2[:, 0]
+    m10, m11, m12 = c0[:, 1], c1[:, 1], c2[:, 1]
+    m20, m21, m22 = c0[:, 2], c1[:, 2], c2[:, 2]
+    tr = m00 + m11 + m22
+    s0 = 2.0 * torch.sqrt((1.0 + tr).clamp_min(1e-12))
+    q0 = torch.stack((0.25 * s0, (m21 - m12) / s0, (m02 - m20) / s0, (m10 - m01) / s0), dim=-1)
+    s1 = 2.0 * torch.sqrt((1.0 + m00 - m11 - m22).clamp_min(1e-12))
+    q1 = torch.stack(((m21 - m12) / s1, 0.25 * s1, (m01 + m10) / s1, (m02 + m20) / s1), dim=-1)
+    s2 = 2.0 * torch.sqrt((1.0 + m11 - m00 - m22).clamp_min(1e-12))
+    q2 = torch.stack(((m02 - m20) / s2, (m01 + m10) / s2, 0.25 * s2, (m12 + m21) / s2), dim=-1)
+    s3 = 2.0 * torch.sqrt((1.0 + m22 - m00 - m11).clamp_min(1e-12))
+    q3 = torch.stack(((m10 - m01) / s3, (m02 + m20) / s3, (m12 + m21) / s3, 0.25 * s3), dim=-1)
+    cond0 = tr > 0.0
+    cond1 = (~cond0) & (m00 >= m11) & (m00 >= m22)
+    cond2 = (~cond0) & (~cond1) & (m11 >= m22)
+    q = torch.where(
+        cond0.unsqueeze(-1),
+        q0,
+        torch.where(cond1.unsqueeze(-1), q1, torch.where(cond2.unsqueeze(-1), q2, q3)),
+    )
+    q = q / torch.linalg.norm(q, dim=-1, keepdim=True).clamp_min(1e-12)
+    return torch.where(q[:, 0:1] < 0.0, -q, q)
+
+
+@torch.no_grad()
+def precompute_ref_principal_axes(
     ref_log_s: torch.Tensor,
     ref_v_rp: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Precompute compact 6D polarity-invariant rank-1 normal & major-tangent outer products [R, 6] (float64).
-
-    Layout of each 6D symmetric tensor: [xx, yy, zz, xy, xz, yz].
-    """
+    """Precompute unit shortest (e_min) and longest (e_max) principal axes [R, 3] (float32) for Option B."""
     r_cnt = int(ref_log_s.shape[0])
     dev = ref_log_s.device
     if r_cnt == 0:
-        return (
-            torch.empty((0, 6), dtype=torch.float64, device=dev),
-            torch.empty((0, 6), dtype=torch.float64, device=dev),
-        )
-    rot = v_rp_to_rotation_matrix(ref_v_rp.detach().float()).to(dtype=torch.float64)
+        e = torch.empty((0, 3), dtype=torch.float32, device=dev)
+        return e, e
+    rot = v_rp_to_rotation_matrix(ref_v_rp.detach().float())
     s_idx = torch.argsort(ref_log_s.detach().float(), dim=-1, descending=True, stable=True)
     ar = torch.arange(r_cnt, device=dev)
-    e_max = rot[ar, :, s_idx[:, 0]]  # [R, 3]
-    e_min = rot[ar, :, s_idx[:, 2]]  # [R, 3]
-    nx, ny, nz = e_min[:, 0], e_min[:, 1], e_min[:, 2]
-    tx, ty, tz = e_max[:, 0], e_max[:, 1], e_max[:, 2]
-    e_n6 = torch.stack((nx * nx, ny * ny, nz * nz, nx * ny, nx * nz, ny * nz), dim=-1)
-    e_t6 = torch.stack((tx * tx, ty * ty, tz * tz, tx * ty, tx * tz, ty * tz), dim=-1)
-    return e_n6, e_t6
+    e_max = rot[ar, :, s_idx[:, 0]].contiguous()
+    e_min = rot[ar, :, s_idx[:, 2]].contiguous()
+    return e_min, e_max
 
 
 @torch.no_grad()
 def compute_nbr_local_frames(
-    e_n_ref: torch.Tensor,  # [R, 6] float64 compact symmetric [xx, yy, zz, xy, xz, yz]
-    e_t_ref: torch.Tensor,  # [R, 6] float64 compact symmetric [xx, yy, zz, xy, xz, yz]
-    nbr_idx: torch.Tensor,  # [B, K] int64
+    e_min_ref: torch.Tensor,  # [R, 3] float32
+    e_max_ref: torch.Tensor,  # [R, 3] float32
+    nbr_idx: torch.Tensor,    # [B, K] int64
     alpha_det: torch.Tensor,  # [B, K] float32
-    fallback_pos_c6: Optional[torch.Tensor] = None,  # [B, 6] float32 (used only if fallback_pca_q_loc is None)
-    fallback_pca_q_loc: Optional[torch.Tensor] = None,  # [B, 4] float32 cached static PCA frame
+    fallback_pca_q_loc: Optional[torch.Tensor] = None,
+    fallback_pos_c6: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build deterministic nematic neighbor local frame R_loc = [t0, t1, n] for batch [B].
+    """Deterministic zero-eigensolver neighbor local frame: pure-float32 top-1 anchor polarity-aligned average.
 
-    Uses zero-sync pure-float64 top-1 Cardano eigensolver for normal nematic tensor M_n,
-    followed by an exact 2x2 closed-form eigensolver for the tangent-plane projected tensor M_t
-    (mathematically identical to full 3x3 eigendecomposition, ~18x faster, 100% chunk-invariant).
+    Zero eigensolvers, zero trig ops, zero GPU-CPU sync, 100% deterministic & chunk-invariant.
     Returns (q_loc [B, 4] f32, coh_n [B, 1] f32, coh_t [B, 1] f32).
     """
     b_cnt = int(nbr_idx.shape[0])
@@ -1473,87 +1523,48 @@ def compute_nbr_local_frames(
             torch.empty((0, 1), dtype=torch.float32, device=dev),
             torch.empty((0, 1), dtype=torch.float32, device=dev),
         )
-    # Elementwise K-reduction guarantees exact bit-for-bit chunk invariance (unlike cuBLAS bmm)
-    w = alpha_det.detach().to(dtype=torch.float64).unsqueeze(-1)  # [B, K, 1]
-    mn = (w * e_n_ref[nbr_idx]).sum(dim=1)  # [B, 6] float64, trace = 1
-    mt = (w * e_t_ref[nbr_idx]).sum(dim=1)  # [B, 6] float64
+    a = alpha_det.detach().float()
+    top_pos = torch.argmax(a, dim=1, keepdim=True)  # [B, 1]
+    idx_exp = top_pos.unsqueeze(-1).expand(-1, 1, 3)
 
-    # 1. Exact top-1 eigenvalue & eigenvector of 3x3 symmetric normal nematic tensor M_n
-    a00, a11, a22, a01, a02, a12 = mn.unbind(dim=-1)
-    q = (a00 + a11 + a22) / 3.0
-    b00 = a00 - q
-    b11 = a11 - q
-    b22 = a22 - q
-    p2 = b00 * b00 + b11 * b11 + b22 * b22 + 2.0 * (a01 * a01 + a02 * a02 + a12 * a12)
-    p = torch.sqrt((p2 / 6.0).clamp_min(0.0))
-    iso_mask = p < 1e-12
-    inv_p = 1.0 / torch.where(iso_mask, torch.ones_like(p), p)
-    c00 = b00 * inv_p
-    c11 = b11 * inv_p
-    c22 = b22 * inv_p
-    c01 = a01 * inv_p
-    c02 = a02 * inv_p
-    c12 = a12 * inv_p
-    det_b = (
-        c00 * (c11 * c22 - c12 * c12)
-        - c01 * (c01 * c22 - c12 * c02)
-        + c02 * (c01 * c12 - c11 * c02)
+    n_nb = e_min_ref[nbr_idx]  # [B, K, 3]
+    t_nb = e_max_ref[nbr_idx]  # [B, K, 3]
+    n_anc = torch.gather(n_nb, 1, idx_exp)  # [B, 1, 3]
+    t_anc = torch.gather(t_nb, 1, idx_exp)  # [B, 1, 3]
+
+    sgn_n = torch.where((n_nb * n_anc).sum(dim=-1, keepdim=True) >= 0.0, 1.0, -1.0)
+    sgn_t = torch.where((t_nb * t_anc).sum(dim=-1, keepdim=True) >= 0.0, 1.0, -1.0)
+    aw = a.unsqueeze(-1)  # [B, K, 1]
+    n_sum = (aw * sgn_n * n_nb).sum(dim=1)  # [B, 3]
+    t_sum = (aw * sgn_t * t_nb).sum(dim=1)  # [B, 3]
+
+    coh_n_raw = torch.linalg.norm(n_sum, dim=-1, keepdim=True)
+    deg_n = coh_n_raw < 1e-5
+    fallback_e0 = torch.tensor([1.0, 0.0, 0.0], dtype=torch.float32, device=dev)
+    n_vec = torch.where(
+        deg_n,
+        fallback_e0,
+        _canonicalize_unit_vec_sign_f32(n_sum / coh_n_raw.clamp_min(1e-8)),
     )
-    phi = torch.acos((0.5 * det_b).clamp(-1.0, 1.0)) / 3.0
-    lam0 = torch.where(iso_mask, q, q + 2.0 * p * torch.cos(phi))
-    lam2 = torch.where(iso_mask, q, q + 2.0 * p * torch.cos(phi + (2.0 * math.pi / 3.0)))
-    lam1 = 3.0 * q - lam0 - lam2
 
-    n_vec, n_norm2 = _nullvec_sym3x3_f64(a00, a11, a22, a01, a02, a12, lam0)
-    fallback_e0 = torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64, device=dev)
-    n_vec = torch.where((iso_mask | (n_norm2 < 1e-24)).unsqueeze(-1), fallback_e0, n_vec)
-    coh_n = lam0.clamp(0.0, 1.0).to(dtype=torch.float32).unsqueeze(-1)
-
-    # 2. Exact 2x2 closed-form eigensolver for M_t projected onto the 2D tangent plane perp to n_vec
-    u1 = _deterministic_orth_vec_f64(n_vec)  # [B, 3] unit vector perp to n_vec
-    u2 = torch.cross(n_vec, u1, dim=-1)      # [B, 3] unit vector completing orthonormal tangent basis
-    t00, t11, t22, t01, t02, t12 = mt.unbind(dim=-1)
-    u1x, u1y, u1z = u1.unbind(dim=-1)
-    u2x, u2y, u2z = u2.unbind(dim=-1)
-    mu1x = t00 * u1x + t01 * u1y + t02 * u1z
-    mu1y = t01 * u1x + t11 * u1y + t12 * u1z
-    mu1z = t02 * u1x + t12 * u1y + t22 * u1z
-    mu2x = t00 * u2x + t01 * u2y + t02 * u2z
-    mu2y = t01 * u2x + t11 * u2y + t12 * u2z
-    mu2z = t02 * u2x + t12 * u2y + t22 * u2z
-
-    m11 = u1x * mu1x + u1y * mu1y + u1z * mu1z
-    m12 = u1x * mu2x + u1y * mu2y + u1z * mu2z
-    m22 = u2x * mu2x + u2y * mu2y + u2z * mu2z
-
-    half_diff = 0.5 * (m11 - m22)
-    rad = torch.sqrt((half_diff * half_diff + m12 * m12).clamp_min(0.0))
-    lam_t0 = 0.5 * (m11 + m22) + rad
-    use_a = half_diff >= 0.0
-    g1 = torch.where(use_a, half_diff + rad, m12)
-    g2 = torch.where(use_a, m12, rad - half_diff)
-    gn = torch.sqrt((g1 * g1 + g2 * g2).clamp_min(1e-30))
-    deg_t = (2.0 * rad) < 1e-7
-    c_th = torch.where(deg_t, torch.ones_like(g1), g1 / gn)
-    s_th = torch.where(deg_t, torch.zeros_like(g2), g2 / gn)
-    t0_raw = c_th.unsqueeze(-1) * u1 + s_th.unsqueeze(-1) * u2
-    t0_norm = torch.linalg.norm(t0_raw, dim=-1, keepdim=True).clamp_min(1e-15)
-    t0 = torch.where(deg_t.unsqueeze(-1), u1, _canonicalize_unit_vec_sign_f64(t0_raw / t0_norm))
-
-    # Right-handed [t0, t1, n_vec] => t0 x t1 = n_vec <=> t1 = n_vec x t0
+    t_proj = t_sum - (t_sum * n_vec).sum(dim=-1, keepdim=True) * n_vec
+    coh_t_raw = torch.linalg.norm(t_proj, dim=-1, keepdim=True)
+    t_orth = _deterministic_orth_vec_f32(n_vec)
+    t0 = torch.where(
+        coh_t_raw < 1e-5,
+        t_orth,
+        _canonicalize_unit_vec_sign_f32(t_proj / coh_t_raw.clamp_min(1e-8)),
+    )
     t1 = torch.cross(n_vec, t0, dim=-1)
-    t1 = t1 / torch.linalg.norm(t1, dim=-1, keepdim=True).clamp_min(1e-15)
-    r_loc = torch.stack((t0, t1, n_vec), dim=-1)  # [B, 3, 3] float64
-    coh_t = lam_t0.clamp(0.0, 1.0).to(dtype=torch.float32).unsqueeze(-1)
+    t1 = t1 / torch.linalg.norm(t1, dim=-1, keepdim=True).clamp_min(1e-8)
 
-    q_loc = rotmat_to_quat_deterministic(r_loc)
-    deg_n = (lam0 - lam1) < 1e-6
+    q_loc = rotmat_cols_to_quat_deterministic_f32(t0, t1, n_vec)
     if fallback_pca_q_loc is not None:
-        q_loc = torch.where(deg_n.unsqueeze(-1), fallback_pca_q_loc, q_loc)
+        q_loc = torch.where(deg_n, fallback_pca_q_loc, q_loc)
     elif fallback_pos_c6 is not None:
         q_pca, _, _, _ = compute_pca_local_frames(fallback_pos_c6)
-        q_loc = torch.where(deg_n.unsqueeze(-1), q_pca, q_loc)
-    return q_loc, coh_n, coh_t
+        q_loc = torch.where(deg_n, q_pca, q_loc)
+    return q_loc, coh_n_raw.clamp(0.0, 1.0), coh_t_raw.clamp(0.0, 1.0)
 
 
 @torch.no_grad()
