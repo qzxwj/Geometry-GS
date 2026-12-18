@@ -1319,7 +1319,7 @@ def run_smol_stage_training(
             "q_base_feature": q_base_feature,
             "q_base_scaling": q_base_scaling,
             "q_base_rotation": q_base_rotation,
-            "gmm_components": int(gmm_components),
+            "gmm_components": 1,
             "entropy_context_mode": str(entropy_context_mode),
             "pos_hidden_dim": int(pos_hidden_dim),
             "topology_refresh_interval": int(topology_refresh_interval),
