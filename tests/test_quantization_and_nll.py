@@ -19,7 +19,6 @@ from utils.graphics_utils import BasicPointCloud
 from utils.loss_utils import l1_loss, ssim
 from utils.entropy_model import EntropyParameters
 from utils.quantization import (
-    ProbabilityLowerBound,
     activate_quantized_scaling_controller,
     compute_gaussian_likelihood,
     compute_gaussian_nll_rate_loss,

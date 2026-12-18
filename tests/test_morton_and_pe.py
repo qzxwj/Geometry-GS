@@ -12,13 +12,12 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from arguments import ModelParams, OptimizationParams, PipelineParams
+from arguments import OptimizationParams, PipelineParams
 from gaussian_renderer.renderer import render
 from scene.cameras import Camera
 from scene.gaussian_model import GaussianModel
 from utils.graphics_utils import BasicPointCloud
 from utils.geometry import (
-    AABB,
     binary_to_morton,
     morton_decode,
     morton_encode,

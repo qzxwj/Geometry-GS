@@ -9,7 +9,7 @@ import time
 import warnings
 from dataclasses import dataclass, field, replace as dataclass_replace
 from enum import Enum
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import torch

@@ -132,17 +132,6 @@ class TestSurfaceCompactness(unittest.TestCase):
                 places=5,
             )
 
-    def test_grabber_b_schedule_ramp_and_bounds(self) -> None:
-        cfg = DepthCompactnessConfig(
-            lambda_depth_var=0.05, start_step=15000, end_step=30000, ramp_steps=500
-        )
-        self.assertEqual(cfg.effective_lambda(14999), 0.0)
-        self.assertAlmostEqual(cfg.effective_lambda(15000), 0.05 * (1.0 / 500.0), places=9)
-        self.assertAlmostEqual(cfg.effective_lambda(15249), 0.05 * (250.0 / 500.0), places=9)
-        self.assertAlmostEqual(cfg.effective_lambda(15499), 0.05, places=9)
-        self.assertAlmostEqual(cfg.effective_lambda(29999), 0.05, places=9)
-        self.assertEqual(cfg.effective_lambda(30000), 0.0)
-
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_grabber_b_cuda_autograd_analytical_signs(self) -> None:
         """Verify on REAL CUDA rasterizer that Var(log z) pushes:

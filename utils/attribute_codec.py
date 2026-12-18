@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import io
 import json
 import math
 import os
@@ -46,7 +45,6 @@ from utils.entropy_model import (
     ProbabilityMLPConfig,
 )
 from utils.geom_context import (
-    compute_pca_local_frames,
     global_v_rp_to_local_d2_v_rp,
     local_v_rp_to_global_d2_v_rp,
 )

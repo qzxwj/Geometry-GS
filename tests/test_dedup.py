@@ -14,7 +14,7 @@ from arguments import OptimizationParams
 from scene.gaussian_model import GaussianModel
 from utils.graphics_utils import BasicPointCloud
 from utils.dedup import analyze_voxel_conflicts, deduplicate_voxels
-from utils.geometry import AABB, compute_aabb, dequantize_xyz, morton_encode, quantize_xyz
+from utils.geometry import AABB, dequantize_xyz, morton_encode, quantize_xyz
 
 
 def _available_devices():
@@ -227,16 +227,9 @@ class TestDeduplication(unittest.TestCase):
                 dtype=torch.float32,
                 device=dev,
             )
-            perm = torch.tensor([2, 0, 1], dtype=torch.int64, device=dev)
-            pts_permuted = pts_perm_base[perm]
-
-            # 'first' IS permutation-sensitive (kept physical point changes from orig 0 to orig 0-after-perm=2? wait: inside voxel [0,0,0], orig 0 vs orig 1 keep order swaps)
+            # 'first' is permutation-sensitive: swapping orig 0 and orig 1 (same voxel) changes the kept point.
             r_first_a = deduplicate_voxels(pts_perm_base, aabb=aabb_tie, depth=1, policy="first")
-            r_first_b = deduplicate_voxels(pts_permuted, aabb=aabb_tie, depth=1, policy="first")
             kept_phys_a_first = pts_perm_base[r_first_a.sorted_keep_indices]
-            kept_phys_b_first = pts_permuted[r_first_b.sorted_keep_indices]
-            # Wait: orig 0 ([0.1,0.1,0.1]) came before orig 1 ([1.0,1.0,1.05]) in both [0,1] and [2,0,1]!
-            # Test swap where 1 comes before 0:
             perm_swap = torch.tensor([1, 0, 2], dtype=torch.int64, device=dev)
             pts_swapped = pts_perm_base[perm_swap]
             r_first_swap = deduplicate_voxels(pts_swapped, aabb=aabb_tie, depth=1, policy="first")

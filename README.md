@@ -265,8 +265,7 @@ Geometry-GS/
 ├── results/geometry_gs_mipnerf360/    # Archived core-3 (geometry_base) tables
 ├── tests/                             # Unit & integration tests (test_*.py)
 ├── docs/archive/                      # Archived design notes, plans & handoffs (historical, unedited)
-├── submodules/                        # CUDA extension source archives
-└── lpipsPyTorch/                      # Local LPIPS module
+└── submodules/                        # CUDA extension source archives
 ```
 
 ---

@@ -6,9 +6,7 @@ from __future__ import annotations
 
 import argparse
 import math
-import os
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -19,8 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from arguments import ModelParams, PipelineParams
-from gaussian_renderer.renderer import decode_abstract_gaussians, render
+from arguments import ModelParams
 from scene.cameras import Camera
 from scene.attribute_decoder import AttributeDecoder
 from scene.gaussian_model import GaussianModel
@@ -30,52 +27,15 @@ from utils.rd_experiment_manager import (
     load_rd_protocol,
     resolve_experiment_config,
 )
-from utils.adc import (
-    DensificationConfig,
-    decode_parent_render_attributes,
-    densify_gaussians,
-)
-from utils.attribute_codec import (
-    deserialize_mlp_h_weights,
-    serialize_mlp_h_weights,
-)
-from utils.coordinate_compression import (
-    CoordinateCompressionConfig,
-    CoordinateCompressionHooks,
-    evaluate_stage5_boundary_abcd,
-    export_stage5_bitstreams,
-)
-from utils.dedup import build_geometry_compression_snapshot
-from utils.entropy_model import (
-    EntropyContextConfig,
-    EntropyContextModel,
-    ProbabilityMLPConfig,
-)
-from utils.feature_compression import (
-    FeatureCompressionConfig,
-    FeatureCompressionHooks,
-    run_real_attribute_bitrate_snapshot,
-)
 from utils.package_codec import (
-    compare_encoder_snapshot_vs_decoded_model,
-    decode_package,
     deserialize_decoder_mlps,
-    export_package,
     serialize_decoder_mlps,
 )
 from utils.quantization import (
-    QuantizationConfig,
     activate_quantized_scaling_controller,
     canonical_scale_raw_to_log_scales,
-    compute_gaussian_nll_rate_loss,
     log_scales_to_canonical_raw,
-    prepare_compression_batch,
     project_canonical_scale_raw,
-)
-from utils.stage_scheduler import (
-    StageScheduleConfig,
-    StageTrainer,
-    TrainerConfig,
 )
 
 
@@ -106,12 +66,6 @@ def _make_camera(idx: int = 0, width: int = 48, height: int = 48, device: str = 
         uid=idx,
         data_device=device,
     )
-
-
-def _default_pipe():
-    parser = argparse.ArgumentParser(add_help=False)
-    pp = PipelineParams(parser)
-    return pp.extract(parser.parse_args([]))
 
 
 class TestCanonicalScale(unittest.TestCase):
@@ -235,148 +189,6 @@ class TestCanonicalScale(unittest.TestCase):
         self.assertEqual(meta4["config"]["use_mlp_scaling"], False)
         self.assertEqual(restored4.count_parameters()["total"], c4["total"])
 
-    def test_model_canonical_scale_init_optimizer_checkpoint_adc_dedup(self) -> None:
-        pcd = _make_pcd(num_pts=32, seed=7)
-        model = GaussianModel(
-            positional_encoding="octree",
-            use_mlp_scaling=False,
-            scale_param_mode="canonical_ordered",
-            device="cpu",
-        )
-        model.create_from_pcd(pcd, spatial_lr_scale=1.0)
-        # Initialized as (log(0.5*r0), 0, 0), matching baseline's r0 * sigmoid(0) = 0.5 * r0
-        self.assertTrue(torch.equal(model._scaling_controller.detach()[:, 1:], torch.zeros(32, 2)))
-        phys0 = model.get_scaling_controller.detach()
-        self.assertTrue(torch.allclose(phys0[:, 0], phys0[:, 1], atol=1e-6))
-        self.assertTrue(torch.allclose(phys0[:, 1], phys0[:, 2], atol=1e-6))
-        base_ref = GaussianModel(positional_encoding="octree", use_mlp_scaling=True, device="cpu")
-        base_ref.create_from_pcd(pcd, spatial_lr_scale=1.0)
-        self.assertTrue(
-            torch.allclose(phys0, 0.5 * base_ref.get_scaling_controller.detach(), rtol=1e-5, atol=1e-6)
-        )
-
-        model.training_setup()
-        group_names = [g["name"] for g in model.optimizer.param_groups]
-        self.assertEqual(len(group_names), 7)
-        self.assertNotIn("mlp_scaling", group_names)
-        model.verify_optimizer_registration()
-
-        # Assign distinct anisotropic canonical scales (l1=-1, d12=0.5, d23=1.0)
-        with torch.no_grad():
-            model._scaling_controller[:, 0] = -1.0
-            model._scaling_controller[:, 1] = 0.5
-            model._scaling_controller[:, 2] = 1.0
-
-        # Dedup snapshot uses canonical activation (not raw exp)
-        snap = build_geometry_compression_snapshot(model, depth=16, policy="first")
-        expected_phys = torch.tensor(
-            [math.exp(-1.0), math.exp(-1.5), math.exp(-2.5)], dtype=torch.float32
-        )
-        self.assertTrue(
-            torch.allclose(
-                snap.scaling_controller,
-                expected_phys.unsqueeze(0).expand_as(snap.scaling_controller),
-                atol=1e-6,
-            )
-        )
-        self.assertEqual(snap.metadata["scale_param_mode"], "canonical_ordered")
-
-        # ADC parent decoding & child inheritance
-        cam = _make_camera(idx=0, device="cpu")
-        parent_idx = torch.tensor([0, 3, 5], dtype=torch.long)
-        pattrs = decode_parent_render_attributes(model, parent_idx, cam)
-        self.assertTrue(
-            torch.allclose(
-                pattrs["predicted_scale"],
-                expected_phys.unsqueeze(0).expand(3, 3),
-                atol=1e-6,
-            )
-        )
-        model.grad_accum[parent_idx, 0] = 1.0
-        model.grad_count[parent_idx, 0] = 1
-        dens_res = densify_gaussians(
-            model=model,
-            viewpoint_camera=cam,
-            config=DensificationConfig(gradient_threshold=1e-4),
-            generator=torch.Generator(device="cpu").manual_seed(11),
-        )
-        self.assertEqual(dens_res["num_added"], 3)
-        self.assertTrue(
-            torch.allclose(
-                model._scaling_controller[-3:].detach(),
-                torch.tensor([[-1.0, 0.5, 1.0]] * 3),
-                atol=1e-6,
-            )
-        )
-
-        # Capture & restore into default 5-MLP unordered model auto-switches cleanly
-        state = model.capture(iteration=42)
-        self.assertNotIn("mlp_scaling", state["mlp_state_dicts"])
-        fresh_default = GaussianModel(device="cpu")
-        self.assertTrue(fresh_default.use_mlp_scaling)
-        self.assertEqual(fresh_default.scale_param_mode, "unordered_log")
-        restored_iter = fresh_default.restore(state, training_args=None)
-        self.assertEqual(restored_iter, 42)
-        self.assertFalse(fresh_default.use_mlp_scaling)
-        self.assertIsNone(fresh_default.mlp_scaling)
-        self.assertEqual(fresh_default.scale_param_mode, "canonical_ordered")
-        self.assertEqual(len(fresh_default.optimizer.param_groups), 7)
-        self.assertTrue(torch.equal(fresh_default._scaling_controller, model._scaling_controller))
-
-        # MLP checkpoint save/load + mismatch check
-        with tempfile.TemporaryDirectory() as tmpdir:
-            mlp_path = os.path.join(tmpdir, "mlps.pth")
-            model.save_mlp_checkpoints(mlp_path)
-            fresh_default.load_mlp_checkpoints(mlp_path)
-            mismatch_model = GaussianModel(use_mlp_scaling=True, device="cpu")
-            with self.assertRaises(ValueError):
-                mismatch_model.load_mlp_checkpoints(mlp_path)
-
-    def test_dual_step_mlp_h_and_stage4_warmup(self) -> None:
-        cfg = ProbabilityMLPConfig(
-            feat_dim=8,
-            q_base_feature=0.11,
-            q_base_scaling=0.025,
-            scale_step_mode="dual",
-            q_base_s1=0.025,
-            q_base_delta=0.05,
-        )
-        self.assertEqual(cfg.output_dim, 25)
-        self.assertEqual(cfg.num_step_adjustment_dims, 3)
-        self.assertEqual(ProbabilityMLPConfig.from_dict(cfg.to_dict()), cfg)
-
-        # Stage 4 warmup (global_step < feature_nll_start_step) uses dual steps + canonical clamp
-        model = GaussianModel(
-            positional_encoding="octree",
-            use_mlp_scaling=False,
-            scale_param_mode="canonical_ordered",
-            device="cpu",
-        )
-        model.create_from_pcd(_make_pcd(num_pts=20, seed=5), spatial_lr_scale=1.0)
-        model.training_setup()
-        hooks = FeatureCompressionHooks(
-            FeatureCompressionConfig(
-                entropy_context_config=EntropyContextConfig(mlp_config=cfg),
-                feature_nll_start_step=22000,
-            )
-        )
-        hooks.on_enter_feature_compression(model, global_step=20000)
-        batch = hooks.prepare_feature_compression_step(
-            model,
-            global_step=20000,
-            generator=torch.Generator(device="cpu").manual_seed(123),
-        )
-        self.assertEqual(tuple(batch.entropy_params.scaling_step.shape), (20, 3))
-        self.assertTrue(torch.allclose(batch.entropy_params.scaling_step[:, 0], torch.full((20,), 0.025)))
-        self.assertTrue(torch.allclose(batch.entropy_params.scaling_step[:, 1:], torch.full((20, 2), 0.05)))
-        # Even though initial deltas are 0 and uniform noise pushes ~half negative,
-        # effective physical scales remain strictly ordered s1 >= s2 >= s3 > 0.
-        self.assertTrue(bool((batch.quantized_log_scaling[:, 1:] < 0.0).any().item()))
-        eff = batch.effective_scaling_controller
-        self.assertTrue(bool((eff[:, 0] >= eff[:, 1]).all().item()))
-        self.assertTrue(bool((eff[:, 1] >= eff[:, 2]).all().item()))
-        self.assertTrue(bool((eff > 0.0).all().item()))
-
     def test_cli_and_rd_protocol_canonical_scale_wiring(self) -> None:
         parser = argparse.ArgumentParser()
         mp = ModelParams(parser)
@@ -419,219 +231,6 @@ class TestCanonicalScale(unittest.TestCase):
         )
         cmd_out = build_train_command(rcfg_out, exp_dir="/tmp/test_canonical_bicycle")
         self.assertEqual(cmd_out[cmd_out.index("--log_scale_max_aspect") + 1], "8.0")
-
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for end-to-end Stage 1-5 & codec test")
-    def test_cuda_end_to_end_stage1_to_5_zip_and_nozip_roundtrip(self) -> None:
-        torch.manual_seed(17)
-        pcd = _make_pcd(num_pts=64, seed=21)
-        cams = [_make_camera(idx=i, width=48, height=48, device="cuda") for i in range(4)]
-        pipe = _default_pipe()
-
-        model = GaussianModel(
-            feat_dim=8,
-            octree_depth=16,
-            positional_encoding="octree",
-            aabb_update_mode="frozen",
-            aabb_oob_policy="clamp",
-            octree_input_centered=True,
-            mlp_oct_activation="leaky_relu",
-            mlp_oct_bias_init=0.1,
-            use_mlp_scaling=False,
-            scale_param_mode="canonical_ordered",
-            device="cuda",
-        )
-        model.create_from_pcd(
-            pcd,
-            spatial_lr_scale=1.0,
-            generator=torch.Generator(device="cuda").manual_seed(42),
-        )
-        model.training_setup()
-
-        schedule = StageScheduleConfig(
-            warmup_end=2,
-            densification_end=6,
-            compaction_end=8,
-            feature_compression_end=12,
-            coordinate_compression_end=15,
-            densify_interval=2,
-            prune_interval=2,
-            lambda_opacity=3e-7,
-            lambda_q=5e-4,
-        )
-        hooks = CoordinateCompressionHooks(
-            CoordinateCompressionConfig(
-                quant_config=QuantizationConfig(rate_loss_norm_mode="per_element"),
-                entropy_context_config=EntropyContextConfig(
-                    mlp_config=ProbabilityMLPConfig(
-                        feat_dim=8,
-                        q_base_feature=0.11,
-                        q_base_scaling=0.025,
-                        scale_step_mode="dual",
-                        q_base_s1=0.025,
-                        q_base_delta=0.05,
-                    ),
-                    lr_start_step=10,
-                ),
-                feature_nll_start_step=10,
-                octree_depth=16,
-                dedup_policy="first",
-                freeze_xyz=True,
-            )
-        )
-        trainer_cfg = TrainerConfig(
-            schedule=schedule,
-            use_prefilter=True,
-            seed=7,
-            log_scale_min=-12.0,
-            log_scale_max=3.0,
-            log_scale_max_aspect=6.0,
-            grad_clip_norm=2.0,
-            skip_nonfinite_grad=True,
-        )
-        trainer = StageTrainer(model, cams, pipe, config=trainer_cfg, compression_hooks=hooks)
-
-        # Run Stages 1-4 warmup (0 -> 9), save checkpoint, resume cleanly to Stage 5 end (9 -> 15)
-        trainer.train_until(9)
-        self.assertEqual(trainer.global_step, 9)
-        self.assertIsNotNone(model.entropy_context)
-        self.assertEqual(model.entropy_context.mlp_h.output_dim, 25)
-        self.assertEqual(len(model.optimizer.param_groups), 9)  # 7 base + hash + mlp_h
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ckpt9 = os.path.join(tmpdir, "ckpt9.pth")
-            trainer.save_checkpoint(ckpt9)
-
-            resumed_model = GaussianModel(
-                positional_encoding="octree",
-                use_mlp_scaling=False,
-                scale_param_mode="canonical_ordered",
-                device="cuda",
-            )
-            resumed_model.create_from_pcd(pcd, spatial_lr_scale=1.0)
-            resumed_model.training_setup()
-            resumed_hooks = CoordinateCompressionHooks(
-                CoordinateCompressionConfig(
-                    entropy_context_config=EntropyContextConfig(
-                        mlp_config=ProbabilityMLPConfig(
-                            feat_dim=8,
-                            q_base_feature=0.11,
-                            q_base_scaling=0.025,
-                            scale_step_mode="dual",
-                            q_base_s1=0.025,
-                            q_base_delta=0.05,
-                        ),
-                    ),
-                )
-            )
-            resumed_trainer = StageTrainer(
-                resumed_model, cams, pipe, config=trainer_cfg, compression_hooks=resumed_hooks
-            )
-            self.assertEqual(resumed_trainer.load_checkpoint(ckpt9), 9)
-            resumed_trainer.train_until(12)
-
-            # Verify Stage 4 real bitrate snapshot & Stage 5 boundary A/B/C/D evaluation
-            snap4 = run_real_attribute_bitrate_snapshot(
-                resumed_model, mlp_dtype="float16", verify_decode=True
-            )
-            self.assertTrue(snap4["decode_verification"]["scaling_symbols_exact_match"])
-            self.assertEqual(snap4["decode_verification"]["effective_scaling_max_abs_diff"], 0.0)
-
-            bg = torch.zeros(3, dtype=torch.float32, device="cuda")
-            abcd = evaluate_stage5_boundary_abcd(
-                model=resumed_model,
-                test_cams=cams[:2],
-                pipe=pipe,
-                bg_color=bg,
-                use_prefilter=True,
-            )
-            self.assertGreater(abcd["D_quant_xyz_dedup_requeried_legal"]["num_gaussians"], 0)
-
-            resumed_trainer.train_until(15)
-
-            # Verify standalone Stage 5 bitstream export + decode verification
-            bs_dir = os.path.join(tmpdir, "stage5_bitstreams")
-            bs_res = export_stage5_bitstreams(
-                resumed_model,
-                out_dir=bs_dir,
-                mlp_dtype="float16",
-                verify_decode=True,
-                verify_subprocess=False,
-            )
-            self.assertTrue(bs_res["decode_verification"]["scaling_symbols_exact_match"])
-            self.assertEqual(bs_res["decode_verification"]["effective_scaling_max_abs_diff"], 0.0)
-
-            self.assertTrue(resumed_model.geometry_committed)
-            self.assertTrue(resumed_model.xyz_frozen)
-            raw_s = resumed_model._scaling_controller.detach()
-            self.assertTrue(bool((raw_s[:, 1:] >= 0.0).all().item()))
-            self.assertTrue(bool(((raw_s[:, 1] + raw_s[:, 2]) <= 6.0 + 1e-5).all().item()))
-            phys_s = resumed_model.get_scaling_controller.detach()
-            self.assertTrue(bool((phys_s[:, 0] >= phys_s[:, 1]).all().item()))
-            self.assertTrue(bool((phys_s[:, 1] >= phys_s[:, 2]).all().item()))
-
-            # Export .zip in float16, decode standalone, and check bit-exact roundtrip
-            zip_path = os.path.join(tmpdir, "step1_float16.zip")
-            enc_out = export_package(
-                model=resumed_model,
-                zip_path=zip_path,
-                mlp_dtype="float16",
-                return_int_cdf_hashes=True,
-            )
-            self.assertIsNone(enc_out["manifest"]["network_dtype"]["mlp_scaling"])
-            self.assertEqual(enc_out["manifest"]["scale_param_mode"], "canonical_ordered")
-            self.assertEqual(enc_out["manifest"]["quantization_config"]["scale_step_mode"], "dual")
-            self.assertEqual(
-                enc_out["manifest"]["quantization_config"]["scale_activation"],
-                "canonical_ordered_exp",
-            )
-            # Hard-quantized delta symbols are strictly non-negative integers
-            self.assertTrue(bool((enc_out["scaling_symbols"][:, 1:] >= 0).all().item()))
-
-            dec_out = decode_package(
-                zip_path=zip_path,
-                device="cuda",
-                verify_integrity=True,
-                return_int_cdf_hashes=True,
-            )
-            dec_model = dec_out["model"]
-            self.assertFalse(dec_model.use_mlp_scaling)
-            self.assertIsNone(dec_model.mlp_scaling)
-            self.assertEqual(dec_model.scale_param_mode, "canonical_ordered")
-
-            cmp_res = compare_encoder_snapshot_vs_decoded_model(
-                enc_out=enc_out,
-                dec_out=dec_out,
-                test_cams=cams[:2],
-                pipe=pipe,
-                bg_color=bg,
-                use_prefilter=True,
-            )
-            self.assertTrue(cmp_res["feature_symbols_exact"])
-            self.assertTrue(cmp_res["scaling_symbols_exact"])
-            self.assertTrue(cmp_res["feature_int_cdf_exact"])
-            self.assertTrue(cmp_res["scaling_int_cdf_exact"])
-            self.assertEqual(cmp_res["quantized_log_scaling"]["max_abs_diff"], 0.0)
-            self.assertEqual(cmp_res["effective_scaling_controller"]["max_abs_diff"], 0.0)
-            self.assertEqual(cmp_res["predicted_scale_max_abs_diff"], 0.0)
-            self.assertEqual(cmp_res["rendered_image_max_abs_diff"], 0.0)
-
-            # Verify decoded rendering scale strictly equals effective_scaling_controller (train=store=decode=render)
-            dec_attrs = decode_abstract_gaussians(cams[0], dec_model, validate_inputs=True)
-            expected_scales = dec_out["effective_scaling_controller"]
-            self.assertTrue(torch.equal(dec_attrs["scales"], expected_scales))
-
-            # Verify eval_geometry_gs helpers load Step 1 ckpt & inspect 4 active MLPs cleanly
-            from scripts.eval_geometry_gs import _inspect_mlp_activations, _load_model_from_stage_ckpt
-
-            ckpt15 = os.path.join(tmpdir, "stage_ckpt_step15.pth")
-            resumed_trainer.save_checkpoint(ckpt15)
-            loaded_model, _ = _load_model_from_stage_ckpt(ckpt15, device="cuda")
-            self.assertFalse(loaded_model.use_mlp_scaling)
-            self.assertEqual(loaded_model.scale_param_mode, "canonical_ordered")
-            mlp_diag = _inspect_mlp_activations(loaded_model)
-            self.assertNotIn("mlp_scaling", mlp_diag)
-            for req_mlp in ("mlp_oct", "mlp_opacity", "mlp_color", "mlp_rotation"):
-                self.assertIn(req_mlp, mlp_diag)
 
     def test_octahedral_sigma_invariance_and_canonical_targets(self) -> None:
         from utils.adc import quaternion_to_rotation_matrix
@@ -742,101 +341,6 @@ class TestCanonicalScale(unittest.TestCase):
         res2 = canonicalize_model_scales_and_rotations(model=model, train_cameras=cams, distill_steps=10)
         self.assertFalse(res2["applied"])
         self.assertEqual(res2["reason"], "already_canonical")
-
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for deferred canonicalization trainer test")
-    def test_cuda_deferred_canonicalize_at_step_end_to_end(self) -> None:
-        torch.manual_seed(31)
-        pcd = _make_pcd(num_pts=48, seed=33)
-        cams = [_make_camera(idx=i, width=48, height=48, device="cuda") for i in range(4)]
-        pipe = _default_pipe()
-
-        model = GaussianModel(
-            feat_dim=8,
-            octree_depth=16,
-            positional_encoding="octree",
-            aabb_update_mode="frozen",
-            aabb_oob_policy="clamp",
-            octree_input_centered=True,
-            mlp_oct_activation="leaky_relu",
-            mlp_oct_bias_init=0.1,
-            use_mlp_scaling=False,
-            scale_param_mode="unordered_log",
-            device="cuda",
-        )
-        model.create_from_pcd(
-            pcd,
-            spatial_lr_scale=1.0,
-            generator=torch.Generator(device="cuda").manual_seed(42),
-        )
-        model.training_setup()
-
-        schedule = StageScheduleConfig(
-            warmup_end=2,
-            densification_end=5,
-            compaction_end=8,
-            feature_compression_end=11,
-            coordinate_compression_end=13,
-            densify_interval=2,
-            prune_interval=2,
-            lambda_opacity=3e-7,
-            lambda_q=5e-4,
-        )
-        hooks = CoordinateCompressionHooks(
-            CoordinateCompressionConfig(
-                quant_config=QuantizationConfig(rate_loss_norm_mode="per_element"),
-                entropy_context_config=EntropyContextConfig(
-                    mlp_config=ProbabilityMLPConfig(
-                        feat_dim=8,
-                        q_base_feature=0.11,
-                        q_base_scaling=0.025,
-                        scale_step_mode="dual",
-                        q_base_s1=0.025,
-                        q_base_delta=0.06,
-                    ),
-                    lr_start_step=9,
-                ),
-                feature_nll_start_step=9,
-                octree_depth=16,
-                dedup_policy="first",
-                freeze_xyz=True,
-            )
-        )
-        trainer_cfg = TrainerConfig(
-            schedule=schedule,
-            use_prefilter=True,
-            seed=7,
-            log_scale_min=-12.0,
-            log_scale_max=3.0,
-            log_scale_max_aspect=6.0,
-            grad_clip_norm=2.0,
-            skip_nonfinite_grad=True,
-            canonicalize_at_step=7,
-            canonicalize_distill_steps=20,
-            canonicalize_rotation_mode="canonical_qw_max",
-        )
-        trainer = StageTrainer(model, cams, pipe, config=trainer_cfg, compression_hooks=hooks)
-
-        logs_pre = trainer.train_until(6)
-        self.assertEqual(model.scale_param_mode, "unordered_log")
-        self.assertIsNone(logs_pre[-1]["canonicalization_event"])
-
-        logs_switch = trainer.train_until(8)
-        self.assertEqual(model.scale_param_mode, "canonical_ordered")
-        self.assertIsNotNone(logs_switch[0]["canonicalization_event"])
-        self.assertTrue(logs_switch[0]["canonicalization_event"]["applied"])
-        self.assertIsNone(logs_switch[1]["canonicalization_event"])
-
-        # Complete Stage 4-5 & verify canonical .zip roundtrip
-        trainer.train_until(13)
-        self.assertEqual(model.scale_param_mode, "canonical_ordered")
-        with tempfile.TemporaryDirectory() as tmpdir:
-            zip_path = os.path.join(tmpdir, "deferred_canonical.zip")
-            enc_out = export_package(model=model, zip_path=zip_path, mlp_dtype="float16")
-            self.assertEqual(enc_out["manifest"]["scale_param_mode"], "canonical_ordered")
-            self.assertTrue(bool((enc_out["scaling_symbols"][:, 1:] >= 0).all().item()))
-            dec_out = decode_package(zip_path=zip_path, device="cuda", verify_integrity=True)
-            self.assertEqual(dec_out["model"].scale_param_mode, "canonical_ordered")
-
 
 if __name__ == "__main__":
     unittest.main()

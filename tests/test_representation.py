@@ -297,7 +297,7 @@ class TestGaussianRepresentation(unittest.TestCase):
                 self.assertAlmostEqual(lrs_orig_next[k], lrs_rest_next[k], places=10)
 
             # Reject Step 2 format_version=2 checkpoint explicitly (never strict=False)
-            step2_ckpt = copy_dict = {
+            step2_ckpt = {
                 "format_name": GaussianModel.FORMAT_NAME,
                 "format_version": 2,
                 "params": {},

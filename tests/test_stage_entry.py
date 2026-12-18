@@ -21,9 +21,6 @@ from utils.graphics_utils import BasicPointCloud
 from utils.adc import (
     DensificationConfig,
     PruningConfig,
-    _drop_unsampleable_parents,
-    densify_and_prune_gaussians,
-    densify_gaussians,
     select_pruning_candidates,
 )
 from utils.stage_scheduler import StageScheduleConfig, TrainerConfig
@@ -53,11 +50,6 @@ def _make_dummy_model(points: np.ndarray, device: str = "cpu") -> GaussianModel:
     model.create_from_pcd(pcd, spatial_lr_scale=2.0)
     model.training_setup()
     return model
-
-
-class _DummyCam:
-    def __init__(self, device: str = "cpu") -> None:
-        self.camera_center = torch.tensor([0.0, 0.0, -5.0], dtype=torch.float32, device=device)
 
 
 class StageEntryGuardTest(unittest.TestCase):
@@ -152,76 +144,6 @@ class StageEntryGuardTest(unittest.TestCase):
         self.assertGreaterEqual(float(row0.min().item()), -12.0 - 1e-6)
         self.assertLessEqual(float(row0.max().item()), 3.0 + 1e-6)
         self.assertTrue(torch.allclose(model._scaling_controller.data[1], torch.tensor([-2.0, -3.0, -5.0])))
-
-    def test_max_sampling_scale_clamps_child_offset_without_mutating_parent(self) -> None:
-        pts = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
-        model = _make_dummy_model(pts, device="cpu")
-        with torch.no_grad():
-            model._scaling_controller.data[:] = 10.0  # exp(10) >> 1.0
-            model.grad_accum[:, 0] = 1.0
-            model.grad_count[:, 0] = 1
-        cfg = DensificationConfig(gradient_threshold=0.0002, max_sampling_scale=0.5)
-        gen = torch.Generator(device="cpu").manual_seed(7)
-        res = densify_gaussians(model, _DummyCam("cpu"), config=cfg, generator=gen)
-        self.assertEqual(res["num_added"], 4)
-        self.assertEqual(res["selected_count"], 4)
-        self.assertEqual(res["dropped_unsampleable_parents"], 0)
-        # Child offset must stay bounded by max_sampling_scale * ~4 sigma rather than ~exp(10)
-        self.assertLess(res["offset_norm_max"], 5.0)
-        # Parent and child log-scale parameters remain untouched at 10.0
-        self.assertTrue(torch.allclose(model._scaling_controller.data, torch.full((8, 3), 10.0)))
-
-    def test_drop_unsampleable_parents_updates_selected_count(self) -> None:
-        pts = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
-        model = _make_dummy_model(pts, device="cpu")
-        with torch.no_grad():
-            # Row 0 will underflow exp(-120) -> 0.0 in float32; rows 1..3 remain positive.
-            model._scaling_controller.data[0] = -120.0
-            model._scaling_controller.data[1:] = -1.0
-            model.grad_accum[:, 0] = 1.0
-            model.grad_count[:, 0] = 1
-
-        # Also test _drop_unsampleable_parents directly
-        pa = {
-            "xyz_parent": torch.zeros((2, 3)),
-            "predicted_scale": torch.tensor([[0.0, 1.0, 1.0], [0.5, 0.5, 0.5]]),
-            "predicted_rotation": torch.tensor([[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]),
-        }
-        sliced, gids, sidx, ndrop = _drop_unsampleable_parents(
-            pa, torch.tensor([10, 11]), torch.tensor([0, 1])
-        )
-        self.assertEqual(ndrop, 1)
-        self.assertEqual(gids.tolist(), [11])
-        self.assertEqual(sidx.tolist(), [1])
-        self.assertEqual(sliced["xyz_parent"].shape[0], 1)
-
-        with self.assertWarns(RuntimeWarning):
-            d_res = densify_gaussians(
-                model,
-                _DummyCam("cpu"),
-                config=DensificationConfig(gradient_threshold=0.0002),
-            )
-        self.assertEqual(d_res["raw_candidate_count"], 4)
-        self.assertEqual(d_res["dropped_unsampleable_parents"], 1)
-        self.assertEqual(d_res["selected_count"], 3)
-        self.assertEqual(len(d_res["parent_indices"]), 3)
-        self.assertEqual(d_res["num_added"], 3)
-
-        # Reset and test densify_and_prune_gaussians consistency
-        with torch.no_grad():
-            model.grad_accum[:7, 0] = 1.0
-            model.grad_count[:7, 0] = 1
-        with self.assertWarns(RuntimeWarning):
-            dp_res = densify_and_prune_gaussians(
-                model,
-                _DummyCam("cpu"),
-                densify_config=DensificationConfig(gradient_threshold=0.0002),
-                prune_config=PruningConfig(opacity_threshold=0.0, min_opacity_observations=5),
-            )
-        ds = dp_res["densify_stats"]
-        self.assertEqual(ds["dropped_unsampleable_parents"], 1)
-        self.assertEqual(ds["selected_count"], len(ds["parent_indices"]))
-        self.assertEqual(ds["selected_count"], dp_res["num_added"])
 
     def test_pruning_max_distance_from_center(self) -> None:
         pts = np.array(

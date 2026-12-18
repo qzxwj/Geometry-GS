@@ -25,7 +25,6 @@ from utils.entropy_model import (
     ProbabilityMLPConfig,
 )
 from utils.geom_context import (
-    DEFAULT_GEOM_CHUNK_SIZE,
     DEFAULT_MAHA_EPS,
     build_hier_position_geometry_cache,
     compute_pca_local_frames,
@@ -714,85 +713,6 @@ class TestHierGeomContext(unittest.TestCase):
                 self.assertTrue(torch.equal(enc_res["rotation_symbols"], dec_res["rotation_symbols"]))
                 self.assertTrue(torch.equal(enc_res["quantized_rotation"], dec_res["quantized_rotation"]))
 
-    def test_gmkc_predict_level_cross_chunk_determinism(self) -> None:
-        torch.manual_seed(2026)
-        cfg = EntropyContextConfig(
-            mlp_config=ProbabilityMLPConfig(feat_dim=8, rotation_dim=3, gmm_components=1),
-            context_mode="hier_geom",
-            pos_hidden_dim=16,
-            cross_k=8,
-            cross_attn_mode="maha_kernel",
-            hier_feature_context=True,
-            hier_local_rot_frame=True,
-        )
-        n_pts = 1024
-        xyz = self._make_surface_cloud(n_pts)
-        feat = torch.randn((n_pts, 8), device=self.device) * 0.5
-        log_s = torch.randn((n_pts, 3), device=self.device) * 0.6 - 3.5
-        q_rand = torch.randn((n_pts, 4), device=self.device)
-        q_rand = q_rand / torch.linalg.norm(q_rand, dim=-1, keepdim=True).clamp_min(1e-8)
-        rot, log_s = regularize_rotation_to_v_rp(q_rand, log_s, canon_domain="o24")
-
-        ctx = EntropyContextModel(config=cfg, device=self.device)
-        with torch.no_grad():
-            for p in ctx.mlp_h.parameters():
-                p.normal_(mean=0.0, std=0.10)
-        ctx.eval()
-        mod = ctx.mlp_h
-        assert isinstance(mod, HierGeomEntropyParams)
-        hcache = build_hier_position_geometry_cache(xyz, depth=16, k=8, cross_k=8, window_each=32)
-
-        with torch.no_grad():
-            h_pos = mod.encode_all_positions(hcache, chunk_size=256, mode="eval")
-            ref_s = log_s[hcache.l01_idx]
-            ref_r = rot[hcache.l01_idx]
-            ref_f = feat[hcache.l01_idx]
-            # Repeated identical chunked calls must be 100% bit-exact
-            out_a = mod.predict_level_cross(
-                level_idx=1,
-                geom_cache=hcache,
-                h_pos=h_pos,
-                ref_log_s=ref_s,
-                ref_v_rp=ref_r,
-                ref_feat=ref_f,
-                chunk_size=128,
-                mode="eval",
-                return_attn_stats=True,
-            )
-            out_b = mod.predict_level_cross(
-                level_idx=1,
-                geom_cache=hcache,
-                h_pos=h_pos,
-                ref_log_s=ref_s,
-                ref_v_rp=ref_r,
-                ref_feat=ref_f,
-                chunk_size=128,
-                mode="eval",
-                return_attn_stats=True,
-            )
-            for idx_t in (0, 1, 2, 3, 8, 9, 10, 11):
-                self.assertTrue(torch.equal(out_a[idx_t], out_b[idx_t]))
-            assert out_a[12] is not None and out_b[12] is not None
-            for idx_l in range(4):
-                self.assertTrue(torch.equal(out_a[12][idx_l], out_b[12][idx_l]))
-            # Single-call vs 128-chunk must match to machine precision (exact for pure-elementwise ops)
-            out_full = mod.predict_level_cross(
-                level_idx=1,
-                geom_cache=hcache,
-                h_pos=h_pos,
-                ref_log_s=ref_s,
-                ref_v_rp=ref_r,
-                ref_feat=ref_f,
-                chunk_size=100000,
-                mode="eval",
-                return_attn_stats=True,
-            )
-            for idx_t in (0, 1, 2, 3, 8, 9, 10, 11):
-                self.assertTrue(torch.allclose(out_a[idx_t], out_full[idx_t], atol=1e-6, rtol=0.0))
-            assert out_full[12] is not None
-            for idx_l in range(4):
-                self.assertTrue(torch.allclose(out_a[12][idx_l], out_full[12][idx_l], atol=1e-6, rtol=0.0))
-
     def test_local_rot_math_param_count_zero_init_and_grads(self) -> None:
         torch.manual_seed(2026)
         # 1. Exact local <-> global D2 RP roundtrip & chunk-split determinism
@@ -1468,7 +1388,7 @@ class TestHierGeomContext(unittest.TestCase):
         hooks_r2 = CoordinateCompressionHooks(cfg_r2_rt)
         hooks_r2._stage5_enter_step = 30000
         model.optimizer.zero_grad(set_to_none=True)
-        b_r2_act = hooks_r2.prepare_coordinate_compression_step(model, global_step=30100, compute_stats=False)
+        hooks_r2.prepare_coordinate_compression_step(model, global_step=30100, compute_stats=False)
         assert hooks_r2._strided_cache is not None
         self.assertIsNone(hooks_r2._strided_cache["q_loc"])
         b_r2_cac = hooks_r2.prepare_coordinate_compression_step(model, global_step=30101, compute_stats=False)

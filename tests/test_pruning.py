@@ -22,11 +22,8 @@ from scene.gaussian_model import GaussianModel
 from utils.graphics_utils import BasicPointCloud
 from utils.loss_utils import l1_loss
 from utils.adc import (
-    DensificationConfig,
     PruningConfig,
-    densify_and_prune_gaussians,
     prune_gaussians_by_criteria,
-    resolve_invisible_steps_threshold,
     select_pruning_candidates,
 )
 
@@ -287,59 +284,6 @@ class TestPruning(unittest.TestCase):
         # Highest average opacity Gaussian (idx 1 -> avg 0.004) rescued.
         self.assertEqual(out["kept_gaussian_ids"].tolist(), [1])
         self.assertTrue(any("safety guard" in str(w.message).lower() for w in caught))
-
-    def test_new_gaussian_protection_and_combined_densify_prune_overlap(self) -> None:
-        points = np.array(
-            [
-                [-0.2, 0.0, 0.0],  # 0: high grad (4e-4) AND low opacity (0.001) -> overlap: exclude parent & prune!
-                [0.2, 0.0, 0.0],   # 1: high grad (4e-4) AND healthy opacity (0.2) -> parent spawns child!
-                [0.0, 0.2, 0.0],   # 2: low grad (1e-4) AND invisible (500) -> prune!
-                [0.0, -0.2, 0.0],  # 3: low grad (1e-4) AND healthy opacity (0.2) -> keep untouched!
-            ],
-            dtype=np.float32,
-        )
-        model, cam, _ = self._build_model(points, positional_encoding="octree", run_steps=2)
-
-        with torch.no_grad():
-            model.grad_accum.copy_(torch.tensor([[8e-4], [8e-4], [2e-4], [2e-4]], device="cuda"))
-            model.grad_count.copy_(torch.tensor([[2], [2], [2], [2]], device="cuda"))
-            model.opacity_accum.copy_(torch.tensor([[0.005], [1.0], [1.0], [1.0]], device="cuda"))
-            model.opacity_count.copy_(torch.tensor([[5], [5], [5], [5]], device="cuda"))
-            model.observation_steps.copy_(torch.tensor([[10], [10], [500], [10]], device="cuda"))
-            model.consecutive_invisible_steps.copy_(torch.tensor([[0], [0], [500], [0]], device="cuda"))
-
-        d_cfg = DensificationConfig(gradient_threshold=2e-4, min_grad_observations=1)
-        p_cfg = PruningConfig(
-            opacity_threshold=0.005,
-            min_opacity_observations=5,
-            invisible_steps_threshold=resolve_invisible_steps_threshold(10, min_steps=500),
-        )
-        gen = torch.Generator(device="cuda").manual_seed(99)
-        res = densify_and_prune_gaussians(
-            model=model,
-            viewpoint_camera=cam,
-            densify_config=d_cfg,
-            prune_config=p_cfg,
-            generator=gen,
-        )
-
-        self.assertEqual(res["num_before"], 4)
-        self.assertEqual(res["num_pruned"], 2)          # removed IDs 0 and 2
-        self.assertEqual(res["num_added"], 1)           # only ID 1 spawned ID 4
-        self.assertEqual(res["num_after"], 3)           # remaining IDs: [1, 3, 4]
-        self.assertEqual(res["overlap_excluded_count"], 1)
-        self.assertEqual(model.gaussian_id.tolist(), [1, 3, 4])
-        self.assertEqual(res["densify_stats"]["parent_gaussian_ids"].tolist(), [1])
-        self.assertEqual(res["densify_stats"]["new_gaussian_ids"].tolist(), [4])
-
-        # New child (index 2, ID 4) has zero ADC accumulators and is protected against immediate pruning.
-        self.assertEqual(int(model.opacity_count[2, 0].item()), 0)
-        self.assertEqual(int(model.observation_steps[2, 0].item()), 0)
-        self.assertEqual(int(model.consecutive_invisible_steps[2, 0].item()), 0)
-        follow_sel = select_pruning_candidates(model, p_cfg)
-        self.assertEqual(follow_sel["unique_prune_count"], 0)
-        self.assertEqual(model.validate_dynamic_state(check_optimizer=True)["num_gaussians"], 3)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,7 +32,7 @@ from utils.attribute_codec import (
 )
 from utils.dedup import build_geometry_compression_snapshot
 from utils.octree_codec import encode_geometry_snapshot
-from utils.quantization import dequantization, hard_quantization
+from utils.quantization import hard_quantization
 
 
 def _make_synthetic_model(num_pts: int = 128, seed: int = 23) -> GaussianModel:

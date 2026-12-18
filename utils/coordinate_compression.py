@@ -12,7 +12,6 @@ Implements the frozen quantized-coordinate scheme:
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import sys
@@ -48,9 +47,6 @@ from utils.geometry import (
 from utils.octree_codec import decode_geometry_bytes, encode_morton_codes
 from utils.quantization import (
     CompressionForwardBatch,
-    activate_quantized_scaling_controller,
-    compute_gaussian_nll_rate_loss,
-    hard_quantization,
     prepare_compression_batch,
 )
 

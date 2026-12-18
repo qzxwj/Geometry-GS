@@ -18,7 +18,7 @@ from plyfile import PlyData, PlyElement
 from simple_knn._C import distCUDA2
 from torch import nn
 
-from scene.attribute_decoder import AttributeDecoder, normalize_quaternions_safe
+from scene.attribute_decoder import AttributeDecoder
 from utils.general_utils import get_expon_lr_func
 from utils.graphics_utils import BasicPointCloud
 from utils.dedup import GeometrySnapshot, build_geometry_compression_snapshot, deduplicate_voxels

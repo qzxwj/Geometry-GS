@@ -20,7 +20,6 @@ import argparse
 import hashlib
 import io
 import json
-import math
 import os
 import resource
 import sys
@@ -40,8 +39,6 @@ if REPO_ROOT not in sys.path:
 from gaussian_renderer.renderer import decode_abstract_gaussians, render
 from scene.attribute_decoder import AttributeDecoder
 from scene.gaussian_model import GaussianModel
-from utils.image_utils import psnr as compute_psnr
-from utils.loss_utils import ssim as compute_ssim
 from utils.attribute_codec import (
     DEFAULT_CONTEXT_BATCH_SIZE,
     DEFAULT_CUDA_CHUNK_SIZE,
@@ -57,7 +54,7 @@ from utils.attribute_codec import (
     encode_hier_geom_streams,
     serialize_mlp_h_weights,
 )
-from utils.entropy_model import EntropyParameters, EntropyContextModel
+from utils.entropy_model import EntropyContextModel
 from utils.geometry import (
     dequantize_xyz,
     morton_encode,
@@ -934,7 +931,6 @@ def decode_package(
 
     num_pts = int(manifest["num_gaussians"])
     feat_dim = int(manifest["feat_dim"])
-    scaling_dim = int(manifest.get("scaling_dim", 3))
     expected_depth = int(manifest["octree_depth"])
     chunk_info = manifest["chunk_info"]
     context_batch_size = int(chunk_info["context_batch_size"])

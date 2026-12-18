@@ -14,7 +14,6 @@ if REPO_ROOT not in sys.path:
 from scene.attribute_decoder import (
     AttributeDecoder,
     build_augmented_feature,
-    build_mlp,
     compute_viewing_information,
     normalize_quaternions_safe,
 )

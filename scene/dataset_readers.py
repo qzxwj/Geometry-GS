@@ -14,7 +14,7 @@ import sys
 from PIL import Image
 from tqdm import tqdm
 from typing import NamedTuple
-from colorama import Fore, init, Style
+from colorama import Fore, Style
 from scene.colmap_loader import read_extrinsics_text, read_intrinsics_text, qvec2rotmat, \
     read_extrinsics_binary, read_intrinsics_binary, read_points3D_binary, read_points3D_text
 from utils.graphics_utils import BasicPointCloud, getWorld2View2, focal2fov, fov2focal
@@ -253,10 +253,6 @@ def readCamerasFromTransforms(path, transformsfile, white_background, extension=
         # check if filename already contain postfix
         if frames[0]["file_path"].split('.')[-1] in ['jpg', 'jpeg', 'JPG', 'png']:
             extension = ""
-
-        c2ws = np.array([frame["transform_matrix"] for frame in frames])
-        
-        Ts = c2ws[:,:3,3]
 
         ct = 0
 

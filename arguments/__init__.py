@@ -150,7 +150,6 @@ def get_combined_args(parser : ArgumentParser):
             cfgfile_string = cfg_file.read()
     except TypeError:
         print("Config file not found at")
-        pass
     args_cfgfile = eval(cfgfile_string)
 
     merged_dict = vars(args_cfgfile).copy()

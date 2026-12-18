@@ -8,7 +8,6 @@ Compiles and caches `csrc/importance_scorer.cu` via PyTorch `cpp_extension.load`
 from __future__ import annotations
 
 import math
-import os
 import random
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence

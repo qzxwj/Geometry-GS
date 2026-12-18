@@ -15,14 +15,13 @@
 #
 
 import math
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional
 
 import torch
 from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
 
 from scene.attribute_decoder import (
     compute_viewing_information,
-    normalize_quaternions_safe,
 )
 from scene.gaussian_model import (
     GaussianModel,

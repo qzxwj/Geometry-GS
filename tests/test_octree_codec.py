@@ -14,7 +14,6 @@ from scene.gaussian_model import GaussianModel
 from utils.geometry import compute_aabb, dequantize_xyz, morton_encode, quantize_xyz
 from utils.octree_codec import (
     OCTREE_HEADER_SIZE,
-    OccupancyOctree,
     build_canonical_huffman_codebook,
     build_occupancy_octree,
     canonical_codebook_from_lengths,
@@ -244,9 +243,6 @@ class TestOctreeCodec(unittest.TestCase):
             quantize_xyz(dequantize_xyz(q, aabb=aabb, depth=16), aabb=aabb, depth=16), dim=0
         )[0]
         encoded = encode_morton_codes(morton, aabb=aabb, depth=16)
-        expected_qxyz = dequantize_xyz(
-            encoded.morton_codes.new_empty((0,)), aabb=encoded.aabb, depth=16
-        ) if False else None
 
         with tempfile.TemporaryDirectory() as tmpdir:
             geo_path = Path(tmpdir) / "independent_test.octree"
