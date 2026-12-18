@@ -5,14 +5,6 @@
   "group_averages": {
     "all_9": {
       "count": 3,
-      "delta_vs_smol_v3_repro": {
-        "fps_pct": 52.47428350889345,
-        "inria_lpips": 0.020117037614434063,
-        "psnr_db": -0.02459826619167771,
-        "size_mb": -1.3433793333333335,
-        "size_pct": -27.93302098862458,
-        "ssim": -0.0110758850579733
-      },
       "geometry_gs": {
         "bps": 100.18319816327516,
         "inria_lpips_f32": 0.23018370428110072,
@@ -29,25 +21,10 @@
         "kitchen",
         "room"
       ],
-      "smol_v3_repro_ref": {
-        "fps": 90.16666666666667,
-        "inria_lpips": 0.21006666666666665,
-        "psnr": 29.485666666666663,
-        "size_mb": 4.809287666666667,
-        "ssim": 0.8661333333333333
-      },
       "total": 9
     },
     "core_3": {
       "count": 3,
-      "delta_vs_smol_v3_repro": {
-        "fps_pct": 52.474283508893485,
-        "inria_lpips": 0.020117037614434063,
-        "psnr_db": -0.024598266191674156,
-        "size_mb": -1.343379333333334,
-        "size_pct": -27.93302098862459,
-        "ssim": -0.0110758850579733
-      },
       "geometry_gs": {
         "bps": 100.18319816327516,
         "inria_lpips_f32": 0.23018370428110072,
@@ -64,25 +41,10 @@
         "room",
         "bicycle"
       ],
-      "smol_v3_repro_ref": {
-        "fps": 90.16666666666667,
-        "inria_lpips": 0.21006666666666665,
-        "psnr": 29.485666666666663,
-        "size_mb": 4.809287666666667,
-        "ssim": 0.8661333333333333
-      },
       "total": 3
     },
     "indoor_4": {
       "count": 2,
-      "delta_vs_smol_v3_repro": {
-        "fps_pct": 29.93722057205809,
-        "inria_lpips": 0.00972188673056526,
-        "psnr_db": 0.0205323080489066,
-        "size_mb": -0.5174945000000002,
-        "size_pct": -15.69335257394188,
-        "ssim": -0.003263025117706375
-      },
       "geometry_gs": {
         "bps": 99.83455878784572,
         "inria_lpips_f32": 0.19697188673056526,
@@ -98,25 +60,10 @@
         "kitchen",
         "room"
       ],
-      "smol_v3_repro_ref": {
-        "fps": 95.91499999999999,
-        "inria_lpips": 0.18725,
-        "psnr": 31.61945,
-        "size_mb": 3.2975395,
-        "ssim": 0.9194
-      },
       "total": 4
     },
     "outdoor_5": {
       "count": 1,
-      "delta_vs_smol_v3_repro": {
-        "fps_pct": 107.4289648762906,
-        "inria_lpips": 0.04090733938217167,
-        "psnr_db": -0.11485941467284988,
-        "size_mb": -2.9951490000000005,
-        "size_pct": -38.238626266216464,
-        "ssim": -0.02670160493850715
-      },
       "geometry_gs": {
         "bps": 100.88047691413408,
         "inria_lpips_f32": 0.29660733938217165,
@@ -131,13 +78,6 @@
       "scenes": [
         "bicycle"
       ],
-      "smol_v3_repro_ref": {
-        "fps": 78.67,
-        "inria_lpips": 0.2557,
-        "psnr": 25.2181,
-        "size_mb": 7.832784,
-        "ssim": 0.7596
-      },
       "total": 5
     }
   },
@@ -165,14 +105,6 @@
         "rotation": 1010218,
         "scaling": 715713
       },
-      "delta_vs_smol_v3_repro": {
-        "fps_pct": 107.4289648762906,
-        "inria_lpips": 0.04090733938217167,
-        "psnr_db": -0.11485941467284988,
-        "size_mb": -2.9951490000000005,
-        "size_pct": -38.238626266216464,
-        "ssim": -0.02670160493850715
-      },
       "gmm_components": 2,
       "images": "images_4",
       "inria_lpips_vgg_f32": 0.29660733938217165,
@@ -190,16 +122,6 @@
       "scene_profile": "outdoor",
       "size_mb_decimal": 4.837635,
       "skipped_nonfinite_grad_steps": 0,
-      "smol_v3_repro_ref": {
-        "fps": 78.67,
-        "images": "images_4",
-        "inria_lpips": 0.2557,
-        "kind": "outdoor",
-        "num_gaussians": 766193,
-        "psnr": 25.2181,
-        "size_mb": 7.832784,
-        "ssim": 0.7596
-      },
       "ssim_f32": 0.7328983950614929,
       "ssim_u8": 0.7326305294036866,
       "stage3_d1_threshold": 9e-08,
@@ -229,14 +151,6 @@
         "rotation": 608249,
         "scaling": 464364
       },
-      "delta_vs_smol_v3_repro": {
-        "fps_pct": 38.32492240448225,
-        "inria_lpips": 0.005047839925970327,
-        "psnr_db": 0.0990776624407097,
-        "size_mb": -0.4522249999999999,
-        "size_pct": -11.97231852231316,
-        "ssim": -0.0014868902478899493
-      },
       "gmm_components": 2,
       "images": "images_2",
       "inria_lpips_vgg_f32": 0.14834783992597034,
@@ -254,16 +168,6 @@
       "scene_profile": "indoor",
       "size_mb_decimal": 3.32503,
       "skipped_nonfinite_grad_steps": 0,
-      "smol_v3_repro_ref": {
-        "fps": 78.86,
-        "images": "images_2",
-        "inria_lpips": 0.1433,
-        "kind": "indoor",
-        "num_gaussians": 364916,
-        "psnr": 31.2621,
-        "size_mb": 3.777255,
-        "ssim": 0.921
-      },
       "ssim_f32": 0.9195131097521101,
       "ssim_u8": 0.9189502085958209,
       "stage3_d1_threshold": 9e-08,
@@ -293,14 +197,6 @@
         "rotation": 392431,
         "scaling": 305044
       },
-      "delta_vs_smol_v3_repro": {
-        "fps_pct": 24.08208941772533,
-        "inria_lpips": 0.014395933535160166,
-        "psnr_db": -0.058013046342900054,
-        "size_mb": -0.5827640000000001,
-        "size_pct": -20.681348444757376,
-        "ssim": -0.005039159987522912
-      },
       "gmm_components": 2,
       "images": "images_2",
       "inria_lpips_vgg_f32": 0.24559593353516015,
@@ -318,16 +214,6 @@
       "scene_profile": "indoor",
       "size_mb_decimal": 2.23506,
       "skipped_nonfinite_grad_steps": 0,
-      "smol_v3_repro_ref": {
-        "fps": 112.97,
-        "images": "images_2",
-        "inria_lpips": 0.2312,
-        "kind": "indoor",
-        "num_gaussians": 270818,
-        "psnr": 31.9768,
-        "size_mb": 2.817824,
-        "ssim": 0.9178
-      },
       "ssim_f32": 0.912760840012477,
       "ssim_u8": 0.9117148686677982,
       "stage3_d1_threshold": 9e-08,
