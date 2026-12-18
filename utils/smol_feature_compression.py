@@ -225,7 +225,6 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
     def __init__(self, config: Optional[SmolFeatureCompressionConfig] = None) -> None:
         self.config = config if config is not None else SmolFeatureCompressionConfig()
         self._entered_info: Optional[Dict[str, Any]] = None
-        self._hash_bound_refreshed_after_warmup: bool = False
         self._strided_cache: Optional[Dict[str, Any]] = None
         self._stage5_enter_step: Optional[int] = None
         self._last_step_rate_weight_scale: float = 1.0
@@ -500,7 +499,6 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
                 self.config.entropy_context_config = ec_cfg
             model.attach_entropy_context(
                 config=ec_cfg,
-                init_hash_bound=False,
                 register_in_optimizer=True,
             )
             newly_attached = True
@@ -519,7 +517,6 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
             "newly_attached": bool(newly_attached),
             "num_gaussians": int(model.num_gaussians),
             "context_mode": str(model.entropy_context.context_mode),
-            "hash_bound": None,
             "rotation_conversion": rot_conv_info,
         }
         self._entered_info = info
@@ -1103,10 +1100,10 @@ def run_real_attribute_bitrate_snapshot(
         if verify_decode:
             dec = decode_model_attributes_bundle(
                 canonical_xyz=canon.xyz,
-                hash_bytes=enc["hash_bytes"],
                 mlp_h_bytes=enc["mlp_h_bytes"],
                 feature_bytes=enc["feature_bytes"],
                 scaling_bytes=enc["scaling_bytes"],
+                rotation_bytes=enc.get("rotation_bytes"),
                 codec_meta=enc["meta_bytes"],
                 device=model.device,
                 return_int_cdf_hashes=True,
@@ -1148,7 +1145,7 @@ def run_real_attribute_bitrate_snapshot(
         attr_total_bytes = int(f_stats.total_bytes) + int(s_stats.total_bytes)
         attr_total_bits = attr_total_bytes * 8
         entropy_meta_bytes = len(enc["mlp_h_bytes"]) + len(enc["meta_bytes"])
-        total_with_hash_meta = attr_total_bytes + len(enc["hash_bytes"]) + entropy_meta_bytes
+        total_with_meta = attr_total_bytes + entropy_meta_bytes
 
         return {
             "scope": "attribute_and_entropy_context_only_continuous_geometry_not_full_model_size",
@@ -1168,11 +1165,10 @@ def run_real_attribute_bitrate_snapshot(
                 "scaling_payload_bytes": int(s_stats.raw_payload_bytes),
                 "scaling_header_and_chunk_bytes": int(s_stats.metadata_and_header_bytes),
                 "attributes_only_bytes": attr_total_bytes,
-                "hash_grid_bytes": len(enc["hash_bytes"]),
                 "mlp_h_bytes": len(enc["mlp_h_bytes"]),
                 "codec_meta_bytes": len(enc["meta_bytes"]),
                 "entropy_model_metadata_bytes": entropy_meta_bytes,
-                "total_attr_and_entropy_bytes": total_with_hash_meta,
+                "total_attr_and_entropy_bytes": total_with_meta,
             },
             "actual_bits": {
                 "feature_actual_bits": int(f_stats.total_bytes) * 8,

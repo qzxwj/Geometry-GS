@@ -68,8 +68,8 @@ class ModelParams(ParamGroup):
         self.eval = True
         self.lod = 0
 
-        # Smol-GS Abstract Gaussian representation options (default keeps HAC++ intact)
-        self.representation = "hac"
+        # Geometry-GS / Smol-GS Abstract Gaussian representation options
+        self.representation = "geometry_gs"
         self.smol_feat_dim = 8
         self.smol_feat_init_std = 0.01
         self.smol_mlp_hidden_dim = 128

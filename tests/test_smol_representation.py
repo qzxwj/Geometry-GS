@@ -13,7 +13,6 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from arguments import ModelParams, OptimizationParams
-from scene.gaussian_model import GaussianModel
 from scene.smol_gaussian_model import SmolGaussianModel
 from utils.graphics_utils import BasicPointCloud
 
@@ -373,17 +372,11 @@ class TestSmolGaussianRepresentation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 loaded.load_abstract_ply(std_3dgs_ply)
 
-    def test_original_hac_non_regression(self) -> None:
+    def test_default_representation_is_geometry_gs(self) -> None:
         parser = ArgumentParser()
         mp = ModelParams(parser)
         args = mp.extract(parser.parse_args([]))
-        self.assertEqual(args.representation, "hac")
-        self.assertEqual(args.n_offsets, 10)
-        self.assertEqual(args.feat_dim, 50)
-
-        hac_model = GaussianModel(feat_dim=args.feat_dim, n_offsets=args.n_offsets)
-        self.assertEqual(hac_model.n_offsets, 10)
-        self.assertEqual(hac_model.feat_dim, 50)
+        self.assertEqual(args.representation, "geometry_gs")
 
 
 if __name__ == "__main__":

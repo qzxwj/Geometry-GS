@@ -148,7 +148,6 @@ class TestHierQKVGeomContext(unittest.TestCase):
         self.assertEqual(ctx.context_mode, "hier_qkv_geom")
         self.assertTrue(ctx.is_hierarchical_causal)
         self.assertTrue(ctx.uses_geom_cache)
-        self.assertFalse(ctx.uses_hash_grid)
         self.assertIsInstance(ctx.mlp_h, SmolHierQKVGeomEntropyParams)
 
         # Shared + L0: 17 + 1008 + 1006 = 2031
@@ -257,7 +256,6 @@ class TestHierQKVGeomContext(unittest.TestCase):
 
             mlp_h_bytes = serialize_mlp_h_weights(ctx.mlp_h, mlp_dtype="float16")
             ser_ctx, _ = _build_entropy_context_from_serialized(
-                hash_bytes=b"",
                 mlp_h_bytes=mlp_h_bytes,
                 context_config=cfg,
                 device=self.device,
@@ -323,7 +321,7 @@ class TestHierQKVGeomContext(unittest.TestCase):
                     },
                 )()
             )
-            model.attach_entropy_context(config=cfg, init_hash_bound=False, register_in_optimizer=True)
+            model.attach_entropy_context(config=cfg, register_in_optimizer=True)
             with torch.no_grad():
                 model.entropy_context.mlp_h.load_state_dict(ctx.mlp_h.state_dict())
 
@@ -355,7 +353,7 @@ class TestHierQKVGeomContext(unittest.TestCase):
                     mlp_dtype="float16",
                     context_batch_size=256,
                 )
-                self.assertEqual(enc_res["manifest"]["files"]["hash.smolhash"]["size_bytes"], 0)
+                self.assertNotIn("hash.smolhash", enc_res["manifest"]["files"])
                 self.assertEqual(
                     enc_res["manifest"]["files"]["mlp_h.pt"]["size_bytes"],
                     55 + ctx.parameter_summary()["total_params"] * 2,
@@ -385,14 +383,14 @@ class TestHierQKVGeomContext(unittest.TestCase):
                 )
 
     def test_stage5_frozen_geom_cache_reused_without_redundant_rebuilds(self) -> None:
-        from scene.gaussian_model import BasicPointCloud
+        from utils.graphics_utils import BasicPointCloud
         from scene.smol_gaussian_model import SmolGaussianModel
         from utils.smol_coordinate_compression import (
             SmolCoordinateCompressionConfig,
             SmolCoordinateCompressionHooks,
         )
 
-        for ctx_mode in ("local_pos_geom", "hier_qkv_geom"):
+        for ctx_mode in ("hier_qkv_geom",):
             torch.manual_seed(101)
             n_pts = 160
             xyz = torch.randn(n_pts, 3, device=self.device) * 1.5
@@ -586,7 +584,7 @@ class TestHierQKVGeomContext(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA arithmetic codec requires CUDA")
     def test_phase3_smolge06_and_cuda_package_bitexact_roundtrip(self) -> None:
-        from scene.gaussian_model import BasicPointCloud
+        from utils.graphics_utils import BasicPointCloud
         from scene.smol_gaussian_model import SmolGaussianModel
         from utils.smol_package_codec import decode_smol_package, export_smol_package
 
@@ -670,7 +668,7 @@ class TestHierQKVGeomContext(unittest.TestCase):
                     },
                 )()
             )
-            model.attach_entropy_context(config=cfg, init_hash_bound=False, register_in_optimizer=True)
+            model.attach_entropy_context(config=cfg, register_in_optimizer=True)
             with torch.no_grad():
                 model.entropy_context.mlp_h.load_state_dict(ctx.mlp_h.state_dict())
 
@@ -898,7 +896,7 @@ class TestHierQKVGeomContext(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA arithmetic codec requires CUDA")
     def test_phase4_smolge06_and_cuda_package_bitexact_roundtrip(self) -> None:
-        from scene.gaussian_model import BasicPointCloud
+        from utils.graphics_utils import BasicPointCloud
         from scene.smol_gaussian_model import SmolGaussianModel
         from utils.smol_package_codec import decode_smol_package, export_smol_package
 
@@ -951,7 +949,6 @@ class TestHierQKVGeomContext(unittest.TestCase):
 
             # Direct multi-chunk encode/decode stream check (chunk_size=256)
             ser_ctx, _ = _build_entropy_context_from_serialized(
-                hash_bytes=b"",
                 mlp_h_bytes=blob_f16,
                 context_config=cfg,
                 device=self.device,
@@ -1016,7 +1013,7 @@ class TestHierQKVGeomContext(unittest.TestCase):
                     },
                 )()
             )
-            model.attach_entropy_context(config=cfg, init_hash_bound=False, register_in_optimizer=True)
+            model.attach_entropy_context(config=cfg, register_in_optimizer=True)
             with torch.no_grad():
                 model.entropy_context.mlp_h.load_state_dict(ctx.mlp_h.state_dict())
 

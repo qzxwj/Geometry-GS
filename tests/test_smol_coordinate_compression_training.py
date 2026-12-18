@@ -120,9 +120,9 @@ class TestSmolCoordinateCompressionTraining(unittest.TestCase):
                 k: v.detach().clone()
                 for k, v in model.optimizer.state[model._scaling_controller].items()
             }
-            hash_adam_before = {
+            mlp_h_adam_before = {
                 id(p): {k: v.detach().clone() for k, v in model.optimizer.state[p].items()}
-                for p in model.entropy_context.hash_grid.parameters()
+                for p in model.entropy_context.mlp_h.parameters()
             }
 
             commit_res = model.commit_coordinate_quantization(depth=16, policy="first", freeze_xyz=True)
@@ -166,9 +166,9 @@ class TestSmolCoordinateCompressionTraining(unittest.TestCase):
             xyz_group = next(g for g in model.optimizer.param_groups if g["name"] == "xyz")
             self.assertEqual(float(xyz_group["lr"]), 0.0)
 
-            # Shared Hash/MLP Adam untouched
-            for p in model.entropy_context.hash_grid.parameters():
-                for k, v in hash_adam_before[id(p)].items():
+            # Shared MLP_h Adam untouched
+            for p in model.entropy_context.mlp_h.parameters():
+                for k, v in mlp_h_adam_before[id(p)].items():
                     self.assertTrue(torch.equal(model.optimizer.state[p][k], v))
 
             # Second call raises RuntimeError (single atomic transaction)
@@ -212,7 +212,7 @@ class TestSmolCoordinateCompressionTraining(unittest.TestCase):
             self.assertTrue(abcd["B2_quant_xyz_no_dedup_requeried"]["is_legal_bitstream"])
             self.assertTrue(abcd["D_quant_xyz_dedup_requeried_legal"]["is_legal_bitstream"])
             self.assertGreater(abcd["dedup_stats"]["num_removed"], 0)
-            self.assertGreater(abcd["hash_and_entropy_context_shift_A_to_D"]["hash_feature"]["max_abs"], 0.0)
+            self.assertIn("scaling_mean", abcd["hash_and_entropy_context_shift_A_to_D"])
 
             # 4. Initialize Stage 5 & run 5 steps (30000 -> 30005)
             commit_info = trainer5.ensure_coordinate_compression_initialized()
@@ -225,7 +225,6 @@ class TestSmolCoordinateCompressionTraining(unittest.TestCase):
             feat_before = model._feature.detach().clone()
             scal_before = model._scaling_controller.detach().clone()
             mlp_before = {m: _clone_module_params(getattr(model, m)) for m in model.MLP_ATTR_NAMES}
-            hash_before = _clone_module_params(model.entropy_context.hash_grid)
             mlp_h_before = _clone_module_params(model.entropy_context.mlp_h)
 
             for _ in range(5):
@@ -239,7 +238,7 @@ class TestSmolCoordinateCompressionTraining(unittest.TestCase):
                 self.assertTrue(entry["xyz_frozen"])
                 self.assertEqual(entry["num_gaussians"], committed_n)
                 self.assertEqual(float(entry["learning_rates"]["xyz"]), 0.0)
-                self.assertGreater(float(entry["learning_rates"]["hash"]), 1e-5)
+                self.assertGreater(float(entry["learning_rates"]["mlp_h"]), 1e-5)
                 self.assertTrue(torch.equal(model._xyz.detach(), committed_xyz_ref))
                 self.assertIsNone(model._xyz.grad)
 
@@ -248,7 +247,6 @@ class TestSmolCoordinateCompressionTraining(unittest.TestCase):
             self.assertGreater(float((model._scaling_controller.detach() - scal_before).norm().item()), 0.0)
             for m in model.MLP_ATTR_NAMES:
                 self.assertGreater(_module_delta(mlp_before[m], getattr(model, m)), 0.0)
-            self.assertGreater(_module_delta(hash_before, model.entropy_context.hash_grid), 0.0)
             self.assertGreater(_module_delta(mlp_h_before, model.entropy_context.mlp_h), 0.0)
 
             # 5. Checkpoint save/load roundtrip preserves committed geometry & frozen xyz

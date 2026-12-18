@@ -495,12 +495,8 @@ def evaluate_stage5_boundary_abcd(
             eval_unquantized=True,
             lpips_fn=lpips_fn,
         )
-        d_ep = proxy_dedup.predict_entropy_parameters(mode="eval", return_hash_feature=True)
+        d_ep = proxy_dedup.predict_hier_causal(mode="eval")[0]
         a_ep = a_batch.entropy_params
-        # Recompute hash_feature for kept rows in state A to measure coordinate shift in context
-        a_hash_feat_kept = model.entropy_context.hash_grid(
-            xyz_src[idx], detach_coords=True
-        )
 
         def _delta_summary(t_before: torch.Tensor, t_after: torch.Tensor) -> Dict[str, float]:
             diff = (t_after.detach() - t_before.detach()).float().abs()
@@ -510,7 +506,6 @@ def evaluate_stage5_boundary_abcd(
             }
 
         context_shift = {
-            "hash_feature": _delta_summary(a_hash_feat_kept, d_ep.hash_feature),
             "feature_mean": _delta_summary(a_ep.feature_mean[idx], d_ep.feature_mean),
             "scaling_mean": _delta_summary(a_ep.scaling_mean[idx], d_ep.scaling_mean),
             "feature_std": _delta_summary(a_ep.feature_std[idx], d_ep.feature_std),
@@ -637,10 +632,10 @@ def export_stage5_bitstreams(
         if verify_decode:
             dec_bundle = decode_model_attributes_bundle(
                 canonical_xyz=geo_dec.quantized_xyz,
-                hash_bytes=enc_bundle["hash_bytes"],
                 mlp_h_bytes=enc_bundle["mlp_h_bytes"],
                 feature_bytes=enc_bundle["feature_bytes"],
                 scaling_bytes=enc_bundle["scaling_bytes"],
+                rotation_bytes=enc_bundle.get("rotation_bytes"),
                 codec_meta=enc_bundle["meta_bytes"],
                 device=model.device,
                 return_int_cdf_hashes=True,
@@ -741,11 +736,10 @@ def export_stage5_bitstreams(
         f_stats = enc_bundle["feature_stats"]
         s_stats = enc_bundle["scaling_stats"]
         nll_sum = enc_bundle["nll_summary"]
-        hash_bytes = len(enc_bundle["hash_bytes"])
         mlp_h_bytes = len(enc_bundle["mlp_h_bytes"])
         meta_bytes = len(enc_bundle["meta_bytes"])
         attr_bytes = int(f_stats.total_bytes) + int(s_stats.total_bytes)
-        total_coded_excl_dec_mlps = geo_bytes + attr_bytes + hash_bytes + mlp_h_bytes + meta_bytes
+        total_coded_excl_dec_mlps = geo_bytes + attr_bytes + mlp_h_bytes + meta_bytes
 
         # Also measure 5 decoder MLPs FP32 state size for full context visibility (packaging done in final task)
         decoder_mlp_bytes = sum(
@@ -763,7 +757,6 @@ def export_stage5_bitstreams(
                 "feature_smolac_bytes": int(f_stats.total_bytes),
                 "scaling_smolac_bytes": int(s_stats.total_bytes),
                 "attributes_only_bytes": attr_bytes,
-                "hash_smolhash_bytes": hash_bytes,
                 "mlp_h_bytes": mlp_h_bytes,
                 "codec_meta_bytes": meta_bytes,
                 "total_coded_bytes_without_decoder_mlps": total_coded_excl_dec_mlps,

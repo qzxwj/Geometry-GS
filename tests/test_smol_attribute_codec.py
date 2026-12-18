@@ -52,7 +52,7 @@ def _make_synthetic_model(num_pts: int = 128, seed: int = 23) -> SmolGaussianMod
         model._scaling_controller.copy_(
             torch.empty((num_pts, 3), dtype=torch.float32, device="cuda").uniform_(-8.0, 1.5)
         )
-    model.attach_entropy_context(init_hash_bound=True, register_in_optimizer=False)
+    model.attach_entropy_context(register_in_optimizer=False)
     return model
 
 
@@ -284,7 +284,6 @@ class TestSmolAttributeCodec(unittest.TestCase):
             )
             dec_bundle = decode_model_attributes_bundle(
                 canonical_xyz=canon_a.xyz,
-                hash_bytes=enc_bundle["hash_bytes"],
                 mlp_h_bytes=enc_bundle["mlp_h_bytes"],
                 feature_bytes=enc_bundle["feature_bytes"],
                 scaling_bytes=enc_bundle["scaling_bytes"],

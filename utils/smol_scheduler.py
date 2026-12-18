@@ -1103,11 +1103,9 @@ class SmolStageTrainer:
             # F. Backward pass.
             total_loss.backward()
 
-        hash_grad_norm: Optional[float] = None
         mlp_h_grad_norm: Optional[float] = None
         if compression_active and collect_compression_metrics:
             ctx = self.model.entropy_context
-            hash_grad_norm = self._module_grad_norm(ctx.hash_grid if ctx is not None else None)
             mlp_h_grad_norm = self._module_grad_norm(ctx.mlp_h if ctx is not None else None)
 
         # G-H. Guard against non-finite grads / extreme spikes, then update ADC stats & Adam.
@@ -1310,7 +1308,6 @@ class SmolStageTrainer:
             )
             compression_metrics = {
                 "lower_bound_stats": dict(rate_info.get("lower_bound_stats", {})),
-                "hash_grad_norm": hash_grad_norm,
                 "mlp_h_grad_norm": mlp_h_grad_norm,
                 "iter_time_ms": float(iter_time_ms),
                 "gpu_memory_allocated_mb": mem_alloc_mb,

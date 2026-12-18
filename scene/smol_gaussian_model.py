@@ -102,7 +102,7 @@ class SmolGaussianModel(nn.Module):
         "scaling_controller": "_scaling_controller",
     }
     MLP_ATTR_NAMES = SmolAttributeDecoder.MLP_NAMES
-    ENTROPY_GROUP_NAMES = ("hash", "mlp_h")
+    ENTROPY_GROUP_NAMES = ("mlp_h",)
     ADC_BUFFER_SPECS: Tuple[Tuple[str, int, torch.dtype], ...] = (
         ("grad_accum", 1, torch.float32),
         ("grad_count", 1, torch.int64),
@@ -321,10 +321,6 @@ class SmolGaussianModel(nn.Module):
     @property
     def has_entropy_context(self) -> bool:
         return self.entropy_context is not None
-
-    @property
-    def hash_grid(self) -> Optional[nn.Module]:
-        return None if self.entropy_context is None else self.entropy_context.hash_grid
 
     @property
     def mlp_h(self) -> Optional[nn.Module]:
@@ -902,11 +898,9 @@ class SmolGaussianModel(nn.Module):
     def attach_entropy_context(
         self,
         config: Optional[SmolEntropyContextConfig] = None,
-        init_hash_bound: bool = True,
         register_in_optimizer: bool = True,
-        hash_bound: Optional[Any] = None,
     ) -> SmolEntropyContextModel:
-        """Attach SmolEntropyContextModel (Hash Grid + MLP_h) and optionally register in optimizer."""
+        """Attach SmolEntropyContextModel (`hier_qkv_geom`) and optionally register in optimizer."""
         if self.entropy_context is not None:
             raise RuntimeError("entropy_context is already attached to SmolGaussianModel.")
 
@@ -925,11 +919,8 @@ class SmolGaussianModel(nn.Module):
 
         ctx = SmolEntropyContextModel(
             config=resolved_cfg,
-            hash_bound=hash_bound,
             device=self.device,
         )
-        if hash_bound is None and init_hash_bound and self.num_gaussians > 0:
-            ctx.init_hash_bound_from_xyz(self._xyz.detach())
 
         self.entropy_context = ctx
 
@@ -948,29 +939,6 @@ class SmolGaussianModel(nn.Module):
             self.verify_optimizer_registration()
 
         return ctx
-
-    def predict_entropy_parameters(
-        self,
-        xyz: Optional[torch.Tensor] = None,
-        **kwargs: Any,
-    ) -> EntropyParameters:
-        """Predict feature, log-scale, and rotation probability parameters + quantization steps."""
-        if self.entropy_context is None:
-            raise RuntimeError(
-                "entropy_context is not attached. Call attach_entropy_context() first."
-            )
-        use_model_xyz = xyz is None
-        target_xyz = self._xyz if use_model_xyz else xyz
-        if "aabb" not in kwargs and self.aabb is not None:
-            kwargs["aabb"] = self.aabb
-        if (
-            "morton_codes" not in kwargs
-            and use_model_xyz
-            and self.geometry_committed
-            and self._committed_morton_codes is not None
-        ):
-            kwargs["morton_codes"] = self._committed_morton_codes
-        return self.entropy_context.predict_entropy_parameters(target_xyz, **kwargs)
 
     def predict_hier_causal(
         self,
@@ -2246,11 +2214,6 @@ class SmolGaussianModel(nn.Module):
         }
         kept_ids = self.gaussian_id.detach()[idx].clone()
 
-        hash_bound_meta = (
-            self.entropy_context.get_hash_bound().to_dict()
-            if (self.entropy_context is not None and self.entropy_context.has_hash_bound)
-            else None
-        )
         commit_meta: Dict[str, Any] = {
             "xyz_min": [float(v) for v in frozen_aabb.xyz_min.detach().cpu().tolist()],
             "xyz_max": [float(v) for v in frozen_aabb.xyz_max.detach().cpu().tolist()],
@@ -2264,7 +2227,6 @@ class SmolGaussianModel(nn.Module):
             "num_unique": int(dedup.stats.num_unique_voxels),
             "num_removed": int(dedup.stats.num_duplicate_gaussians),
             "collision_ratio": float(dedup.stats.collision_ratio),
-            "hash_bound": hash_bound_meta,
         }
 
         # Atomic commit phase

@@ -144,7 +144,7 @@ class TestSmolFeatureCompressionTraining(unittest.TestCase):
             self.assertEqual(init_info["global_step"], 20_000)
             self.assertTrue(init_info["newly_attached"])
             self.assertIsNotNone(model.entropy_context)
-            self.assertEqual(len(model.optimizer.param_groups), 10)
+            self.assertEqual(len(model.optimizer.param_groups), 9)
 
             # Verify original 8 groups preserved EXACT Adam states
             for group in model.optimizer.param_groups[:8]:
@@ -157,25 +157,19 @@ class TestSmolFeatureCompressionTraining(unittest.TestCase):
                         else:
                             self.assertEqual(st[k], v)
 
-            # Verify LR curves: old 8 groups do NOT reset at 20k; hash & mlp_h start at 0.005
+            # Verify LR curves: old 8 groups do NOT reset at 20k; mlp_h starts at 0.005
             lrs_20k = model.update_learning_rate(20_000)
-            self.assertAlmostEqual(lrs_20k["hash"], 0.005, places=7)
             self.assertAlmostEqual(lrs_20k["mlp_h"], 0.005, places=7)
             self.assertLess(lrs_20k["xyz"], model._lr_configs["xyz"]["lr_init"])
             self.assertGreater(lrs_20k["xyz"], model._lr_configs["xyz"]["lr_final"])
 
             lrs_25k = model.update_learning_rate(25_000)
-            self.assertLess(lrs_25k["hash"], lrs_20k["hash"])
-            self.assertGreater(lrs_25k["hash"], 1e-5)
+            self.assertLess(lrs_25k["mlp_h"], lrs_20k["mlp_h"])
+            self.assertGreater(lrs_25k["mlp_h"], 1e-5)
 
             lrs_29999 = model.update_learning_rate(29_999)
-            self.assertLess(lrs_29999["hash"], lrs_25k["hash"])
+            self.assertLess(lrs_29999["mlp_h"], lrs_25k["mlp_h"])
             model.update_learning_rate(20_000)
-
-            # Verify Hash Grid actually uses {-1, +1} binary weights in forward
-            bin_flat = model.entropy_context.hash_grid.get_binary_params(flat=True)
-            unique_vals = set(torch.unique(bin_flat).detach().cpu().tolist())
-            self.assertTrue(unique_vals.issubset({-1.0, 1.0}))
 
             # Verify Renderer with quantized proxy differs from unquantized render
             eval_20k = evaluate_stage4_snapshot(
@@ -204,7 +198,6 @@ class TestSmolFeatureCompressionTraining(unittest.TestCase):
             feat_before = model._feature.detach().clone()
             scal_before = model._scaling_controller.detach().clone()
             mlp_before = {m: _clone_module_params(getattr(model, m)) for m in model.MLP_ATTR_NAMES}
-            hash_before = _clone_module_params(model.entropy_context.hash_grid)
             mlp_h_before = _clone_module_params(model.entropy_context.mlp_h)
 
             entries = []
@@ -227,7 +220,6 @@ class TestSmolFeatureCompressionTraining(unittest.TestCase):
                 self.assertEqual(losses["rate_unit"], "bits/splat")
                 self.assertIsNotNone(losses["train_psnr"])
                 cm = entry["compression_metrics"]
-                self.assertGreater(cm["hash_grad_norm"], 0.0)
                 self.assertGreater(cm["mlp_h_grad_norm"], 0.0)
 
             self.assertEqual(trainer.global_step, 20_005)
@@ -238,7 +230,6 @@ class TestSmolFeatureCompressionTraining(unittest.TestCase):
             )
             for m in model.MLP_ATTR_NAMES:
                 self.assertGreater(_module_delta(mlp_before[m], getattr(model, m)), 0.0)
-            self.assertGreater(_module_delta(hash_before, model.entropy_context.hash_grid), 0.0)
             self.assertGreater(_module_delta(mlp_h_before, model.entropy_context.mlp_h), 0.0)
 
             # Real attribute arithmetic bitrate snapshot (non-destructive)
@@ -263,14 +254,14 @@ class TestSmolFeatureCompressionTraining(unittest.TestCase):
                 compression_hooks=SmolFeatureCompressionHooks(),
             )
             self.assertEqual(trainer_re.load_checkpoint(ckpt_20005), 20_005)
-            self.assertEqual(len(model_re.optimizer.param_groups), 10)
+            self.assertEqual(len(model_re.optimizer.param_groups), 9)
             self.assertTrue(torch.equal(model_re._xyz, model._xyz))
-            self.assertTrue(
-                torch.equal(
-                    model_re.entropy_context.hash_grid.get_latent_params(flat=True),
-                    model.entropy_context.hash_grid.get_latent_params(flat=True),
-                )
-            )
+            for (k1, v1), (k2, v2) in zip(
+                model_re.entropy_context.mlp_h.state_dict().items(),
+                model.entropy_context.mlp_h.state_dict().items(),
+            ):
+                self.assertEqual(k1, k2)
+                self.assertTrue(torch.equal(v1, v2))
 
             # Stage 5 boundary at global_step=30000 MUST still raise NotImplementedError
             trainer_re.global_step = 30_000

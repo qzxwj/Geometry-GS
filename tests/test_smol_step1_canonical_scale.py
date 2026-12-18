@@ -49,7 +49,6 @@ from utils.smol_dedup import build_geometry_compression_snapshot
 from utils.smol_entropy_model import (
     SmolEntropyContextConfig,
     SmolEntropyContextModel,
-    SmolProbabilityMLP,
     SmolProbabilityMLPConfig,
 )
 from utils.smol_feature_compression import (
@@ -345,31 +344,6 @@ class TestSmolStep1CanonicalScale(unittest.TestCase):
         self.assertEqual(cfg.output_dim, 25)
         self.assertEqual(cfg.num_step_adjustment_dims, 3)
         self.assertEqual(SmolProbabilityMLPConfig.from_dict(cfg.to_dict()), cfg)
-
-        mlp = SmolProbabilityMLP(cfg)
-        h_in = torch.randn(16, 96, dtype=torch.float32)
-        ep = mlp(h_in, mode="train")
-        self.assertEqual(tuple(ep.scaling_step.shape), (16, 3))
-        self.assertEqual(tuple(ep.scaling_quant_adjustment.shape), (16, 2))
-        self.assertTrue(torch.allclose(ep.feature_step, torch.full((16, 1), 0.11), atol=1e-6))
-        self.assertTrue(torch.allclose(ep.scaling_step_s1, torch.full((16, 1), 0.025), atol=1e-6))
-        self.assertTrue(torch.allclose(ep.scaling_step_delta, torch.full((16, 1), 0.05), atol=1e-6))
-        self.assertTrue(torch.equal(ep.scaling_step[:, 1], ep.scaling_step[:, 2]))
-
-        # Independent gradient flow to both Q_s1 and Q_delta output rows
-        feat_vals = torch.randn(16, 8)
-        scale_vals = torch.randn(16, 3)
-        nll = compute_gaussian_nll_rate_loss(feat_vals, scale_vals, ep)
-        nll["rate_loss"].backward()
-        out_layer = mlp.net[-1]
-        self.assertGreater(float(out_layer.bias.grad[23].abs().item()), 0.0)
-        self.assertGreater(float(out_layer.bias.grad[24].abs().item()), 0.0)
-
-        # Serialization roundtrip in float16
-        blob = serialize_mlp_h_weights(mlp, mlp_dtype="float16")
-        restored, _ = deserialize_mlp_h_weights(blob, device="cpu")
-        self.assertEqual(restored.config, cfg)
-        self.assertEqual(restored.output_dim, 25)
 
         # Stage 4 warmup (global_step < feature_nll_start_step) uses dual steps + canonical clamp
         model = SmolGaussianModel(

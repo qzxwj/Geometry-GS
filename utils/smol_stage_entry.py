@@ -692,8 +692,7 @@ def run_smol_stage_training(
     q_base_scaling = None if raw_q_s is None else float(raw_q_s)
     raw_q_r = getattr(cli_args, "smol_q_base_rotation", None)
     q_base_rotation = None if raw_q_r is None else float(raw_q_r)
-    gmm_components = int(getattr(cli_args, "smol_gmm_components", 1))
-    entropy_context_mode = str(getattr(cli_args, "smol_entropy_context_mode", "global_gmm"))
+    entropy_context_mode = str(getattr(cli_args, "smol_entropy_context_mode", "hier_qkv_geom"))
     pos_hidden_dim = int(getattr(cli_args, "smol_pos_hidden_dim", 16))
     cross_k = int(getattr(cli_args, "smol_cross_k", 8))
     cross_attn_mode = str(getattr(cli_args, "smol_cross_attn_mode", "maha_kernel"))
@@ -846,7 +845,7 @@ def run_smol_stage_training(
                         q_base_delta=q_base_delta,
                         rotation_dim=(3 if use_explicit_rotation else 0),
                         q_base_rotation=resolved_q_r,
-                        gmm_components=gmm_components,
+                        gmm_components=1,
                     ),
                     lr_start_step=resolved_lr_start,
                     context_mode=entropy_context_mode,

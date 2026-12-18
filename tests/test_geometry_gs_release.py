@@ -70,8 +70,10 @@ class TestGeometryGSRelease(unittest.TestCase):
             self.assertEqual(int(cmd[cmd.index("--smol_depth_var_start_step") + 1]), 15000)
             self.assertEqual(int(cmd[cmd.index("--smol_depth_var_end_step") + 1]), 30000)
 
-            # Innovation 4: 2-Component GMM entropy model
-            self.assertEqual(int(cmd[cmd.index("--smol_gmm_components") + 1]), 2)
+            # Innovation 4: 3-level causal hierarchical GMKC entropy context model
+            self.assertEqual(
+                cmd[cmd.index("--smol_entropy_context_mode") + 1], "hier_qkv_geom"
+            )
 
             # Innovation 5: unified exact CUDA D_L1 compaction pruning + rate budget reallocation
             self.assertEqual(cmd[cmd.index("--smol_stage3_prune_mode") + 1], "d_l1_abs")
@@ -97,7 +99,9 @@ class TestGeometryGSRelease(unittest.TestCase):
         )
         cmd_compact = build_train_command(rcfg_compact, exp_dir="/tmp/exp_geom_compact")
         self.assertAlmostEqual(float(cmd_compact[cmd_compact.index("--smol_lambda_q") + 1]), 2e-3, places=12)
-        self.assertEqual(int(cmd_compact[cmd_compact.index("--smol_gmm_components") + 1]), 2)
+        self.assertEqual(
+            cmd_compact[cmd_compact.index("--smol_entropy_context_mode") + 1], "hier_qkv_geom"
+        )
 
         rcfg_1gmm = resolve_experiment_config(
             bundle=self.bundle,
@@ -107,7 +111,9 @@ class TestGeometryGSRelease(unittest.TestCase):
             rate_point="geometry_1gmm_d1",
         )
         cmd_1gmm = build_train_command(rcfg_1gmm, exp_dir="/tmp/exp_geom_1gmm")
-        self.assertNotIn("--smol_gmm_components", cmd_1gmm)
+        self.assertEqual(
+            cmd_1gmm[cmd_1gmm.index("--smol_entropy_context_mode") + 1], "hier_qkv_geom"
+        )
         self.assertEqual(cmd_1gmm[cmd_1gmm.index("--smol_stage3_prune_mode") + 1], "d_l1_abs")
 
     def test_train_py_accepts_geometry_gs_representation_alias(self) -> None:
@@ -115,7 +121,7 @@ class TestGeometryGSRelease(unittest.TestCase):
         with open(train_path, "r", encoding="utf-8") as handle:
             source = handle.read()
         self.assertIn('if representation in ("geometry_gs", "geometry-gs"):', source)
-        self.assertIn('if representation == "smol":', source)
+        self.assertIn('if representation != "smol":', source)
 
         # Verify every CLI flag emitted by build_train_command for geometry_gs parses cleanly
         # with train.py's actual ArgumentParser.

@@ -473,9 +473,9 @@ def build_train_command(
                 dv_val = _opt(dv_key)
                 if dv_val is not None:
                     cmd.extend([f"--{dv_key}", str(dv_cast(dv_val))])
-        gmm_components = _opt("smol_gmm_components")
-        if gmm_components is not None and int(gmm_components) > 1:
-            cmd.extend(["--smol_gmm_components", str(int(gmm_components))])
+        entropy_ctx_mode = _opt("smol_entropy_context_mode")
+        if entropy_ctx_mode is not None:
+            cmd.extend(["--smol_entropy_context_mode", str(entropy_ctx_mode)])
         stage3_prune_mode = _opt("smol_stage3_prune_mode")
         if stage3_prune_mode is not None and str(stage3_prune_mode) != "opacity":
             cmd.extend(["--smol_stage3_prune_mode", str(stage3_prune_mode)])

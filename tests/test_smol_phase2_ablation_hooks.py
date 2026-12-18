@@ -120,7 +120,7 @@ class TestPhase2AblationHooks(unittest.TestCase):
 
     def test_exp_b_per_element_nll_norm(self) -> None:
         if not torch.cuda.is_available():
-            self.skipTest("CUDA required for SmolBinaryHashGrid")
+            self.skipTest("CUDA required")
         dev = "cuda"
         f = torch.randn(16, 8, device=dev)
         s = torch.randn(16, 3, device=dev)
@@ -130,8 +130,9 @@ class TestPhase2AblationHooks(unittest.TestCase):
 
         model = SmolEntropyContextModel(config=ctx, device=dev)
         xyz = torch.linspace(-1.0, 1.0, 16 * 3, device=dev).view(16, 3)
-        model.init_hash_bound_from_xyz(xyz)
-        ep = model.predict_entropy_parameters(xyz, mode="train")
+        ep = model.predict_hier_causal(
+            xyz=xyz, raw_scaling=s, raw_rotation=None, raw_feature=f, mode="train"
+        )[0]
 
         out_splat = compute_gaussian_nll_rate_loss(f, s, ep, rate_loss_norm_mode="per_splat")
         out_elem = compute_gaussian_nll_rate_loss(f, s, ep, rate_loss_norm_mode="per_element")
@@ -151,7 +152,7 @@ class TestPhase2AblationHooks(unittest.TestCase):
 
     def test_exp_b_nll_warmup_and_config_roundtrip(self) -> None:
         if not torch.cuda.is_available():
-            self.skipTest("CUDA required for SmolBinaryHashGrid")
+            self.skipTest("CUDA required")
         cfg = SmolCoordinateCompressionConfig(
             quant_config=SmolQuantizationConfig(rate_loss_norm_mode="per_element"),
             entropy_context_config=SmolEntropyContextConfig(
@@ -169,9 +170,8 @@ class TestPhase2AblationHooks(unittest.TestCase):
         model = _make_dummy_model(num_pts=12, device="cuda")
         hooks = SmolCoordinateCompressionHooks(cfg)
         hooks.on_enter_feature_compression(model, 20000)
-        old_bound = model.entropy_context.get_hash_bound().to_dict()
 
-        # Warmup step (20500 < 22000): fixed Q_base noise, zero weighted_rate_loss, zero grads on hash/mlp_h
+        # Warmup step (20500 < 22000): fixed Q_base noise, zero weighted_rate_loss, zero grads on mlp_h
         batch_w = hooks.prepare_feature_compression_step(model, global_step=20500)
         rate_w = hooks.compute_feature_rate_loss(
             model, render_pkg={}, global_step=20500, lambda_q=5e-4, compression_batch=batch_w
@@ -189,8 +189,7 @@ class TestPhase2AblationHooks(unittest.TestCase):
         with torch.no_grad():
             model._xyz.mul_(1.2)
         batch_nll = hooks.prepare_feature_compression_step(model, global_step=22000)
-        new_bound = model.entropy_context.get_hash_bound().to_dict()
-        self.assertNotEqual(old_bound, new_bound)
+        self.assertIsNotNone(model.entropy_context.geom_cache)
         self.assertEqual(batch_nll.unit, "bits/element")
         rate_nll = hooks.compute_feature_rate_loss(
             model, render_pkg={}, global_step=22000, lambda_q=5e-4, compression_batch=batch_nll

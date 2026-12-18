@@ -1,11 +1,12 @@
-"""Deterministic Zero-Side-Info Octree Partition, Dual-Shifted Morton 8-NN, and Local Position Context.
+"""Deterministic Zero-Side-Info 3-Level Octree Partition, Dual-Shifted Morton K-NN, and GMKC Context.
 
-Implements the first stage of hash-free explicit geometric context modeling for Geometry-GS:
-  1. Zero-side-info density-adaptive octree L0/L1 partition (`l_min=6, l_max=16, T0=12, t_min=2`,
+Implements the hash-free 3-level hierarchical Bidirectional Gaussian Mahalanobis Kernel Context
+(GMKC, `hier_qkv_geom`) for Geometry-GS:
+  1. Zero-side-info density-adaptive 3-level octree partition (L0 ~10%, L1 ~25%, L2 ~65%,
      exact in-cell physical 3D medoid with smallest-Morton tie-breaking).
-  2. Deterministic All->All 8-NN retrieval via dual-shifted Morton windows
-     (raw 16-bit Morton + 0x5555 17-bit shifted Morton, W=32x2 -> dedup + exclude self ->
-     float64 stable Euclidean distance sort Top-8).
+  2. Deterministic All->All 8-NN and cross-layer (L1->L0, L2->L0 U L1) K-NN retrieval via
+     dual-shifted Morton windows (raw 16-bit Morton + 0x5555 17-bit shifted Morton, W=32x2 ->
+     dedup -> float64 stable Euclidean distance sort).
   3. Deterministic point-level 13D local geometric descriptor from All->All 8-NN with bounded
      robust median-ratio weighting w_ik ~ 1 / (1 + d_ik / bar_d_i):
        - [0:6]  2nd-order symmetric directional scatter C_i = sum_k w_ik u_ik u_ik^T (upper tri)
@@ -13,9 +14,9 @@ Implements the first stage of hash-free explicit geometric context modeling for 
        - [8:11] 1st-order weighted mean direction u_bar_i = sum_k w_ik u_ik (boundary asymmetry)
        - [11]   scene-relative local density tanh(bar_ell_d_i - log_d_med)
        - [12]   robust trimmed spacing spread tanh(log(d_{i,7} / d_{i,2}))
-  4. Lightweight shared 2-layer PositionEncoder (13 -> 2d -> d -> LayerNorm) +
-     ContextGS/HAC-plus style 2-layer MLP_0 (d -> 2d -> 14) for per-Gaussian Scale & Rotation
-     distribution and adaptive quantization step prediction.
+  4. Lightweight shared 2-layer PositionEncoder (13 -> 2d -> d -> LayerNorm), L0 MLP_0,
+     Bidirectional Mahalanobis Kernel Cross-Layer Context Block (GMKC), and optional
+     deterministic local reference frame + D2 rotation residual predictor.
 """
 
 from __future__ import annotations
@@ -61,7 +62,7 @@ SUPPORTED_CROSS_ATTN_MODES = ("maha_kernel", "fixed_dist")
 
 @dataclass
 class PositionGeometryCache:
-    """Deterministic precomputed All->All 8-NN 13D local geometric descriptors, anchors, and L0/L1 mask."""
+    """Deterministic precomputed All->All 8-NN 13D local geometric descriptors and scale anchors."""
 
     num_pts: int
     knn_idx: torch.Tensor  # [N, K] int64 indices into 0..N-1
@@ -69,8 +70,6 @@ class PositionGeometryCache:
     bar_ell_d: torch.Tensor  # [N, 1] float32 median log-spacing anchor
     log_d_med: float
     voxel_step: float
-    l0_mask: torch.Tensor  # [N] bool (True = L0 representative, False = L1)
-    l0_ratio: float
     is_frozen: bool = False
     built_step: int = -1
 
@@ -320,8 +319,6 @@ def build_position_geometry_cache(
             bar_ell_d=torch.empty((0, 1), dtype=torch.float32, device=dev),
             log_d_med=0.0,
             voxel_step=1e-6,
-            l0_mask=torch.empty((0,), dtype=torch.bool, device=dev),
-            l0_ratio=0.0,
             is_frozen=bool(is_frozen),
             built_step=int(built_step),
         )
@@ -444,26 +441,6 @@ def build_position_geometry_cache(
 
     bar_ell_d = bar_ell_d_1d.to(torch.float32).unsqueeze(-1).contiguous()
 
-    # 3. Deterministic zero-side-info adaptive octree L0/L1 partition
-    if is_sorted:
-        part = partition_octree_adaptive(
-            canon_morton=m_codes,
-            xyz_hat=xyz_f64,
-            depth=int(depth),
-        )
-        l0_mask = part["l0_mask"]
-        l0_ratio = float(part["l0_ratio"])
-    else:
-        order_m = torch.argsort(m_codes, stable=True)
-        part = partition_octree_adaptive(
-            canon_morton=m_codes[order_m],
-            xyz_hat=xyz_f64[order_m],
-            depth=int(depth),
-        )
-        l0_mask = torch.zeros((n,), dtype=torch.bool, device=dev)
-        l0_mask[order_m] = part["l0_mask"]
-        l0_ratio = float(part["l0_ratio"])
-
     return PositionGeometryCache(
         num_pts=n,
         knn_idx=knn_idx.contiguous(),
@@ -471,8 +448,6 @@ def build_position_geometry_cache(
         bar_ell_d=bar_ell_d,
         log_d_med=log_d_med,
         voxel_step=voxel_step,
-        l0_mask=l0_mask.contiguous(),
-        l0_ratio=l0_ratio,
         is_frozen=bool(is_frozen),
         built_step=int(built_step),
     )

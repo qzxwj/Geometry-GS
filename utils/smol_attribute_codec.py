@@ -43,21 +43,13 @@ from utils.smol_entropy_model import (
     EntropyParameters,
     SmolEntropyContextConfig,
     SmolEntropyContextModel,
-    SmolGlobalEntropyParams,
     SmolHierQKVGeomEntropyParams,
-    SmolLocalPosGeomEntropyParams,
-    SmolProbabilityMLP,
     SmolProbabilityMLPConfig,
 )
 from utils.smol_geom_context import (
     compute_pca_local_frames,
     global_v_rp_to_local_d2_v_rp,
     local_v_rp_to_global_d2_v_rp,
-)
-from utils.smol_hash_grid import (
-    SmolBinaryHashGrid,
-    export_binary_hash,
-    load_binary_hash,
 )
 from utils.smol_octree_codec import decode_geometry_bytes
 from utils.smol_quantization import (
@@ -72,17 +64,11 @@ from utils.smol_quantization import (
 
 SMOLAC_MAGIC = b"SMOLAC01"
 SMOLAC_VERSION = 1
-SMOLGE_MAGIC = b"SMOLGE01"
-SMOLGE_VERSION = 1
-SMOLGE02_MAGIC = b"SMOLGE02"
-SMOLGE02_VERSION = 1
 SMOLGE06_MAGIC = b"SMOLGE06"
 SMOLGE06_VERSION = 1
 SMOLHL01_MAGIC = b"SMOLHL01"
 _GLOBAL_HEADER_STRUCT = struct.Struct("<8sHHQIIII")
 _BLOCK_HEADER_STRUCT = struct.Struct("<QQiiIQ")
-_SMOLGE_HEADER_STRUCT = struct.Struct("<8sHBBBBBHfffffff")
-_SMOLGE02_HEADER_STRUCT = struct.Struct("<8sHBBBBBBHHIfffffff")
 _SMOLGE06_HEADER_STRUCT = struct.Struct("<8sHBBBBBBHBBBHIfffffff")
 _SMOLHL01_HEADER_STRUCT = struct.Struct("<8sIII")
 
@@ -945,347 +931,81 @@ def decode_attributes(
 
 
 def serialize_mlp_h_weights(
-    mlp_h: Union[SmolGlobalEntropyParams, SmolLocalPosGeomEntropyParams, SmolHierQKVGeomEntropyParams],
+    mlp_h: SmolHierQKVGeomEntropyParams,
     mlp_dtype: str = "float32",
 ) -> bytes:
-    """Serialize hash-free entropy parameters (SMOLGE01 global, SMOLGE02 Phase 1, or SMOLGE03 Phase 2)."""
+    """Serialize hierarchical GMKC entropy parameters into compact SMOLGE06 binary format."""
     if mlp_dtype not in SUPPORTED_MLP_DTYPES:
         raise ValueError(
             f"Unsupported mlp_dtype {mlp_dtype!r}; expected one of {SUPPORTED_MLP_DTYPES}."
+        )
+    if not isinstance(mlp_h, SmolHierQKVGeomEntropyParams):
+        raise TypeError(
+            f"Expected SmolHierQKVGeomEntropyParams, got {type(mlp_h).__name__}."
         )
     dtype_code = 1 if mlp_dtype == "float16" else 0
     np_dtype = np.dtype("<f2") if mlp_dtype == "float16" else np.dtype("<f4")
     torch_dtype = _MLP_DTYPE_MAP[mlp_dtype]
 
-    if isinstance(mlp_h, SmolGlobalEntropyParams):
-        cfg = mlp_h.config
-        step_mode_code = 1 if cfg.scale_step_mode == "dual" else 0
-        raw_np = (
-            mlp_h.raw_logits.detach()
+    cfg = mlp_h.config
+    step_mode_code = 1 if cfg.scale_step_mode == "dual" else 0
+    attn_mode_code = 0 if str(mlp_h.cross_attn_mode) == "maha_kernel" else 1
+    chunks_h: List[bytes] = []
+    total_params = 0
+    for _, tensor in mlp_h.ordered_serialized_tensors():
+        arr = (
+            tensor.detach()
             .to(device="cpu", dtype=torch_dtype)
             .contiguous()
+            .reshape(-1)
             .numpy()
             .astype(np_dtype, copy=False)
         )
-        header = _SMOLGE_HEADER_STRUCT.pack(
-            SMOLGE_MAGIC,
-            int(SMOLGE_VERSION),
-            int(dtype_code),
-            int(cfg.feat_dim),
-            int(cfg.rotation_dim),
-            int(cfg.gmm_components),
-            int(step_mode_code),
-            int(raw_np.size),
-            float(cfg.sigma_min),
-            float(cfg.q_min),
-            float(cfg.q_base_feature),
-            float(cfg.q_base_scaling),
-            float(cfg.q_base_rotation),
-            float(cfg.effective_q_base_s1),
-            float(cfg.effective_q_base_delta),
-        )
-        return header + raw_np.tobytes()
-
-    if isinstance(mlp_h, SmolLocalPosGeomEntropyParams):
-        cfg = mlp_h.config
-        step_mode_code = 1 if cfg.scale_step_mode == "dual" else 0
-        chunks: List[bytes] = []
-        total_params = 0
-        for _, tensor in mlp_h.ordered_serialized_tensors():
-            arr = (
-                tensor.detach()
-                .to(device="cpu", dtype=torch_dtype)
-                .contiguous()
-                .reshape(-1)
-                .numpy()
-                .astype(np_dtype, copy=False)
-            )
-            chunks.append(arr.tobytes())
-            total_params += int(arr.size)
-        header = _SMOLGE02_HEADER_STRUCT.pack(
-            SMOLGE02_MAGIC,
-            int(SMOLGE02_VERSION),
-            int(dtype_code),
-            int(cfg.feat_dim),
-            int(cfg.rotation_dim),
-            int(cfg.gmm_components),
-            int(step_mode_code),
-            int(mlp_h.knn_k),
-            int(mlp_h.pos_hidden_dim),
-            int(mlp_h.morton_window),
-            int(total_params),
-            float(cfg.sigma_min),
-            float(cfg.q_min),
-            float(cfg.q_base_feature),
-            float(cfg.q_base_scaling),
-            float(cfg.q_base_rotation),
-            float(cfg.effective_q_base_s1),
-            float(cfg.effective_q_base_delta),
-        )
-        return header + b"".join(chunks)
-
-    if isinstance(mlp_h, SmolHierQKVGeomEntropyParams):
-        cfg = mlp_h.config
-        step_mode_code = 1 if cfg.scale_step_mode == "dual" else 0
-        attn_mode_code = 0 if str(mlp_h.cross_attn_mode) == "maha_kernel" else 1
-        chunks_h: List[bytes] = []
-        total_params = 0
-        for _, tensor in mlp_h.ordered_serialized_tensors():
-            arr = (
-                tensor.detach()
-                .to(device="cpu", dtype=torch_dtype)
-                .contiguous()
-                .reshape(-1)
-                .numpy()
-                .astype(np_dtype, copy=False)
-            )
-            chunks_h.append(arr.tobytes())
-            total_params += int(arr.size)
-        feat_flags = (
-            (1 if bool(mlp_h.enable_feature_context) else 0)
-            | (2 if bool(mlp_h.detach_ref_feat) else 0)
-            | (4 if bool(mlp_h.enable_local_rot_frame) else 0)
-        )
-        header = _SMOLGE06_HEADER_STRUCT.pack(
-            SMOLGE06_MAGIC,
-            int(SMOLGE06_VERSION),
-            int(dtype_code),
-            int(cfg.feat_dim),
-            int(cfg.rotation_dim),
-            int(cfg.gmm_components),
-            int(step_mode_code),
-            int(mlp_h.knn_k),
-            int(mlp_h.pos_hidden_dim),
-            int(mlp_h.cross_k),
-            int(attn_mode_code),
-            int(feat_flags),
-            int(mlp_h.morton_window),
-            int(total_params),
-            float(cfg.sigma_min),
-            float(cfg.q_min),
-            float(cfg.q_base_feature),
-            float(cfg.q_base_scaling),
-            float(cfg.q_base_rotation),
-            float(cfg.effective_q_base_s1),
-            float(cfg.effective_q_base_delta),
-        )
-        return header + b"".join(chunks_h)
-
-    raise TypeError(
-        "Expected SmolGlobalEntropyParams, SmolLocalPosGeomEntropyParams, or "
-        f"SmolHierQKVGeomEntropyParams, got {type(mlp_h).__name__}."
+        chunks_h.append(arr.tobytes())
+        total_params += int(arr.size)
+    feat_flags = (
+        (1 if bool(mlp_h.enable_feature_context) else 0)
+        | (2 if bool(mlp_h.detach_ref_feat) else 0)
+        | (4 if bool(mlp_h.enable_local_rot_frame) else 0)
     )
+    header = _SMOLGE06_HEADER_STRUCT.pack(
+        SMOLGE06_MAGIC,
+        int(SMOLGE06_VERSION),
+        int(dtype_code),
+        int(cfg.feat_dim),
+        int(cfg.rotation_dim),
+        int(cfg.gmm_components),
+        int(step_mode_code),
+        int(mlp_h.knn_k),
+        int(mlp_h.pos_hidden_dim),
+        int(mlp_h.cross_k),
+        int(attn_mode_code),
+        int(feat_flags),
+        int(mlp_h.morton_window),
+        int(total_params),
+        float(cfg.sigma_min),
+        float(cfg.q_min),
+        float(cfg.q_base_feature),
+        float(cfg.q_base_scaling),
+        float(cfg.q_base_rotation),
+        float(cfg.effective_q_base_s1),
+        float(cfg.effective_q_base_delta),
+    )
+    return header + b"".join(chunks_h)
 
 
 def deserialize_mlp_h_weights(
     payload: Union[bytes, bytearray, memoryview],
     device: Union[str, torch.device] = "cuda",
-) -> Tuple[
-    Union[SmolGlobalEntropyParams, SmolLocalPosGeomEntropyParams, SmolHierQKVGeomEntropyParams],
-    Dict[str, Any],
-]:
-    """Restore standalone SMOLGE01/02/03 entropy parameters into float32."""
+) -> Tuple[SmolHierQKVGeomEntropyParams, Dict[str, Any]]:
+    """Restore standalone SMOLGE06 hierarchical GMKC entropy parameters into float32."""
     if not isinstance(payload, (bytes, bytearray, memoryview)):
         raise TypeError(f"payload must be bytes-like, got {type(payload).__name__}.")
     raw_bytes = bytes(payload)
     target_dev = torch.device(device)
 
-    if raw_bytes.startswith(SMOLGE06_MAGIC):
-        if len(raw_bytes) < _SMOLGE06_HEADER_STRUCT.size:
-            raise ValueError("Truncated SMOLGE06 entropy parameter payload.")
-        (
-            magic,
-            version,
-            dtype_code,
-            feat_dim,
-            rotation_dim,
-            gmm_components,
-            step_mode_code,
-            knn_k,
-            pos_hidden_dim,
-            cross_k,
-            attn_mode_code,
-            feat_flags,
-            morton_window,
-            total_params,
-            sigma_min,
-            q_min,
-            q_base_feature,
-            q_base_scaling,
-            q_base_rotation,
-            q_base_s1,
-            q_base_delta,
-        ) = _SMOLGE06_HEADER_STRUCT.unpack_from(raw_bytes, 0)
-        if magic != SMOLGE06_MAGIC or int(version) != SMOLGE06_VERSION:
-            raise ValueError(f"Unsupported SMOLGE06 version {version!r}.")
-        if int(dtype_code) == 1:
-            mlp_dtype = "float16"
-            np_dtype = np.dtype("<f2")
-        elif int(dtype_code) == 0:
-            mlp_dtype = "float32"
-            np_dtype = np.dtype("<f4")
-        else:
-            raise ValueError(f"Unsupported SMOLGE06 dtype_code {dtype_code!r}.")
-        if int(attn_mode_code) == 0:
-            cross_attn_mode = "maha_kernel"
-        elif int(attn_mode_code) == 1:
-            cross_attn_mode = "fixed_dist"
-        else:
-            raise ValueError(f"Unsupported SMOLGE06 attn_mode_code {attn_mode_code!r}.")
-        enable_feat_ctx = bool(int(feat_flags) & 1)
-        detach_ref_feat = bool(int(feat_flags) & 2)
-        enable_local_rot = bool(int(feat_flags) & 4)
-        scale_step_mode = "dual" if int(step_mode_code) == 1 else "shared"
-        cfg = SmolProbabilityMLPConfig(
-            feat_dim=int(feat_dim),
-            sigma_min=float(sigma_min),
-            q_min=float(q_min),
-            q_base_feature=float(q_base_feature),
-            q_base_scaling=float(q_base_scaling),
-            scale_step_mode=scale_step_mode,
-            q_base_s1=(float(q_base_s1) if scale_step_mode == "dual" else None),
-            q_base_delta=(float(q_base_delta) if scale_step_mode == "dual" else None),
-            rotation_dim=int(rotation_dim),
-            q_base_rotation=float(q_base_rotation),
-            gmm_components=int(gmm_components),
-        )
-        mod = SmolHierQKVGeomEntropyParams(
-            config=cfg,
-            pos_hidden_dim=int(pos_hidden_dim),
-            knn_k=int(knn_k),
-            cross_k=int(cross_k),
-            morton_window=int(morton_window),
-            cross_attn_mode=cross_attn_mode,
-            enable_feature_context=enable_feat_ctx,
-            detach_ref_feat=detach_ref_feat,
-            enable_local_rot_frame=enable_local_rot,
-        ).to(device=target_dev, dtype=torch.float32)
-        tensors = mod.ordered_serialized_tensors()
-        expected_params = sum(int(t.numel()) for _, t in tensors)
-        if int(total_params) != expected_params:
-            raise ValueError(
-                f"SMOLGE06 param count mismatch: header={total_params}, expected={expected_params}."
-            )
-        body = raw_bytes[_SMOLGE06_HEADER_STRUCT.size :]
-        expected_body_bytes = int(total_params) * int(np_dtype.itemsize)
-        if len(body) != expected_body_bytes:
-            raise ValueError(
-                f"SMOLGE06 body length mismatch: got {len(body)}, expected {expected_body_bytes}."
-            )
-        flat_f32 = np.frombuffer(body, dtype=np_dtype).astype(np.float32, copy=True)
-        offset = 0
-        with torch.no_grad():
-            for _, tensor in tensors:
-                cnt = int(tensor.numel())
-                sl = flat_f32[offset : offset + cnt].reshape(tuple(tensor.shape))
-                tensor.copy_(torch.from_numpy(sl).to(device=target_dev, dtype=torch.float32))
-                offset += cnt
-        mod.eval()
-        return mod, {
-            "mlp_dtype": mlp_dtype,
-            "context_mode": "hier_qkv_geom",
-            "pos_hidden_dim": int(pos_hidden_dim),
-            "knn_k": int(knn_k),
-            "cross_k": int(cross_k),
-            "cross_attn_mode": cross_attn_mode,
-            "hier_feature_context": enable_feat_ctx,
-            "hier_detach_ref_feat": detach_ref_feat,
-            "hier_local_rot_frame": enable_local_rot,
-            "morton_window": int(morton_window),
-            "config": cfg.to_dict(),
-        }
-
-    if raw_bytes.startswith((b"SMOLGE03", b"SMOLGE04", b"SMOLGE05")):
-        raise ValueError(
-            "Legacy SMOLGE03/04/05 QKV payloads are no longer supported after GMKC (SMOLGE06) migration; "
-            "use commit f04cab6 to read legacy QKV packages."
-        )
-
-    if raw_bytes.startswith(SMOLGE02_MAGIC):
-        if len(raw_bytes) < _SMOLGE02_HEADER_STRUCT.size:
-            raise ValueError("Truncated SMOLGE02 entropy parameter payload.")
-        (
-            magic,
-            version,
-            dtype_code,
-            feat_dim,
-            rotation_dim,
-            gmm_components,
-            step_mode_code,
-            knn_k,
-            pos_hidden_dim,
-            morton_window,
-            total_params,
-            sigma_min,
-            q_min,
-            q_base_feature,
-            q_base_scaling,
-            q_base_rotation,
-            q_base_s1,
-            q_base_delta,
-        ) = _SMOLGE02_HEADER_STRUCT.unpack_from(raw_bytes, 0)
-        if magic != SMOLGE02_MAGIC or int(version) != SMOLGE02_VERSION:
-            raise ValueError(f"Unsupported SMOLGE02 version {version!r}.")
-        if int(dtype_code) == 1:
-            mlp_dtype = "float16"
-            np_dtype = np.dtype("<f2")
-        elif int(dtype_code) == 0:
-            mlp_dtype = "float32"
-            np_dtype = np.dtype("<f4")
-        else:
-            raise ValueError(f"Unsupported SMOLGE02 dtype_code {dtype_code!r}.")
-        scale_step_mode = "dual" if int(step_mode_code) == 1 else "shared"
-        cfg = SmolProbabilityMLPConfig(
-            feat_dim=int(feat_dim),
-            sigma_min=float(sigma_min),
-            q_min=float(q_min),
-            q_base_feature=float(q_base_feature),
-            q_base_scaling=float(q_base_scaling),
-            scale_step_mode=scale_step_mode,
-            q_base_s1=(float(q_base_s1) if scale_step_mode == "dual" else None),
-            q_base_delta=(float(q_base_delta) if scale_step_mode == "dual" else None),
-            rotation_dim=int(rotation_dim),
-            q_base_rotation=float(q_base_rotation),
-            gmm_components=int(gmm_components),
-        )
-        mod = SmolLocalPosGeomEntropyParams(
-            config=cfg,
-            pos_hidden_dim=int(pos_hidden_dim),
-            knn_k=int(knn_k),
-            morton_window=int(morton_window),
-        ).to(device=target_dev, dtype=torch.float32)
-        tensors = mod.ordered_serialized_tensors()
-        expected_params = sum(int(t.numel()) for _, t in tensors)
-        if int(total_params) != expected_params:
-            raise ValueError(
-                f"SMOLGE02 param count mismatch: header={total_params}, expected={expected_params}."
-            )
-        body = raw_bytes[_SMOLGE02_HEADER_STRUCT.size :]
-        expected_body_bytes = int(total_params) * int(np_dtype.itemsize)
-        if len(body) != expected_body_bytes:
-            raise ValueError(
-                f"SMOLGE02 body length mismatch: got {len(body)}, expected {expected_body_bytes}."
-            )
-        flat_f32 = np.frombuffer(body, dtype=np_dtype).astype(np.float32, copy=True)
-        offset = 0
-        with torch.no_grad():
-            for _, tensor in tensors:
-                cnt = int(tensor.numel())
-                sl = flat_f32[offset : offset + cnt].reshape(tuple(tensor.shape))
-                tensor.copy_(torch.from_numpy(sl).to(device=target_dev, dtype=torch.float32))
-                offset += cnt
-        mod.eval()
-        return mod, {
-            "mlp_dtype": mlp_dtype,
-            "context_mode": "local_pos_geom",
-            "pos_hidden_dim": int(pos_hidden_dim),
-            "knn_k": int(knn_k),
-            "morton_window": int(morton_window),
-            "config": cfg.to_dict(),
-        }
-
-    if not raw_bytes.startswith(SMOLGE_MAGIC) or len(raw_bytes) < _SMOLGE_HEADER_STRUCT.size:
-        raise ValueError("Invalid or truncated SMOLGE01/SMOLGE02 entropy parameter payload.")
+    if not raw_bytes.startswith(SMOLGE06_MAGIC) or len(raw_bytes) < _SMOLGE06_HEADER_STRUCT.size:
+        raise ValueError("Invalid or truncated SMOLGE06 entropy parameter payload.")
     (
         magic,
         version,
@@ -1294,7 +1014,13 @@ def deserialize_mlp_h_weights(
         rotation_dim,
         gmm_components,
         step_mode_code,
-        num_params,
+        knn_k,
+        pos_hidden_dim,
+        cross_k,
+        attn_mode_code,
+        feat_flags,
+        morton_window,
+        total_params,
         sigma_min,
         q_min,
         q_base_feature,
@@ -1302,9 +1028,9 @@ def deserialize_mlp_h_weights(
         q_base_rotation,
         q_base_s1,
         q_base_delta,
-    ) = _SMOLGE_HEADER_STRUCT.unpack_from(raw_bytes, 0)
-    if magic != SMOLGE_MAGIC or int(version) != SMOLGE_VERSION:
-        raise ValueError(f"Unsupported SMOLGE version {version!r}.")
+    ) = _SMOLGE06_HEADER_STRUCT.unpack_from(raw_bytes, 0)
+    if magic != SMOLGE06_MAGIC or int(version) != SMOLGE06_VERSION:
+        raise ValueError(f"Unsupported SMOLGE06 version {version!r}.")
     if int(dtype_code) == 1:
         mlp_dtype = "float16"
         np_dtype = np.dtype("<f2")
@@ -1312,7 +1038,16 @@ def deserialize_mlp_h_weights(
         mlp_dtype = "float32"
         np_dtype = np.dtype("<f4")
     else:
-        raise ValueError(f"Unsupported SMOLGE dtype_code {dtype_code!r}.")
+        raise ValueError(f"Unsupported SMOLGE06 dtype_code {dtype_code!r}.")
+    if int(attn_mode_code) == 0:
+        cross_attn_mode = "maha_kernel"
+    elif int(attn_mode_code) == 1:
+        cross_attn_mode = "fixed_dist"
+    else:
+        raise ValueError(f"Unsupported SMOLGE06 attn_mode_code {attn_mode_code!r}.")
+    enable_feat_ctx = bool(int(feat_flags) & 1)
+    detach_ref_feat = bool(int(feat_flags) & 2)
+    enable_local_rot = bool(int(feat_flags) & 4)
     scale_step_mode = "dual" if int(step_mode_code) == 1 else "shared"
     cfg = SmolProbabilityMLPConfig(
         feat_dim=int(feat_dim),
@@ -1327,40 +1062,62 @@ def deserialize_mlp_h_weights(
         q_base_rotation=float(q_base_rotation),
         gmm_components=int(gmm_components),
     )
-    if int(num_params) != cfg.output_dim:
+    mod = SmolHierQKVGeomEntropyParams(
+        config=cfg,
+        pos_hidden_dim=int(pos_hidden_dim),
+        knn_k=int(knn_k),
+        cross_k=int(cross_k),
+        morton_window=int(morton_window),
+        cross_attn_mode=cross_attn_mode,
+        enable_feature_context=enable_feat_ctx,
+        detach_ref_feat=detach_ref_feat,
+        enable_local_rot_frame=enable_local_rot,
+    ).to(device=target_dev, dtype=torch.float32)
+    tensors = mod.ordered_serialized_tensors()
+    expected_params = sum(int(t.numel()) for _, t in tensors)
+    if int(total_params) != expected_params:
         raise ValueError(
-            f"SMOLGE param count mismatch: header={num_params}, config.output_dim={cfg.output_dim}."
+            f"SMOLGE06 param count mismatch: header={total_params}, expected={expected_params}."
         )
-    body = raw_bytes[_SMOLGE_HEADER_STRUCT.size :]
-    expected_body_bytes = int(num_params) * int(np_dtype.itemsize)
+    body = raw_bytes[_SMOLGE06_HEADER_STRUCT.size :]
+    expected_body_bytes = int(total_params) * int(np_dtype.itemsize)
     if len(body) != expected_body_bytes:
         raise ValueError(
-            f"SMOLGE body length mismatch: got {len(body)}, expected {expected_body_bytes}."
+            f"SMOLGE06 body length mismatch: got {len(body)}, expected {expected_body_bytes}."
         )
-    arr_f32 = np.frombuffer(body, dtype=np_dtype).astype(np.float32, copy=True)
-    mod = SmolGlobalEntropyParams(config=cfg).to(device=target_dev, dtype=torch.float32)
+    flat_f32 = np.frombuffer(body, dtype=np_dtype).astype(np.float32, copy=True)
+    offset = 0
     with torch.no_grad():
-        mod.raw_logits.copy_(torch.from_numpy(arr_f32).to(device=target_dev, dtype=torch.float32))
+        for _, tensor in tensors:
+            cnt = int(tensor.numel())
+            sl = flat_f32[offset : offset + cnt].reshape(tuple(tensor.shape))
+            tensor.copy_(torch.from_numpy(sl).to(device=target_dev, dtype=torch.float32))
+            offset += cnt
     mod.eval()
     return mod, {
         "mlp_dtype": mlp_dtype,
-        "context_mode": "global_gmm",
+        "context_mode": "hier_qkv_geom",
+        "pos_hidden_dim": int(pos_hidden_dim),
+        "knn_k": int(knn_k),
+        "cross_k": int(cross_k),
+        "cross_attn_mode": cross_attn_mode,
+        "hier_feature_context": enable_feat_ctx,
+        "hier_detach_ref_feat": detach_ref_feat,
+        "hier_local_rot_frame": enable_local_rot,
+        "morton_window": int(morton_window),
         "config": cfg.to_dict(),
     }
 
 
 def _build_entropy_context_from_serialized(
-    hash_bytes: bytes,
     mlp_h_bytes: bytes,
     context_config: Optional[SmolEntropyContextConfig] = None,
     device: Union[str, torch.device] = "cuda",
 ) -> Tuple[SmolEntropyContextModel, Dict[str, Any]]:
     target_dev = torch.device(device)
-    if len(hash_bytes) != 0:
-        raise ValueError(f"Expected empty hash_bytes in hash-free mode, got {len(hash_bytes)} bytes.")
     restored_mlp, mlp_meta = deserialize_mlp_h_weights(mlp_h_bytes, device=target_dev)
     got_mc = restored_mlp.config
-    got_mode = str(mlp_meta.get("context_mode", "global_gmm"))
+    got_mode = str(mlp_meta.get("context_mode", "hier_qkv_geom"))
     if context_config is None:
         resolved_cfg = SmolEntropyContextConfig(
             mlp_config=got_mc,
@@ -1417,7 +1174,7 @@ def _build_entropy_context_from_serialized(
     ctx = SmolEntropyContextModel(config=resolved_cfg, device=target_dev)
     ctx.mlp_h = restored_mlp
     ctx.eval()
-    return ctx, {"hash_meta": None, "mlp_meta": mlp_meta}
+    return ctx, {"mlp_meta": mlp_meta}
 
 
 def pack_hier_level_streams(b0: bytes, b1: bytes, b2: bytes) -> bytes:
@@ -2048,46 +1805,62 @@ def encode_model_attributes_bundle(
     p_min: float = 1e-6,
     return_int_cdf_hashes: bool = False,
     scale_param_mode: str = DEFAULT_SCALE_PARAM_MODE,
+    canonical_rotation: Optional[torch.Tensor] = None,
 ) -> Dict[str, Any]:
-    """Serialize Hash + MLP_h first, then predict CDFs from restored weights and encode attributes.
+    """Serialize SMOLGE06 entropy context first, then causally encode attributes (L0 -> L1 -> L2).
 
     Guarantees zero mismatch between encoder and decoder CDFs even when `mlp_dtype='float16'`.
     """
     t0 = time.perf_counter()
     resolved_scale_mode = validate_scale_param_mode(scale_param_mode)
-    # 1. Serialize hash-free global entropy parameters (hash_bytes is strictly empty)
-    hash_bytes = b""
     mlp_h_bytes = serialize_mlp_h_weights(entropy_context.mlp_h, mlp_dtype=mlp_dtype)
 
-    # 2. Reload EXACT serialized representations before predicting encoding CDFs
     ser_ctx, ser_meta = _build_entropy_context_from_serialized(
-        hash_bytes=hash_bytes,
         mlp_h_bytes=mlp_h_bytes,
         context_config=entropy_context.config,
         device=canonical_xyz.device,
     )
 
-    # 3. Deterministic inference with TF32=False, autocast=False, fixed chunk_size
-    ep: EntropyParameters = ser_ctx.predict_entropy_parameters(
-        xyz=canonical_xyz,
-        mode="encode",
-        detach_coords=True,
-        chunk_size=int(context_batch_size),
+    hier_enc_res = encode_hier_geom_streams(
+        ser_ctx=ser_ctx,
+        canonical_xyz=canonical_xyz,
+        raw_log_scaling=canonical_log_scaling,
+        raw_rotation=canonical_rotation,
+        raw_feature=canonical_feature,
+        context_batch_size=int(context_batch_size),
+        cuda_chunk_size=int(cuda_chunk_size),
+        max_cdf_bytes=int(max_cdf_bytes),
+        return_int_cdf_hashes=bool(return_int_cdf_hashes),
     )
+    ep: EntropyParameters = hier_enc_res["entropy_params"]
+    quantized_log_scaling = hier_enc_res["quantized_log_scaling"]
+    scaling_symbols = hier_enc_res["scaling_symbols"]
+    scaling_bytes = hier_enc_res["scaling_bytes"]
+    scaling_stats = hier_enc_res["scaling_stats"]
 
-    # 4. Hard quantization -> int32 symbols
-    quantized_log_scaling, scaling_symbols = hard_quantization(
-        raw=canonical_log_scaling,
-        step=ep.scaling_step,
-        max_abs_symbol=MAX_ABS_SYMBOL,
-        check_bounds=True,
-    )
-    quantized_feature, feature_symbols = hard_quantization(
-        raw=canonical_feature,
-        step=ep.feature_step,
-        max_abs_symbol=MAX_ABS_SYMBOL,
-        check_bounds=True,
-    )
+    if hier_enc_res.get("feature_bytes") is not None:
+        quantized_feature = hier_enc_res["quantized_feature"]
+        feature_symbols = hier_enc_res["feature_symbols"]
+        feature_bytes = hier_enc_res["feature_bytes"]
+        feature_stats = hier_enc_res["feature_stats"]
+    else:
+        quantized_feature, feature_symbols = hard_quantization(
+            raw=canonical_feature,
+            step=ep.feature_step,
+            max_abs_symbol=MAX_ABS_SYMBOL,
+            check_bounds=True,
+        )
+        feature_bytes, feature_stats = encode_attributes(
+            symbols=feature_symbols,
+            mean=ep.feature_mean,
+            std=ep.feature_std,
+            step=ep.feature_step,
+            max_cdf_bytes=int(max_cdf_bytes),
+            max_span=MAX_SYMBOL_SPAN,
+            cuda_chunk_size=int(cuda_chunk_size),
+            return_int_cdf_hashes=return_int_cdf_hashes,
+        )
+
     effective_scaling = activate_quantized_scaling_controller(
         quantized_log_scaling,
         check_finite=True,
@@ -2095,7 +1868,6 @@ def encode_model_attributes_bundle(
         clamp_deltas_nonneg=True,
     )
 
-    # 5. Exact non-overlapping Gaussian NLL rate estimate on hard-quantized symbols
     nll = compute_gaussian_nll_rate_loss(
         feature_values=quantized_feature,
         scaling_values=quantized_log_scaling,
@@ -2103,38 +1875,11 @@ def encode_model_attributes_bundle(
         p_min=float(p_min),
         include_eq7_diagnostic=True,
         compute_stats=True,
+        rotation_values=hier_enc_res.get("coded_rotation"),
     )
     num_pts = int(canonical_xyz.shape[0])
     feature_nll_total_bits = float(nll["bits_f"].sum().item()) if num_pts > 0 else 0.0
     scaling_nll_total_bits = float(nll["bits_s"].sum().item()) if num_pts > 0 else 0.0
-
-    # 6. Arithmetic encode feature_symbols & scaling_symbols independently
-    feature_bytes, feature_stats = encode_attributes(
-        symbols=feature_symbols,
-        mean=ep.feature_mean,
-        std=ep.feature_std,
-        step=ep.feature_step,
-        max_cdf_bytes=int(max_cdf_bytes),
-        max_span=MAX_SYMBOL_SPAN,
-        cuda_chunk_size=int(cuda_chunk_size),
-        return_int_cdf_hashes=return_int_cdf_hashes,
-        mean2=ep.feature_mean2,
-        std2=ep.feature_std2,
-        weight1=ep.feature_weight1,
-    )
-    scaling_bytes, scaling_stats = encode_attributes(
-        symbols=scaling_symbols,
-        mean=ep.scaling_mean,
-        std=ep.scaling_std,
-        step=ep.scaling_step,
-        max_cdf_bytes=int(max_cdf_bytes),
-        max_span=MAX_SYMBOL_SPAN,
-        cuda_chunk_size=int(cuda_chunk_size),
-        return_int_cdf_hashes=return_int_cdf_hashes,
-        mean2=ep.scaling_mean2,
-        std2=ep.scaling_std2,
-        weight1=ep.scaling_weight1,
-    )
 
     codec_meta = {
         "format_name": "smol_attribute_codec_meta",
@@ -2150,7 +1895,6 @@ def encode_model_attributes_bundle(
         "max_cdf_bytes": int(max_cdf_bytes),
         "p_min": float(p_min),
         "context_config": ser_ctx.config.to_dict(),
-        "hash_bytes_len": len(hash_bytes),
         "mlp_h_bytes_len": len(mlp_h_bytes),
         "features_bytes_len": len(feature_bytes),
         "scales_bytes_len": len(scaling_bytes),
@@ -2161,16 +1905,18 @@ def encode_model_attributes_bundle(
 
     total_time_ms = (time.perf_counter() - t0) * 1000.0
     return {
-        "hash_bytes": hash_bytes,
         "mlp_h_bytes": mlp_h_bytes,
         "feature_bytes": feature_bytes,
         "scaling_bytes": scaling_bytes,
+        "rotation_bytes": hier_enc_res.get("rotation_bytes"),
         "meta_bytes": meta_bytes,
         "codec_meta": codec_meta,
         "feature_symbols": feature_symbols,
         "scaling_symbols": scaling_symbols,
+        "rotation_symbols": hier_enc_res.get("rotation_symbols"),
         "quantized_feature": quantized_feature,
         "quantized_log_scaling": quantized_log_scaling,
+        "quantized_rotation": hier_enc_res.get("quantized_rotation"),
         "effective_scaling_controller": effective_scaling,
         "entropy_params": ep,
         "nll_summary": {
@@ -2185,6 +1931,7 @@ def encode_model_attributes_bundle(
         },
         "feature_stats": feature_stats,
         "scaling_stats": scaling_stats,
+        "rotation_stats": hier_enc_res.get("rotation_stats"),
         "serialize_meta": ser_meta,
         "total_encode_time_ms": float(total_time_ms),
     }
@@ -2193,15 +1940,15 @@ def encode_model_attributes_bundle(
 @torch.no_grad()
 def decode_model_attributes_bundle(
     canonical_xyz: torch.Tensor,
-    hash_bytes: Union[bytes, bytearray, memoryview],
     mlp_h_bytes: Union[bytes, bytearray, memoryview],
     feature_bytes: Union[bytes, bytearray, memoryview],
     scaling_bytes: Union[bytes, bytearray, memoryview],
     codec_meta: Union[Dict[str, Any], bytes, bytearray, str],
     device: Union[str, torch.device] = "cuda",
     return_int_cdf_hashes: bool = False,
+    rotation_bytes: Optional[Union[bytes, bytearray, memoryview]] = None,
 ) -> Dict[str, Any]:
-    """Decode attributes independently from serialized coordinate, Hash, MLP_h, and .smolac streams."""
+    """Decode attributes independently from serialized coordinate, SMOLGE06, and .smolac streams."""
     t0 = time.perf_counter()
     if isinstance(codec_meta, (bytes, bytearray)):
         meta = json.loads(bytes(codec_meta).decode("utf-8"))
@@ -2219,7 +1966,6 @@ def decode_model_attributes_bundle(
 
     num_pts = int(meta["num_gaussians"])
     feat_dim = int(meta["feat_dim"])
-    scaling_dim = int(meta.get("scaling_dim", 3))
     context_batch_size = int(meta["context_batch_size"])
     max_cdf_bytes = int(meta["max_cdf_bytes"])
 
@@ -2232,52 +1978,45 @@ def decode_model_attributes_bundle(
     xyz_dev = canonical_xyz.to(device=target_dev, dtype=torch.float32).contiguous()
     ctx_cfg = SmolEntropyContextConfig.from_dict(meta["context_config"])
 
-    # 1. Restore Binary Hash Grid (writes {-1, +1} weights & hash_bound in place) & MLP_h
     ser_ctx, ser_meta = _build_entropy_context_from_serialized(
-        hash_bytes=bytes(hash_bytes),
         mlp_h_bytes=bytes(mlp_h_bytes),
         context_config=ctx_cfg,
         device=target_dev,
     )
 
-    # 2. Deterministic context prediction using the exact same mode/batch size/dtype settings
     decoded_scale_mode = validate_scale_param_mode(
         meta.get("scale_param_mode", DEFAULT_SCALE_PARAM_MODE)
     )
-    ep: EntropyParameters = ser_ctx.predict_entropy_parameters(
-        xyz=xyz_dev,
-        mode="decode",
-        detach_coords=True,
-        chunk_size=context_batch_size,
-    )
-
-    # 3. Decode scaling stream and feature stream
-    scaling_symbols, quantized_log_scaling, scaling_decode_stats = decode_attributes(
-        payload=scaling_bytes,
-        mean=ep.scaling_mean,
-        std=ep.scaling_std,
-        step=ep.scaling_step,
-        expected_shape=(num_pts, scaling_dim),
+    hier_dec_res = decode_hier_geom_streams(
+        ser_ctx=ser_ctx,
+        canonical_xyz=xyz_dev,
+        scaling_bytes=scaling_bytes,
+        rotation_bytes=rotation_bytes,
+        feature_bytes=(feature_bytes if ser_ctx.has_hierarchical_feature else None),
+        context_batch_size=context_batch_size,
         max_cdf_bytes=max_cdf_bytes,
-        return_int_cdf_hashes=return_int_cdf_hashes,
-        mean2=ep.scaling_mean2,
-        std2=ep.scaling_std2,
-        weight1=ep.scaling_weight1,
+        return_int_cdf_hashes=bool(return_int_cdf_hashes),
     )
-    feature_symbols, quantized_feature, feature_decode_stats = decode_attributes(
-        payload=feature_bytes,
-        mean=ep.feature_mean,
-        std=ep.feature_std,
-        step=ep.feature_step,
-        expected_shape=(num_pts, feat_dim),
-        max_cdf_bytes=max_cdf_bytes,
-        return_int_cdf_hashes=return_int_cdf_hashes,
-        mean2=ep.feature_mean2,
-        std2=ep.feature_std2,
-        weight1=ep.feature_weight1,
-    )
+    ep: EntropyParameters = hier_dec_res["entropy_params"]
+    scaling_symbols = hier_dec_res["scaling_symbols"]
+    quantized_log_scaling = hier_dec_res["quantized_log_scaling"]
+    scaling_decode_stats = hier_dec_res["scaling_decode_stats"]
 
-    # 4. Single exp() activation to recover physical-space scaling_controller
+    if hier_dec_res.get("quantized_feature") is not None:
+        feature_symbols = hier_dec_res["feature_symbols"]
+        quantized_feature = hier_dec_res["quantized_feature"]
+        feature_decode_stats = hier_dec_res["feature_decode_stats"]
+    else:
+        feature_symbols, quantized_feature, feature_decode_stats = decode_attributes(
+            payload=feature_bytes,
+            mean=ep.feature_mean,
+            std=ep.feature_std,
+            step=ep.feature_step,
+            expected_shape=(num_pts, feat_dim),
+            max_cdf_bytes=max_cdf_bytes,
+            return_int_cdf_hashes=return_int_cdf_hashes,
+        )
+
     effective_scaling = activate_quantized_scaling_controller(
         quantized_log_scaling,
         check_finite=True,
@@ -2289,13 +2028,16 @@ def decode_model_attributes_bundle(
         "xyz": xyz_dev,
         "feature_symbols": feature_symbols,
         "scaling_symbols": scaling_symbols,
+        "rotation_symbols": hier_dec_res.get("rotation_symbols"),
         "quantized_feature": quantized_feature,
         "quantized_log_scaling": quantized_log_scaling,
+        "quantized_rotation": hier_dec_res.get("quantized_rotation"),
         "effective_scaling_controller": effective_scaling,
         "entropy_params": ep,
         "entropy_context": ser_ctx,
         "feature_decode_stats": feature_decode_stats,
         "scaling_decode_stats": scaling_decode_stats,
+        "rotation_decode_stats": hier_dec_res.get("rotation_decode_stats"),
         "serialize_meta": ser_meta,
         "total_decode_time_ms": float(total_time_ms),
     }
@@ -2310,12 +2052,13 @@ def save_attribute_bundle_dir(
     os.makedirs(out_dir, exist_ok=True)
     paths: Dict[str, str] = {}
     entries = {
-        "hash": ("hash.smolhash", bundle["hash_bytes"]),
         "mlp_h": ("mlp_h.pt", bundle["mlp_h_bytes"]),
         "features": ("features.smolac", bundle["feature_bytes"]),
         "scales": ("scales.smolac", bundle["scaling_bytes"]),
         "meta": ("codec_meta.json", bundle["meta_bytes"]),
     }
+    if bundle.get("rotation_bytes") is not None:
+        entries["rotations"] = ("rotations.smolac", bundle["rotation_bytes"])
     if geometry_bytes is not None:
         entries["geometry"] = ("geometry.smolgeo", geometry_bytes)
     for key, (fname, data) in entries.items():
@@ -2352,12 +2095,14 @@ def decode_attribute_bundle_dir(
     else:
         xyz_input = canonical_xyz.to(device=device)
 
+    rot_path = os.path.join(bundle_dir, "rotations.smolac")
+    rot_bytes = _read_bytes("rotations.smolac") if os.path.isfile(rot_path) else None
     return decode_model_attributes_bundle(
         canonical_xyz=xyz_input,
-        hash_bytes=_read_bytes("hash.smolhash"),
         mlp_h_bytes=_read_bytes("mlp_h.pt"),
         feature_bytes=_read_bytes("features.smolac"),
         scaling_bytes=_read_bytes("scales.smolac"),
+        rotation_bytes=rot_bytes,
         codec_meta=_read_bytes("codec_meta.json"),
         device=device,
         return_int_cdf_hashes=return_int_cdf_hashes,
