@@ -466,6 +466,11 @@ def export_smol_package(
         )
 
         # NLL estimation on exact hard-quantized symbols
+        nll_rot_vals = (
+            hier_enc_res.get("coded_rotation")
+            if (hier_enc_res is not None and hier_enc_res.get("coded_rotation") is not None)
+            else quantized_rotation
+        )
         nll = compute_gaussian_nll_rate_loss(
             feature_values=quantized_feature,
             scaling_values=quantized_log_scaling,
@@ -473,7 +478,7 @@ def export_smol_package(
             p_min=float(p_min),
             include_eq7_diagnostic=True,
             compute_stats=True,
-            rotation_values=quantized_rotation,
+            rotation_values=nll_rot_vals,
         )
         num_pts = int(geo_dec.num_splats)
         feature_nll_total_bits = float(nll["bits_f"].sum().item())
@@ -627,6 +632,11 @@ def export_smol_package(
                                 "hier_detach_ref_feat": bool(ser_ctx.config.hier_detach_ref_feat),
                             }
                             if ser_ctx.config.hier_feature_context
+                            else {}
+                        ),
+                        **(
+                            {"hier_local_rot_frame": True}
+                            if ser_ctx.config.hier_local_rot_frame
                             else {}
                         ),
                     }
@@ -1069,6 +1079,8 @@ def decode_smol_package(
         ctx_cfg_dict["hier_feature_context"] = bool(prob_cfg_raw["hier_feature_context"])
     if "hier_detach_ref_feat" in prob_cfg_raw:
         ctx_cfg_dict["hier_detach_ref_feat"] = bool(prob_cfg_raw["hier_detach_ref_feat"])
+    if "hier_local_rot_frame" in prob_cfg_raw:
+        ctx_cfg_dict["hier_local_rot_frame"] = bool(prob_cfg_raw["hier_local_rot_frame"])
     ctx_cfg = SmolEntropyContextConfig.from_dict(ctx_cfg_dict)
     ser_ctx, ctx_ser_meta = _build_entropy_context_from_serialized(
         hash_bytes=blobs["hash.smolhash"],

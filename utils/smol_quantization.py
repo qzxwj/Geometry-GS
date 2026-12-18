@@ -925,6 +925,7 @@ class CompressionForwardBatch:
     rotation_symbols: Optional[torch.Tensor] = None
     rate_r: Optional[torch.Tensor] = None
     likelihood_r: Optional[torch.Tensor] = None
+    coded_rotation: Optional[torch.Tensor] = None
 
 
 _MODE_ALIASES = {
@@ -995,6 +996,7 @@ def prepare_compression_batch(
             out_rotation_symbols,
             quantized_feature,
             out_feature_symbols,
+            coded_rotation,
         ) = model.predict_hier_causal(
             xyz=(None if override_xyz is None else override_xyz),
             raw_scaling=model.get_scaling_controller_raw,
@@ -1079,6 +1081,7 @@ def prepare_compression_batch(
             scaling_symbols,
         )
         quantized_rotation, out_rotation_symbols = _quant_or_decode_rotation()
+        coded_rotation = quantized_rotation
 
     effective_scaling_controller = activate_quantized_scaling_controller(
         quantized_log_scaling,
@@ -1095,7 +1098,7 @@ def prepare_compression_batch(
         include_eq7_diagnostic=include_eq7_diagnostic,
         compute_stats=compute_stats,
         rate_loss_norm_mode=rate_loss_norm_mode,
-        rotation_values=quantized_rotation,
+        rotation_values=(coded_rotation if coded_rotation is not None else quantized_rotation),
         rate_loss_ref_channels=rate_loss_ref_channels,
     )
 
@@ -1120,4 +1123,5 @@ def prepare_compression_batch(
         rotation_symbols=out_rotation_symbols,
         rate_r=nll["rate_r"],
         likelihood_r=nll["likelihood_r"],
+        coded_rotation=coded_rotation,
     )

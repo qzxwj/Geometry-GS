@@ -987,6 +987,7 @@ class SmolGaussianModel(nn.Module):
         Optional[torch.Tensor],
         Optional[torch.Tensor],
         Optional[torch.Tensor],
+        Optional[torch.Tensor],
     ]:
         """Causal 3-level hierarchical prediction + quantization for hier_qkv_geom."""
         if self.entropy_context is None:

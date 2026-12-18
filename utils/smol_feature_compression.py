@@ -202,6 +202,7 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
                     cross_attn_mode=ec_cfg.cross_attn_mode,
                     hier_feature_context=ec_cfg.hier_feature_context,
                     hier_detach_ref_feat=ec_cfg.hier_detach_ref_feat,
+                    hier_local_rot_frame=ec_cfg.hier_local_rot_frame,
                     morton_window=ec_cfg.morton_window,
                     topology_refresh_interval=ec_cfg.topology_refresh_interval,
                 )
@@ -424,7 +425,12 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
                     and batch.entropy_params.rotation_step is not None
                 ):
                     r_step = batch.entropy_params.rotation_step.detach()
-                    max_abs_r = int(torch.round(model.get_rotation_raw.detach() / r_step).abs().max().item())
+                    r_val_for_bound = (
+                        batch.coded_rotation.detach()
+                        if batch.coded_rotation is not None
+                        else model.get_rotation_raw.detach()
+                    )
+                    max_abs_r = int(torch.round(r_val_for_bound / r_step).abs().max().item())
                     batch.lower_bound_stats["rotation_max_abs_symbol"] = max_abs_r
                 warn_thresh = int(0.8 * max_limit)
                 if max_abs_f > warn_thresh or max_abs_s > warn_thresh or max_abs_r > warn_thresh:

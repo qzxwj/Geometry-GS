@@ -699,6 +699,7 @@ def run_smol_stage_training(
     cross_attn_mode = str(getattr(cli_args, "smol_cross_attn_mode", "qkv"))
     hier_feature_context = bool(getattr(cli_args, "smol_hier_feature_context", False))
     hier_detach_ref_feat = bool(getattr(cli_args, "smol_hier_detach_ref_feat", False))
+    hier_local_rot_frame = bool(getattr(cli_args, "smol_hier_local_rot_frame", False))
     topology_refresh_interval = int(getattr(cli_args, "smol_topology_refresh_interval", 500))
     rotation_canon_domain = str(getattr(cli_args, "smol_rotation_canon_domain", "o24"))
     use_explicit_rotation = bool(getattr(dataset, "smol_use_explicit_rotation", False))
@@ -847,6 +848,7 @@ def run_smol_stage_training(
                     cross_attn_mode=cross_attn_mode,
                     hier_feature_context=hier_feature_context,
                     hier_detach_ref_feat=hier_detach_ref_feat,
+                    hier_local_rot_frame=hier_local_rot_frame,
                 ),
                 feature_nll_start_step=feature_nll_start_step,
                 rotation_canon_domain=rotation_canon_domain,

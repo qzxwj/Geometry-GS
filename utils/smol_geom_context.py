@@ -559,6 +559,9 @@ class HierPositionGeometryCache:
     cross_k: int
     is_frozen: bool = False
     built_step: int = -1
+    _pca_q_loc: Optional[torch.Tensor] = None
+    _pca_coh_n: Optional[torch.Tensor] = None
+    _pca_coh_t: Optional[torch.Tensor] = None
 
     @property
     def num_pts(self) -> int:
@@ -579,6 +582,16 @@ class HierPositionGeometryCache:
     @property
     def voxel_step(self) -> float:
         return float(self.pos_cache.voxel_step)
+
+    @torch.no_grad()
+    def get_pca_local_frames(self) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Lazily compute and cache static per-point PCA local frames (q_loc, coh_n, coh_t) for all N points."""
+        if self._pca_q_loc is None or self._pca_coh_n is None or self._pca_coh_t is None:
+            q_loc, _, coh_n, coh_t = compute_pca_local_frames(self.pos_feats[:, 0:6])
+            self._pca_q_loc = q_loc
+            self._pca_coh_n = coh_n
+            self._pca_coh_t = coh_t
+        return self._pca_q_loc, self._pca_coh_n, self._pca_coh_t
 
 
 @torch.no_grad()
@@ -1093,6 +1106,501 @@ def compute_decoded_ellipsoid_features(
     return f_dec, e_sym6, s_max
 
 
+# ==============================================================================
+# Phase 4: Deterministic 3x3 Eigensolver, Local Reference Frames R_loc, and D2 RP
+# ==============================================================================
+
+
+def _canonicalize_unit_vec_sign_f64(v: torch.Tensor) -> torch.Tensor:
+    """Deterministically orient unit vectors [..., 3] so the dominant component is >= 0."""
+    ax = v[..., 0].abs()
+    ay = v[..., 1].abs()
+    az = v[..., 2].abs()
+    use_x = (ax >= ay) & (ax >= az)
+    use_y = (~use_x) & (ay >= az)
+    dom = torch.where(use_x, v[..., 0], torch.where(use_y, v[..., 1], v[..., 2]))
+    sgn = torch.where(dom < 0.0, -1.0, 1.0).unsqueeze(-1)
+    return v * sgn
+
+
+def _deterministic_orth_vec_f64(u: torch.Tensor) -> torch.Tensor:
+    """Return a deterministic unit vector orthogonal to unit vector u [..., 3] (float64)."""
+    ax = u[..., 0].abs()
+    ay = u[..., 1].abs()
+    az = u[..., 2].abs()
+    # Pick coordinate basis axis least aligned with u
+    use_x = (ax <= ay) & (ax <= az)
+    use_y = (~use_x) & (ay <= az)
+    bx = torch.where(use_x, torch.ones_like(ax), torch.zeros_like(ax))
+    by = torch.where(use_y, torch.ones_like(ay), torch.zeros_like(ay))
+    bz = torch.where((~use_x) & (~use_y), torch.ones_like(az), torch.zeros_like(az))
+    b = torch.stack((bx, by, bz), dim=-1)
+    w = torch.cross(u, b, dim=-1)
+    w = w / torch.linalg.norm(w, dim=-1, keepdim=True).clamp_min(1e-15)
+    return _canonicalize_unit_vec_sign_f64(w)
+
+
+def _nullvec_sym3x3_f64(
+    a00: torch.Tensor,
+    a11: torch.Tensor,
+    a22: torch.Tensor,
+    a01: torch.Tensor,
+    a02: torch.Tensor,
+    a12: torch.Tensor,
+    lam: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Compute unit eigenvector for eigenvalue `lam` via largest-norm row cross product of (M - lam*I)."""
+    k00 = a00 - lam
+    k11 = a11 - lam
+    k22 = a22 - lam
+    r0 = torch.stack((k00, a01, a02), dim=-1)
+    r1 = torch.stack((a01, k11, a12), dim=-1)
+    r2 = torch.stack((a02, a12, k22), dim=-1)
+    c0 = torch.cross(r1, r2, dim=-1)
+    c1 = torch.cross(r2, r0, dim=-1)
+    c2 = torch.cross(r0, r1, dim=-1)
+    n0 = (c0 * c0).sum(dim=-1)
+    n1 = (c1 * c1).sum(dim=-1)
+    n2 = (c2 * c2).sum(dim=-1)
+    pick0 = (n0 >= n1) & (n0 >= n2)
+    pick1 = (~pick0) & (n1 >= n2)
+    best_c = torch.where(pick0.unsqueeze(-1), c0, torch.where(pick1.unsqueeze(-1), c1, c2))
+    best_n = torch.where(pick0, n0, torch.where(pick1, n1, n2))
+    v = best_c / torch.sqrt(best_n.clamp_min(1e-30)).unsqueeze(-1)
+    return _canonicalize_unit_vec_sign_f64(v), best_n
+
+
+@torch.no_grad()
+def eigh_sym3x3_deterministic(mat: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Pure-float64 closed-form Cardano/cofactor 3x3 symmetric eigensolver (100% deterministic).
+
+    Avoids cuSOLVER/LAPACK batch-size nondeterminism completely.
+    Args:
+        mat: [M, 3, 3] symmetric matrices (float32 or float64).
+    Returns:
+        evals: [M, 3] float64 eigenvalues in descending order (lam0 >= lam1 >= lam2).
+        evecs: [M, 3, 3] float64 right-handed orthonormal eigenvectors (columns [v0, v1, v2], det=+1).
+    """
+    m_cnt = int(mat.shape[0])
+    dev = mat.device
+    if m_cnt == 0:
+        return (
+            torch.empty((0, 3), dtype=torch.float64, device=dev),
+            torch.empty((0, 3, 3), dtype=torch.float64, device=dev),
+        )
+    m64 = mat.detach().to(dtype=torch.float64)
+    a00 = m64[:, 0, 0]
+    a11 = m64[:, 1, 1]
+    a22 = m64[:, 2, 2]
+    a01 = 0.5 * (m64[:, 0, 1] + m64[:, 1, 0])
+    a02 = 0.5 * (m64[:, 0, 2] + m64[:, 2, 0])
+    a12 = 0.5 * (m64[:, 1, 2] + m64[:, 2, 1])
+
+    q = (a00 + a11 + a22) / 3.0
+    b00 = a00 - q
+    b11 = a11 - q
+    b22 = a22 - q
+    p2 = b00 * b00 + b11 * b11 + b22 * b22 + 2.0 * (a01 * a01 + a02 * a02 + a12 * a12)
+    p = torch.sqrt((p2 / 6.0).clamp_min(0.0))
+    iso_mask = p < 1e-12
+    inv_p = 1.0 / torch.where(iso_mask, torch.ones_like(p), p)
+
+    c00 = b00 * inv_p
+    c11 = b11 * inv_p
+    c22 = b22 * inv_p
+    c01 = a01 * inv_p
+    c02 = a02 * inv_p
+    c12 = a12 * inv_p
+    det_b = (
+        c00 * (c11 * c22 - c12 * c12)
+        - c01 * (c01 * c22 - c12 * c02)
+        + c02 * (c01 * c12 - c11 * c02)
+    )
+    r = (0.5 * det_b).clamp(-1.0, 1.0)
+    phi = torch.acos(r) / 3.0
+
+    lam0 = torch.where(iso_mask, q, q + 2.0 * p * torch.cos(phi))
+    lam2 = torch.where(iso_mask, q, q + 2.0 * p * torch.cos(phi + (2.0 * math.pi / 3.0)))
+    lam1 = 3.0 * q - lam0 - lam2
+    evals = torch.stack((lam0, lam1, lam2), dim=-1)
+
+    # Branch 1: lam0 better separated from lam1 -> compute v0 first, then v2
+    v0_a, n0_a = _nullvec_sym3x3_f64(a00, a11, a22, a01, a02, a12, lam0)
+    v0_a = torch.where((n0_a < 1e-24).unsqueeze(-1), torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64, device=dev), v0_a)
+    v2_a_raw, n2_a = _nullvec_sym3x3_f64(a00, a11, a22, a01, a02, a12, lam2)
+    v2_a_proj = v2_a_raw - (v2_a_raw * v0_a).sum(dim=-1, keepdim=True) * v0_a
+    v2_a_n2 = (v2_a_proj * v2_a_proj).sum(dim=-1)
+    v2_a_orth = _deterministic_orth_vec_f64(v0_a)
+    deg2_a = (lam1 - lam2 < 1e-9 * p.clamp_min(1.0)) | (n2_a < 1e-24) | (v2_a_n2 < 1e-18)
+    v2_a = torch.where(
+        deg2_a.unsqueeze(-1),
+        v2_a_orth,
+        _canonicalize_unit_vec_sign_f64(v2_a_proj / torch.sqrt(v2_a_n2.clamp_min(1e-30)).unsqueeze(-1)),
+    )
+
+    # Branch 2: lam2 better separated from lam1 (e.g. flat disk) -> compute v2 first, then v0
+    v2_b, n2_b = _nullvec_sym3x3_f64(a00, a11, a22, a01, a02, a12, lam2)
+    v2_b = torch.where((n2_b < 1e-24).unsqueeze(-1), torch.tensor([0.0, 0.0, 1.0], dtype=torch.float64, device=dev), v2_b)
+    v0_b_raw, n0_b = _nullvec_sym3x3_f64(a00, a11, a22, a01, a02, a12, lam0)
+    v0_b_proj = v0_b_raw - (v0_b_raw * v2_b).sum(dim=-1, keepdim=True) * v2_b
+    v0_b_n2 = (v0_b_proj * v0_b_proj).sum(dim=-1)
+    v0_b_orth = _deterministic_orth_vec_f64(v2_b)
+    deg0_b = (lam0 - lam1 < 1e-9 * p.clamp_min(1.0)) | (n0_b < 1e-24) | (v0_b_n2 < 1e-18)
+    v0_b = torch.where(
+        deg0_b.unsqueeze(-1),
+        v0_b_orth,
+        _canonicalize_unit_vec_sign_f64(v0_b_proj / torch.sqrt(v0_b_n2.clamp_min(1e-30)).unsqueeze(-1)),
+    )
+
+    prefer_a = (lam0 - lam1) >= (lam1 - lam2)
+    v0 = torch.where(prefer_a.unsqueeze(-1), v0_a, v0_b)
+    v2 = torch.where(prefer_a.unsqueeze(-1), v2_a, v2_b)
+    # Right-handed frame [v0, v1, v2] => v0 x v1 = v2 <=> v1 = v2 x v0
+    v1 = torch.cross(v2, v0, dim=-1)
+    v1 = v1 / torch.linalg.norm(v1, dim=-1, keepdim=True).clamp_min(1e-15)
+    evecs = torch.stack((v0, v1, v2), dim=-1)
+
+    # Branchless isotropic fallback (zero GPU-CPU synchronization)
+    eye = torch.eye(3, dtype=torch.float64, device=dev).unsqueeze(0).expand(m_cnt, -1, -1)
+    evecs = torch.where(iso_mask.view(-1, 1, 1), eye, evecs)
+    return evals, evecs
+
+
+@torch.no_grad()
+def rotmat_to_quat_deterministic(rot: torch.Tensor) -> torch.Tensor:
+    """Convert right-handed rotation matrices [M, 3, 3] to unit quaternions [M, 4] (w, x, y, z) in float64->float32."""
+    m_cnt = int(rot.shape[0])
+    dev = rot.device
+    if m_cnt == 0:
+        return torch.empty((0, 4), dtype=torch.float32, device=dev)
+    r = rot.detach().to(dtype=torch.float64)
+    tr = r[:, 0, 0] + r[:, 1, 1] + r[:, 2, 2]
+    # Branch 0: trace > 0
+    s0 = 2.0 * torch.sqrt((tr + 1.0).clamp_min(1e-15))
+    q0 = torch.stack(
+        (0.25 * s0, (r[:, 2, 1] - r[:, 1, 2]) / s0, (r[:, 0, 2] - r[:, 2, 0]) / s0, (r[:, 1, 0] - r[:, 0, 1]) / s0),
+        dim=-1,
+    )
+    # Branch 1: r00 largest
+    s1 = 2.0 * torch.sqrt((1.0 + r[:, 0, 0] - r[:, 1, 1] - r[:, 2, 2]).clamp_min(1e-15))
+    q1 = torch.stack(
+        ((r[:, 2, 1] - r[:, 1, 2]) / s1, 0.25 * s1, (r[:, 0, 1] + r[:, 1, 0]) / s1, (r[:, 0, 2] + r[:, 2, 0]) / s1),
+        dim=-1,
+    )
+    # Branch 2: r11 largest
+    s2 = 2.0 * torch.sqrt((1.0 + r[:, 1, 1] - r[:, 0, 0] - r[:, 2, 2]).clamp_min(1e-15))
+    q2 = torch.stack(
+        ((r[:, 0, 2] - r[:, 2, 0]) / s2, (r[:, 0, 1] + r[:, 1, 0]) / s2, 0.25 * s2, (r[:, 1, 2] + r[:, 2, 1]) / s2),
+        dim=-1,
+    )
+    # Branch 3: r22 largest
+    s3 = 2.0 * torch.sqrt((1.0 + r[:, 2, 2] - r[:, 0, 0] - r[:, 1, 1]).clamp_min(1e-15))
+    q3 = torch.stack(
+        ((r[:, 1, 0] - r[:, 0, 1]) / s3, (r[:, 0, 2] + r[:, 2, 0]) / s3, (r[:, 1, 2] + r[:, 2, 1]) / s3, 0.25 * s3),
+        dim=-1,
+    )
+    m0 = tr > 0.0
+    m1 = (~m0) & (r[:, 0, 0] >= r[:, 1, 1]) & (r[:, 0, 0] >= r[:, 2, 2])
+    m2 = (~m0) & (~m1) & (r[:, 1, 1] >= r[:, 2, 2])
+    q = torch.where(
+        m0.unsqueeze(-1),
+        q0,
+        torch.where(m1.unsqueeze(-1), q1, torch.where(m2.unsqueeze(-1), q2, q3)),
+    )
+    q = q / torch.linalg.norm(q, dim=-1, keepdim=True).clamp_min(1e-15)
+    sgn = torch.where(q[:, 0:1] < 0.0, -1.0, 1.0)
+    return (q * sgn).to(dtype=torch.float32)
+
+
+def _quat_mul(q1: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:
+    """Differentiable Hamilton product (w, x, y, z) of unit quaternions [..., 4]."""
+    w1, x1, y1, z1 = q1.unbind(dim=-1)
+    w2, x2, y2, z2 = q2.unbind(dim=-1)
+    return torch.stack(
+        (
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        ),
+        dim=-1,
+    )
+
+
+def _quat_conj(q: torch.Tensor) -> torch.Tensor:
+    """Conjugate (inverse for unit quaternion) (w, -x, -y, -z)."""
+    return torch.stack((q[..., 0], -q[..., 1], -q[..., 2], -q[..., 3]), dim=-1)
+
+
+def canonicalize_quat_d2_to_v_rp(q: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """Differentiable D2 4-fold ellipsoid sign-flip canonicalization: q [M, 4] -> v_rp [M, 3] in [-1, 1]^3.
+
+    Right-multiplying by D2 = {I, i, j, k} preserves Sigma = R diag(s^2) R^T without permuting scales,
+    and guarantees |w_best| >= 0.5 so v_rp = q_best[1:4] / q_best[0] is smooth and bounded in [-1, 1]^3.
+    """
+    m_cnt = int(q.shape[0])
+    if m_cnt == 0:
+        return torch.empty((0, 3), dtype=q.dtype, device=q.device)
+    w, x, y, z = q.unbind(dim=-1)
+    cands = torch.stack(
+        (
+            torch.stack((w, x, y, z), dim=-1),
+            torch.stack((-x, w, z, -y), dim=-1),
+            torch.stack((-y, -z, w, x), dim=-1),
+            torch.stack((-z, y, -x, w), dim=-1),
+        ),
+        dim=1,
+    )  # [M, 4, 4]
+    with torch.no_grad():
+        abs_w = cands[..., 0].abs()
+        best_idx = torch.argmax(abs_w, dim=-1)
+        ar = torch.arange(m_cnt, device=q.device)
+        best_w = cands[ar, best_idx, 0]
+        sgn = torch.where(best_w < 0.0, -1.0, 1.0).unsqueeze(-1)
+    ar = torch.arange(m_cnt, device=q.device)
+    q_best = cands[ar, best_idx] * sgn
+    return q_best[:, 1:4] / q_best[:, 0:1].clamp_min(float(eps))
+
+
+def global_v_rp_to_local_d2_v_rp(global_v_rp: torch.Tensor, q_loc: torch.Tensor) -> torch.Tensor:
+    """Differentiably transform global Classical RP v_rp [M, 3] into D2-canonical local residual delta_v_rp in [-1, 1]^3."""
+    if global_v_rp.shape[0] == 0:
+        return torch.empty((0, 3), dtype=global_v_rp.dtype, device=global_v_rp.device)
+    ones = torch.ones((global_v_rp.shape[0], 1), dtype=global_v_rp.dtype, device=global_v_rp.device)
+    raw_q = torch.cat((ones, global_v_rp), dim=-1)
+    q_glob = raw_q / torch.linalg.norm(raw_q, dim=-1, keepdim=True).clamp_min(1e-8)
+    q_rel = _quat_mul(_quat_conj(q_loc.detach().to(dtype=q_glob.dtype)), q_glob)
+    return canonicalize_quat_d2_to_v_rp(q_rel)
+
+
+def local_v_rp_to_global_d2_v_rp(local_delta_v_rp: torch.Tensor, q_loc: torch.Tensor) -> torch.Tensor:
+    """Differentiably reconstruct D2-canonical global Classical RP v_rp [M, 3] from local residual delta_v_rp."""
+    if local_delta_v_rp.shape[0] == 0:
+        return torch.empty((0, 3), dtype=local_delta_v_rp.dtype, device=local_delta_v_rp.device)
+    ones = torch.ones((local_delta_v_rp.shape[0], 1), dtype=local_delta_v_rp.dtype, device=local_delta_v_rp.device)
+    raw_q = torch.cat((ones, local_delta_v_rp), dim=-1)
+    q_rel = raw_q / torch.linalg.norm(raw_q, dim=-1, keepdim=True).clamp_min(1e-8)
+    q_glob = _quat_mul(q_loc.detach().to(dtype=q_rel.dtype), q_rel)
+    return canonicalize_quat_d2_to_v_rp(q_glob)
+
+
+@torch.no_grad()
+def compute_pca_local_frames(
+    pos_c6: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build deterministic PCA local frames R_loc = [v_max, v_mid, v_min] from 6D scatter C_i.
+
+    Returns:
+        q_loc: [M, 4] float32 unit quaternion
+        r_loc: [M, 3, 3] float64 right-handed rotation matrix
+        coh_n: [M, 1] float32 planarity / normal coherence in [0, 1]
+        coh_t: [M, 1] float32 linearity / tangent coherence in [0, 1]
+    """
+    m_cnt = int(pos_c6.shape[0])
+    dev = pos_c6.device
+    if m_cnt == 0:
+        return (
+            torch.empty((0, 4), dtype=torch.float32, device=dev),
+            torch.empty((0, 3, 3), dtype=torch.float64, device=dev),
+            torch.empty((0, 1), dtype=torch.float32, device=dev),
+            torch.empty((0, 1), dtype=torch.float32, device=dev),
+        )
+    c6 = pos_c6.detach().to(dtype=torch.float64)
+    c_mat = torch.empty((m_cnt, 3, 3), dtype=torch.float64, device=dev)
+    c_mat[:, 0, 0] = c6[:, 0]
+    c_mat[:, 1, 1] = c6[:, 1]
+    c_mat[:, 2, 2] = c6[:, 2]
+    c_mat[:, 0, 1] = c_mat[:, 1, 0] = c6[:, 3]
+    c_mat[:, 0, 2] = c_mat[:, 2, 0] = c6[:, 4]
+    c_mat[:, 1, 2] = c_mat[:, 2, 1] = c6[:, 5]
+    evals, r_loc = eigh_sym3x3_deterministic(c_mat)
+    q_loc = rotmat_to_quat_deterministic(r_loc)
+    tr = (evals[:, 0] + evals[:, 1] + evals[:, 2]).clamp_min(1e-12)
+    coh_n = (1.0 - 3.0 * evals[:, 2] / tr).clamp(0.0, 1.0).to(dtype=torch.float32).unsqueeze(-1)
+    coh_t = ((evals[:, 0] - evals[:, 1]) / tr).clamp(0.0, 1.0).to(dtype=torch.float32).unsqueeze(-1)
+    return q_loc, r_loc, coh_n, coh_t
+
+
+@torch.no_grad()
+def precompute_ref_nematic_tensors(
+    ref_log_s: torch.Tensor,
+    ref_v_rp: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Precompute compact 6D polarity-invariant rank-1 normal & major-tangent outer products [R, 6] (float64).
+
+    Layout of each 6D symmetric tensor: [xx, yy, zz, xy, xz, yz].
+    """
+    r_cnt = int(ref_log_s.shape[0])
+    dev = ref_log_s.device
+    if r_cnt == 0:
+        return (
+            torch.empty((0, 6), dtype=torch.float64, device=dev),
+            torch.empty((0, 6), dtype=torch.float64, device=dev),
+        )
+    rot = v_rp_to_rotation_matrix(ref_v_rp.detach().float()).to(dtype=torch.float64)
+    s_idx = torch.argsort(ref_log_s.detach().float(), dim=-1, descending=True, stable=True)
+    ar = torch.arange(r_cnt, device=dev)
+    e_max = rot[ar, :, s_idx[:, 0]]  # [R, 3]
+    e_min = rot[ar, :, s_idx[:, 2]]  # [R, 3]
+    nx, ny, nz = e_min[:, 0], e_min[:, 1], e_min[:, 2]
+    tx, ty, tz = e_max[:, 0], e_max[:, 1], e_max[:, 2]
+    e_n6 = torch.stack((nx * nx, ny * ny, nz * nz, nx * ny, nx * nz, ny * nz), dim=-1)
+    e_t6 = torch.stack((tx * tx, ty * ty, tz * tz, tx * ty, tx * tz, ty * tz), dim=-1)
+    return e_n6, e_t6
+
+
+@torch.no_grad()
+def compute_nbr_local_frames(
+    e_n_ref: torch.Tensor,  # [R, 6] float64 compact symmetric [xx, yy, zz, xy, xz, yz]
+    e_t_ref: torch.Tensor,  # [R, 6] float64 compact symmetric [xx, yy, zz, xy, xz, yz]
+    nbr_idx: torch.Tensor,  # [B, K] int64
+    alpha_det: torch.Tensor,  # [B, K] float32
+    fallback_pos_c6: Optional[torch.Tensor] = None,  # [B, 6] float32 (used only if fallback_pca_q_loc is None)
+    fallback_pca_q_loc: Optional[torch.Tensor] = None,  # [B, 4] float32 cached static PCA frame
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build deterministic nematic neighbor local frame R_loc = [t0, t1, n] for batch [B].
+
+    Uses zero-sync pure-float64 top-1 Cardano eigensolver for normal nematic tensor M_n,
+    followed by an exact 2x2 closed-form eigensolver for the tangent-plane projected tensor M_t
+    (mathematically identical to full 3x3 eigendecomposition, ~18x faster, 100% chunk-invariant).
+    Returns (q_loc [B, 4] f32, coh_n [B, 1] f32, coh_t [B, 1] f32).
+    """
+    b_cnt = int(nbr_idx.shape[0])
+    dev = nbr_idx.device
+    if b_cnt == 0:
+        return (
+            torch.empty((0, 4), dtype=torch.float32, device=dev),
+            torch.empty((0, 1), dtype=torch.float32, device=dev),
+            torch.empty((0, 1), dtype=torch.float32, device=dev),
+        )
+    # Elementwise K-reduction guarantees exact bit-for-bit chunk invariance (unlike cuBLAS bmm)
+    w = alpha_det.detach().to(dtype=torch.float64).unsqueeze(-1)  # [B, K, 1]
+    mn = (w * e_n_ref[nbr_idx]).sum(dim=1)  # [B, 6] float64, trace = 1
+    mt = (w * e_t_ref[nbr_idx]).sum(dim=1)  # [B, 6] float64
+
+    # 1. Exact top-1 eigenvalue & eigenvector of 3x3 symmetric normal nematic tensor M_n
+    a00, a11, a22, a01, a02, a12 = mn.unbind(dim=-1)
+    q = (a00 + a11 + a22) / 3.0
+    b00 = a00 - q
+    b11 = a11 - q
+    b22 = a22 - q
+    p2 = b00 * b00 + b11 * b11 + b22 * b22 + 2.0 * (a01 * a01 + a02 * a02 + a12 * a12)
+    p = torch.sqrt((p2 / 6.0).clamp_min(0.0))
+    iso_mask = p < 1e-12
+    inv_p = 1.0 / torch.where(iso_mask, torch.ones_like(p), p)
+    c00 = b00 * inv_p
+    c11 = b11 * inv_p
+    c22 = b22 * inv_p
+    c01 = a01 * inv_p
+    c02 = a02 * inv_p
+    c12 = a12 * inv_p
+    det_b = (
+        c00 * (c11 * c22 - c12 * c12)
+        - c01 * (c01 * c22 - c12 * c02)
+        + c02 * (c01 * c12 - c11 * c02)
+    )
+    phi = torch.acos((0.5 * det_b).clamp(-1.0, 1.0)) / 3.0
+    lam0 = torch.where(iso_mask, q, q + 2.0 * p * torch.cos(phi))
+    lam2 = torch.where(iso_mask, q, q + 2.0 * p * torch.cos(phi + (2.0 * math.pi / 3.0)))
+    lam1 = 3.0 * q - lam0 - lam2
+
+    n_vec, n_norm2 = _nullvec_sym3x3_f64(a00, a11, a22, a01, a02, a12, lam0)
+    fallback_e0 = torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64, device=dev)
+    n_vec = torch.where((iso_mask | (n_norm2 < 1e-24)).unsqueeze(-1), fallback_e0, n_vec)
+    coh_n = lam0.clamp(0.0, 1.0).to(dtype=torch.float32).unsqueeze(-1)
+
+    # 2. Exact 2x2 closed-form eigensolver for M_t projected onto the 2D tangent plane perp to n_vec
+    u1 = _deterministic_orth_vec_f64(n_vec)  # [B, 3] unit vector perp to n_vec
+    u2 = torch.cross(n_vec, u1, dim=-1)      # [B, 3] unit vector completing orthonormal tangent basis
+    t00, t11, t22, t01, t02, t12 = mt.unbind(dim=-1)
+    u1x, u1y, u1z = u1.unbind(dim=-1)
+    u2x, u2y, u2z = u2.unbind(dim=-1)
+    mu1x = t00 * u1x + t01 * u1y + t02 * u1z
+    mu1y = t01 * u1x + t11 * u1y + t12 * u1z
+    mu1z = t02 * u1x + t12 * u1y + t22 * u1z
+    mu2x = t00 * u2x + t01 * u2y + t02 * u2z
+    mu2y = t01 * u2x + t11 * u2y + t12 * u2z
+    mu2z = t02 * u2x + t12 * u2y + t22 * u2z
+
+    m11 = u1x * mu1x + u1y * mu1y + u1z * mu1z
+    m12 = u1x * mu2x + u1y * mu2y + u1z * mu2z
+    m22 = u2x * mu2x + u2y * mu2y + u2z * mu2z
+
+    half_diff = 0.5 * (m11 - m22)
+    rad = torch.sqrt((half_diff * half_diff + m12 * m12).clamp_min(0.0))
+    lam_t0 = 0.5 * (m11 + m22) + rad
+    use_a = half_diff >= 0.0
+    g1 = torch.where(use_a, half_diff + rad, m12)
+    g2 = torch.where(use_a, m12, rad - half_diff)
+    gn = torch.sqrt((g1 * g1 + g2 * g2).clamp_min(1e-30))
+    deg_t = (2.0 * rad) < 1e-7
+    c_th = torch.where(deg_t, torch.ones_like(g1), g1 / gn)
+    s_th = torch.where(deg_t, torch.zeros_like(g2), g2 / gn)
+    t0_raw = c_th.unsqueeze(-1) * u1 + s_th.unsqueeze(-1) * u2
+    t0_norm = torch.linalg.norm(t0_raw, dim=-1, keepdim=True).clamp_min(1e-15)
+    t0 = torch.where(deg_t.unsqueeze(-1), u1, _canonicalize_unit_vec_sign_f64(t0_raw / t0_norm))
+
+    # Right-handed [t0, t1, n_vec] => t0 x t1 = n_vec <=> t1 = n_vec x t0
+    t1 = torch.cross(n_vec, t0, dim=-1)
+    t1 = t1 / torch.linalg.norm(t1, dim=-1, keepdim=True).clamp_min(1e-15)
+    r_loc = torch.stack((t0, t1, n_vec), dim=-1)  # [B, 3, 3] float64
+    coh_t = lam_t0.clamp(0.0, 1.0).to(dtype=torch.float32).unsqueeze(-1)
+
+    q_loc = rotmat_to_quat_deterministic(r_loc)
+    deg_n = (lam0 - lam1) < 1e-6
+    if fallback_pca_q_loc is not None:
+        q_loc = torch.where(deg_n.unsqueeze(-1), fallback_pca_q_loc, q_loc)
+    elif fallback_pos_c6 is not None:
+        q_pca, _, _, _ = compute_pca_local_frames(fallback_pos_c6)
+        q_loc = torch.where(deg_n.unsqueeze(-1), q_pca, q_loc)
+    return q_loc, coh_n, coh_t
+
+
+@torch.no_grad()
+def compute_scale_anisotropy_features(log_s: torch.Tensor) -> torch.Tensor:
+    """Compute bounded 2D scale anisotropy [tanh(s0 - s1), tanh(s1 - s2)] in [0, 1)^2 from detached log_s [M, 3]."""
+    if log_s.shape[0] == 0:
+        return torch.empty((0, 2), dtype=torch.float32, device=log_s.device)
+    s_sorted = torch.sort(log_s.detach().float(), dim=-1, descending=True).values
+    d01 = torch.tanh((s_sorted[:, 0:1] - s_sorted[:, 1:2]).clamp_min(0.0))
+    d12 = torch.tanh((s_sorted[:, 1:2] - s_sorted[:, 2:3]).clamp_min(0.0))
+    return torch.cat((d01, d12), dim=-1)
+
+
+class SmolLocalRotPredictor(nn.Module):
+    """Lightweight scale- & coherence-conditioned local rotation predictor: (d+4) -> LN -> 24 -> ReLU -> 9.
+
+    Zero-initialized output head predicts:
+      - delta_mu_r [M, 3]: residual mean around 0 in local D2 RP space
+      - raw_std_r  [M, 3]: per-axis standard deviation logits
+      - raw_q_r    [M, 3]: per-axis anisotropic quantization step logits (Q_x, Q_y, Q_z)
+    """
+
+    def __init__(self, hidden_dim: int = DEFAULT_POS_HIDDEN_DIM, mid_dim: int = 24) -> None:
+        super().__init__()
+        self.in_dim = int(hidden_dim) + 4
+        self.mid_dim = int(mid_dim)
+        self.out_dim = 9
+        self.norm = nn.LayerNorm(self.in_dim)
+        self.fc1 = nn.Linear(self.in_dim, self.mid_dim)
+        self.fc2 = nn.Linear(self.mid_dim, self.out_dim)
+        nn.init.zeros_(self.fc2.weight)
+        nn.init.zeros_(self.fc2.bias)
+
+    def ordered_tensors(self, prefix: str) -> list:
+        return [
+            (f"{prefix}.norm.weight", self.norm.weight),
+            (f"{prefix}.norm.bias", self.norm.bias),
+            (f"{prefix}.fc1.weight", self.fc1.weight),
+            (f"{prefix}.fc1.bias", self.fc1.bias),
+            (f"{prefix}.fc2.weight", self.fc2.weight),
+            (f"{prefix}.fc2.bias", self.fc2.bias),
+        ]
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(F.relu(self.fc1(self.norm(x))))
+
+
 class SmolDecodedShapeEncoder(nn.Module):
     """Shared lower-layer decoded ellipsoid encoder: [R, 9] -> 9 -> 2d -> d -> LayerNorm(d)."""
 
@@ -1134,6 +1642,7 @@ class SmolCrossLayerGeomBlock(nn.Module):
         feat_dim: int = 8,
         enable_feature_context: bool = False,
         detach_ref_feat: bool = False,
+        enable_local_rot_frame: bool = False,
     ) -> None:
         super().__init__()
         if attn_mode not in SUPPORTED_CROSS_ATTN_MODES:
@@ -1145,6 +1654,7 @@ class SmolCrossLayerGeomBlock(nn.Module):
         self.feat_dim = int(feat_dim)
         self.enable_feature_context = bool(enable_feature_context)
         self.detach_ref_feat = bool(detach_ref_feat)
+        self.enable_local_rot_frame = bool(enable_local_rot_frame) and (self.rotation_dim > 0)
 
         init_raw_tau = math.log(math.expm1(1.0))
         if self.attn_mode == "qkv":
@@ -1169,7 +1679,10 @@ class SmolCrossLayerGeomBlock(nn.Module):
         self.c_norm = nn.LayerNorm(self.hidden_dim)
         self.mlp_head = SmolLocalGeomPredictorMLP0(
             hidden_dim=self.hidden_dim,
-            rotation_dim=self.rotation_dim,
+            rotation_dim=(0 if self.enable_local_rot_frame else self.rotation_dim),
+        )
+        self.rot_head: Optional[SmolLocalRotPredictor] = (
+            SmolLocalRotPredictor(hidden_dim=self.hidden_dim) if self.enable_local_rot_frame else None
         )
 
         if self.enable_feature_context:
@@ -1256,6 +1769,9 @@ class SmolCrossLayerGeomBlock(nn.Module):
                     (f"{prefix}.feat_fc2.bias", self.feat_fc2.bias),
                 ]
             )
+        if self.enable_local_rot_frame:
+            assert self.rot_head is not None
+            out.extend(self.rot_head.ordered_tensors(f"{prefix}.rot_head"))
         return out
 
     def forward_chunk(
@@ -1282,8 +1798,9 @@ class SmolCrossLayerGeomBlock(nn.Module):
         Optional[torch.Tensor],
         Optional[torch.Tensor],
         Optional[torch.Tensor],
+        torch.Tensor,
     ]:
-        """Run one chunk of cross-layer attention -> returns (mlp_out, s_ref, alpha, feat_out, f_ref, alpha_f)."""
+        """Run one chunk of cross-layer attention -> returns (mlp_out, s_ref, alpha, feat_out, f_ref, alpha_f, c_i)."""
         e_nbr = e_sym6_det_all[nbr_idx]  # [B, k, 6]
         s_max_nbr = s_max_det_all[nbr_idx]  # [B, k]
 
@@ -1388,4 +1905,4 @@ class SmolCrossLayerGeomBlock(nn.Module):
             feat_in = self.feat_norm(torch.cat((c_i, f_ref, v_disp), dim=-1))
             feat_out = self.feat_fc2(F.relu(self.feat_fc1(feat_in)))
 
-        return mlp_out, s_ref, alpha, feat_out, f_ref, alpha_f
+        return mlp_out, s_ref, alpha, feat_out, f_ref, alpha_f, c_i

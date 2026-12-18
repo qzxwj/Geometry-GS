@@ -428,6 +428,11 @@ def evaluate_ckpt_nozip(
     ctx_ms = (time.perf_counter() - t0) * 1000.0
 
     # 4. NLL diagnostic + real arithmetic coding of features, scales, & optional rotations in memory
+    coded_rotation = (
+        hier_enc_res.get("coded_rotation")
+        if (hier_enc_res is not None and hier_enc_res.get("coded_rotation") is not None)
+        else quantized_rotation
+    )
     nll = compute_gaussian_nll_rate_loss(
         feature_values=quantized_feature,
         scaling_values=quantized_log_scaling,
@@ -435,7 +440,7 @@ def evaluate_ckpt_nozip(
         p_min=1e-6,
         include_eq7_diagnostic=True,
         compute_stats=True,
-        rotation_values=quantized_rotation,
+        rotation_values=coded_rotation,
     )
     _sync_cuda(device)
     t0 = time.perf_counter()
@@ -481,6 +486,12 @@ def evaluate_ckpt_nozip(
             assert rotation_symbols is not None and hier_dec_res["rotation_symbols"] is not None
             if not bool(torch.equal(hier_dec_res["rotation_symbols"], rotation_symbols)):
                 raise RuntimeError("HierQKV rotation causal decode roundtrip mismatch!")
+            if coded_rotation is not None and hier_dec_res.get("coded_rotation") is not None:
+                if not bool(torch.equal(hier_dec_res["coded_rotation"], coded_rotation)):
+                    raise RuntimeError("HierQKV coded_rotation dequantization mismatch!")
+            if quantized_rotation is not None and hier_dec_res.get("quantized_rotation") is not None:
+                if not bool(torch.equal(hier_dec_res["quantized_rotation"], quantized_rotation)):
+                    raise RuntimeError("HierQKV global quantized_rotation reconstruction mismatch!")
             quantized_rotation = hier_dec_res["quantized_rotation"]
         if hier_dec_res.get("feature_symbols") is not None:
             dec_feat_syms = hier_dec_res["feature_symbols"]
@@ -685,22 +696,26 @@ def evaluate_ckpt_nozip(
                 entropy_diag[f"{prefix}_gmm_mu_sep_mean"] = float((m1 - m2).abs().mean().item())
     if use_explicit_rotation and quantized_rotation is not None and ep.rotation_step is not None and ep.rotation_std is not None:
         r_step = ep.rotation_step.reshape(-1)
-        r_raw_std = float(quantized_rotation.std(dim=0).mean().item())
+        r_coded_for_diag = coded_rotation if coded_rotation is not None else quantized_rotation
+        r_raw_std = float(r_coded_for_diag.std(dim=0).mean().item())
         r_cond_std = float(ep.rotation_std.mean().item())
-        entropy_diag.update(
-            {
-                "q_base_rotation": float(ser_ctx.mlp_h.config.q_base_rotation),
-                "r_step_mean": float(r_step.mean().item()),
-                "r_step_p10": float(r_step.quantile(0.1).item()),
-                "r_step_p50": float(r_step.quantile(0.5).item()),
-                "r_step_p90": float(r_step.quantile(0.9).item()),
-                "r_cond_std_mean": r_cond_std,
-                "r_raw_std_mean": r_raw_std,
-                "r_cond_raw_ratio": float(r_cond_std / max(1e-9, r_raw_std)),
-                "rotation_nll_bps": float(nll["bits_r"].sum().item() / max(1, num_pts)),
-                "rotation_bitexact_roundtrip": True,
-            }
-        )
+        r_diag_update: Dict[str, Any] = {
+            "q_base_rotation": float(ser_ctx.mlp_h.config.q_base_rotation),
+            "r_step_mean": float(r_step.mean().item()),
+            "r_step_p10": float(r_step.quantile(0.1).item()),
+            "r_step_p50": float(r_step.quantile(0.5).item()),
+            "r_step_p90": float(r_step.quantile(0.9).item()),
+            "r_cond_std_mean": r_cond_std,
+            "r_raw_std_mean": r_raw_std,
+            "r_cond_raw_ratio": float(r_cond_std / max(1e-9, r_raw_std)),
+            "rotation_nll_bps": float(nll["bits_r"].sum().item() / max(1, num_pts)),
+            "rotation_bitexact_roundtrip": True,
+        }
+        if ep.rotation_step.ndim == 2 and ep.rotation_step.shape[1] == 3:
+            r_diag_update["r_step_axis_means"] = [float(x) for x in ep.rotation_step.mean(dim=0).tolist()]
+            r_diag_update["r_cond_std_axis_means"] = [float(x) for x in ep.rotation_std.mean(dim=0).tolist()]
+            r_diag_update["r_coded_std_axis_means"] = [float(x) for x in r_coded_for_diag.std(dim=0).tolist()]
+        entropy_diag.update(r_diag_update)
     if ser_ctx.context_mode == "local_pos_geom":
         from utils.smol_geom_context import build_position_geometry_cache
 
