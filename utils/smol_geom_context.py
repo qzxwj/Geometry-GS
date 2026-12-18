@@ -1115,6 +1115,14 @@ class SmolCrossLayerGeomBlock(nn.Module):
 
     Supports `attn_mode='qkv'` (learned Q-K-V with bounded distance prior) and
     `attn_mode='fixed_dist'` (ablation baseline using fixed bounded weights ~ 1 / (1 + d_ij / bar_d_i)).
+
+    When `enable_feature_context=True` (Phase 3, Option 1B + G1):
+      - Reuses the exact geometric key `k_ij` and distance bias `log_one_plus_d` with an independent
+        appearance query projection `w_q_f` and distance decay `tau_f` to compute `alpha_f`.
+      - Aggregates lower-layer decoded features via first-order anchor `f_ref = sum_j alpha_f_ij f_j`
+        and detached second-order dispersion `v_disp = log1p(sqrt(sum_j alpha_f_det (f_j_det - f_ref_det)^2 + eps))`.
+      - Feeds `[c_i, f_ref, v_disp]` through `LayerNorm -> 2-layer MLP (zero-init output)` to predict
+        residual `(delta_mu_f, delta_raw_std_f, delta_raw_q_f)`.
     """
 
     def __init__(
@@ -1123,6 +1131,9 @@ class SmolCrossLayerGeomBlock(nn.Module):
         pair_dim: int = DEFAULT_PAIR_GEOM_DIM,
         rotation_dim: int = 3,
         attn_mode: str = "qkv",
+        feat_dim: int = 8,
+        enable_feature_context: bool = False,
+        detach_ref_feat: bool = False,
     ) -> None:
         super().__init__()
         if attn_mode not in SUPPORTED_CROSS_ATTN_MODES:
@@ -1131,7 +1142,11 @@ class SmolCrossLayerGeomBlock(nn.Module):
         self.pair_dim = int(pair_dim)
         self.rotation_dim = int(rotation_dim)
         self.attn_mode = str(attn_mode)
+        self.feat_dim = int(feat_dim)
+        self.enable_feature_context = bool(enable_feature_context)
+        self.detach_ref_feat = bool(detach_ref_feat)
 
+        init_raw_tau = math.log(math.expm1(1.0))
         if self.attn_mode == "qkv":
             self.w_q = nn.Linear(self.hidden_dim, self.hidden_dim)
             self.w_k = nn.Linear(self.hidden_dim, self.hidden_dim)
@@ -1139,7 +1154,6 @@ class SmolCrossLayerGeomBlock(nn.Module):
             self.mlp_k_g_fc2 = nn.Linear(self.hidden_dim, self.hidden_dim)
             self.k_norm = nn.LayerNorm(self.hidden_dim)
             # softplus(raw_tau) initialized to 1.0 -> raw_tau = log(exp(1.0) - 1.0)
-            init_raw_tau = math.log(math.expm1(1.0))
             self.raw_tau = nn.Parameter(torch.tensor([init_raw_tau], dtype=torch.float32))
         else:
             self.w_q = None
@@ -1157,6 +1171,32 @@ class SmolCrossLayerGeomBlock(nn.Module):
             hidden_dim=self.hidden_dim,
             rotation_dim=self.rotation_dim,
         )
+
+        if self.enable_feature_context:
+            if self.feat_dim < 1:
+                raise ValueError(f"feat_dim must be >= 1 when enable_feature_context=True, got {self.feat_dim}.")
+            if self.attn_mode == "qkv":
+                self.w_q_f: Optional[nn.Linear] = nn.Linear(self.hidden_dim, self.hidden_dim)
+                self.raw_tau_f: Optional[nn.Parameter] = nn.Parameter(
+                    torch.tensor([init_raw_tau], dtype=torch.float32)
+                )
+            else:
+                self.w_q_f = None
+                self.raw_tau_f = None
+            feat_in_dim = self.hidden_dim + 2 * self.feat_dim
+            feat_mid_dim = 2 * self.hidden_dim
+            feat_out_dim = 2 * self.feat_dim + 1
+            self.feat_norm: Optional[nn.LayerNorm] = nn.LayerNorm(feat_in_dim)
+            self.feat_fc1: Optional[nn.Linear] = nn.Linear(feat_in_dim, feat_mid_dim)
+            self.feat_fc2: Optional[nn.Linear] = nn.Linear(feat_mid_dim, feat_out_dim)
+            nn.init.zeros_(self.feat_fc2.weight)
+            nn.init.zeros_(self.feat_fc2.bias)
+        else:
+            self.w_q_f = None
+            self.raw_tau_f = None
+            self.feat_norm = None
+            self.feat_fc1 = None
+            self.feat_fc2 = None
 
     def ordered_tensors(self, prefix: str) -> list:
         out = []
@@ -1195,6 +1235,27 @@ class SmolCrossLayerGeomBlock(nn.Module):
                 (f"{prefix}.mlp_head.fc2.bias", self.mlp_head.fc2.bias),
             ]
         )
+        if self.enable_feature_context:
+            if self.attn_mode == "qkv":
+                assert self.w_q_f is not None and self.raw_tau_f is not None
+                out.extend(
+                    [
+                        (f"{prefix}.w_q_f.weight", self.w_q_f.weight),
+                        (f"{prefix}.w_q_f.bias", self.w_q_f.bias),
+                        (f"{prefix}.raw_tau_f", self.raw_tau_f),
+                    ]
+                )
+            assert self.feat_norm is not None and self.feat_fc1 is not None and self.feat_fc2 is not None
+            out.extend(
+                [
+                    (f"{prefix}.feat_norm.weight", self.feat_norm.weight),
+                    (f"{prefix}.feat_norm.bias", self.feat_norm.bias),
+                    (f"{prefix}.feat_fc1.weight", self.feat_fc1.weight),
+                    (f"{prefix}.feat_fc1.bias", self.feat_fc1.bias),
+                    (f"{prefix}.feat_fc2.weight", self.feat_fc2.weight),
+                    (f"{prefix}.feat_fc2.bias", self.feat_fc2.bias),
+                ]
+            )
         return out
 
     def forward_chunk(
@@ -1213,8 +1274,16 @@ class SmolCrossLayerGeomBlock(nn.Module):
         e_sym6_det_all: torch.Tensor,  # [R, 6] detached E_tilde upper tri
         s_max_det_all: torch.Tensor,  # [R] detached max(log_s)
         ref_log_s_all: torch.Tensor,  # [R, 3] grad-enabled lower-layer log_s for Scale Reference
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run one chunk of cross-layer attention -> returns (mlp_out [B, 7|14], s_ref [B, 3], alpha [B, k])."""
+        ref_feat_all: Optional[torch.Tensor] = None,  # [R, C] lower-layer quantized feature (Phase 3)
+    ) -> Tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+    ]:
+        """Run one chunk of cross-layer attention -> returns (mlp_out, s_ref, alpha, feat_out, f_ref, alpha_f)."""
         e_nbr = e_sym6_det_all[nbr_idx]  # [B, k, 6]
         s_max_nbr = s_max_det_all[nbr_idx]  # [B, k]
 
@@ -1261,6 +1330,7 @@ class SmolCrossLayerGeomBlock(nn.Module):
             dim=-1,
         )  # [B, k, 6]
 
+        k_ij: Optional[torch.Tensor] = None
         if self.attn_mode == "qkv":
             assert self.w_q is not None and self.mlp_k_g_fc1 is not None and self.mlp_k_g_fc2 is not None
             assert self.k_norm is not None and self.raw_tau is not None and k_node_all is not None
@@ -1285,4 +1355,37 @@ class SmolCrossLayerGeomBlock(nn.Module):
 
         # Option S1: Shared-weight Scale Reference
         s_ref = (alpha.unsqueeze(-1) * ref_log_s_all[nbr_idx]).sum(dim=1)  # [B, 3]
-        return mlp_out, s_ref, alpha
+
+        feat_out: Optional[torch.Tensor] = None
+        f_ref: Optional[torch.Tensor] = None
+        alpha_f: Optional[torch.Tensor] = None
+        if self.enable_feature_context:
+            if ref_feat_all is None:
+                raise ValueError("ref_feat_all must be provided when enable_feature_context=True.")
+            if self.attn_mode == "qkv":
+                assert self.w_q_f is not None and self.raw_tau_f is not None and k_ij is not None
+                q_f = self.w_q_f(h_pos_q)  # [B, d]
+                tau_f = F.softplus(self.raw_tau_f)  # [1] > 0
+                logits_f = (
+                    (q_f.unsqueeze(1) * k_ij).sum(dim=-1) / math.sqrt(float(self.hidden_dim))
+                    - tau_f * log_one_plus_d
+                )
+                alpha_f = torch.softmax(logits_f, dim=-1)  # [B, k]
+            else:
+                alpha_f = alpha
+
+            ref_f_src = ref_feat_all.detach() if self.detach_ref_feat else ref_feat_all
+            f_ref = (alpha_f.unsqueeze(-1) * ref_f_src[nbr_idx]).sum(dim=1)  # [B, C]
+
+            # Strictly detached local appearance dispersion: log1p(sqrt(Var_alpha(f_j) + eps))
+            alpha_f_det = alpha_f.detach().unsqueeze(-1)  # [B, k, 1]
+            nbr_f_det = ref_feat_all.detach()[nbr_idx]  # [B, k, C]
+            f_ref_det = (alpha_f_det * nbr_f_det).sum(dim=1, keepdim=True)  # [B, 1, C]
+            var_f = (alpha_f_det * (nbr_f_det - f_ref_det).square()).sum(dim=1)  # [B, C]
+            v_disp = torch.log1p(torch.sqrt(var_f + 1e-6))  # [B, C]
+
+            assert self.feat_norm is not None and self.feat_fc1 is not None and self.feat_fc2 is not None
+            feat_in = self.feat_norm(torch.cat((c_i, f_ref, v_disp), dim=-1))
+            feat_out = self.feat_fc2(F.relu(self.feat_fc1(feat_in)))
+
+        return mlp_out, s_ref, alpha, feat_out, f_ref, alpha_f

@@ -977,10 +977,13 @@ class SmolGaussianModel(nn.Module):
         xyz: Optional[torch.Tensor] = None,
         raw_scaling: Optional[torch.Tensor] = None,
         raw_rotation: Optional[torch.Tensor] = None,
+        raw_feature: Optional[torch.Tensor] = None,
         **kwargs: Any,
     ) -> Tuple[
         EntropyParameters,
         torch.Tensor,
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
         Optional[torch.Tensor],
         Optional[torch.Tensor],
         Optional[torch.Tensor],
@@ -998,6 +1001,7 @@ class SmolGaussianModel(nn.Module):
             if raw_rotation is None
             else raw_rotation
         )
+        target_f = self.get_feature if raw_feature is None else raw_feature
         if "aabb" not in kwargs and self.aabb is not None:
             kwargs["aabb"] = self.aabb
         if (
@@ -1011,6 +1015,7 @@ class SmolGaussianModel(nn.Module):
             xyz=target_xyz,
             raw_scaling=target_s,
             raw_rotation=target_r,
+            raw_feature=target_f,
             **kwargs,
         )
 

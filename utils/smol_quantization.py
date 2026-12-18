@@ -993,10 +993,13 @@ def prepare_compression_batch(
             out_scaling_symbols,
             quantized_rotation,
             out_rotation_symbols,
+            quantized_feature,
+            out_feature_symbols,
         ) = model.predict_hier_causal(
             xyz=(None if override_xyz is None else override_xyz),
             raw_scaling=model.get_scaling_controller_raw,
             raw_rotation=raw_rot_in,
+            raw_feature=model.get_feature,
             mode=entropy_mode,
             generator=generator,
             chunk_size=chunk_size,
@@ -1004,18 +1007,7 @@ def prepare_compression_batch(
             check_symbol_bounds=check_symbol_bounds,
             return_stats=return_stats,
         )
-        if norm_mode == "train":
-            quantized_feature = training_quantization(
-                model.get_feature, entropy_params.feature_step, generator=generator
-            )
-            out_feature_symbols = None
-        else:
-            quantized_feature, out_feature_symbols = hard_quantization(
-                raw=model.get_feature,
-                step=entropy_params.feature_step,
-                max_abs_symbol=max_abs_symbol,
-                check_bounds=check_symbol_bounds,
-            )
+        assert quantized_feature is not None
     else:
         entropy_params = model.predict_entropy_parameters(
             xyz=xyz,

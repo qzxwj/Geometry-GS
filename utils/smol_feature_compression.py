@@ -200,6 +200,8 @@ class SmolFeatureCompressionHooks(SmolCompressionHooks):
                     knn_k=ec_cfg.knn_k,
                     cross_k=ec_cfg.cross_k,
                     cross_attn_mode=ec_cfg.cross_attn_mode,
+                    hier_feature_context=ec_cfg.hier_feature_context,
+                    hier_detach_ref_feat=ec_cfg.hier_detach_ref_feat,
                     morton_window=ec_cfg.morton_window,
                     topology_refresh_interval=ec_cfg.topology_refresh_interval,
                 )

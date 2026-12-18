@@ -337,6 +337,8 @@ class SmolEntropyContextConfig:
     topology_refresh_interval: int = DEFAULT_TOPOLOGY_REFRESH_INTERVAL
     cross_k: int = DEFAULT_CROSS_K
     cross_attn_mode: str = "qkv"
+    hier_feature_context: bool = False
+    hier_detach_ref_feat: bool = False
 
     def __post_init__(self) -> None:
         _validate_positive_float("mlp_h_lr_init", self.mlp_h_lr_init)
@@ -368,6 +370,8 @@ class SmolEntropyContextConfig:
                 f"Unsupported cross_attn_mode {self.cross_attn_mode!r}; expected one of {SUPPORTED_CROSS_ATTN_MODES}."
             )
         object.__setattr__(self, "cross_attn_mode", am)
+        object.__setattr__(self, "hier_feature_context", bool(self.hier_feature_context))
+        object.__setattr__(self, "hier_detach_ref_feat", bool(self.hier_detach_ref_feat))
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -386,6 +390,9 @@ class SmolEntropyContextConfig:
         if self.context_mode == "hier_qkv_geom":
             out["cross_k"] = int(self.cross_k)
             out["cross_attn_mode"] = str(self.cross_attn_mode)
+            if self.hier_feature_context:
+                out["hier_feature_context"] = True
+                out["hier_detach_ref_feat"] = bool(self.hier_detach_ref_feat)
         return out
 
     @classmethod
@@ -405,6 +412,8 @@ class SmolEntropyContextConfig:
             ),
             cross_k=int(data.get("cross_k", DEFAULT_CROSS_K)),
             cross_attn_mode=str(data.get("cross_attn_mode", "qkv")),
+            hier_feature_context=bool(data.get("hier_feature_context", False)),
+            hier_detach_ref_feat=bool(data.get("hier_detach_ref_feat", False)),
         )
 
 
@@ -1288,6 +1297,8 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
         cross_k: int = DEFAULT_CROSS_K,
         morton_window: int = DEFAULT_MORTON_WINDOW,
         cross_attn_mode: str = "qkv",
+        enable_feature_context: bool = False,
+        detach_ref_feat: bool = False,
     ) -> None:
         super().__init__()
         self.config = config if config is not None else SmolProbabilityMLPConfig()
@@ -1308,6 +1319,8 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
         self.cross_k = int(cross_k)
         self.morton_window = int(morton_window)
         self.cross_attn_mode = str(cross_attn_mode)
+        self.enable_feature_context = bool(enable_feature_context)
+        self.detach_ref_feat = bool(detach_ref_feat)
 
         self.feature_raw_logits = nn.Parameter(
             torch.zeros((2 * self.config.feat_dim + 1,), dtype=torch.float32)
@@ -1331,6 +1344,9 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
                     pair_dim=DEFAULT_PAIR_GEOM_DIM,
                     rotation_dim=self.config.rotation_dim,
                     attn_mode=self.cross_attn_mode,
+                    feat_dim=self.config.feat_dim,
+                    enable_feature_context=self.enable_feature_context,
+                    detach_ref_feat=self.detach_ref_feat,
                 )
                 for _ in range(2)
             ]
@@ -1369,8 +1385,10 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
     def parameter_summary(self) -> Dict[str, Any]:
         tensors = self.ordered_serialized_tensors()
         total_params = sum(int(t.numel()) for _, t in tensors)
+        base_lin = 20 if self.cross_attn_mode == "qkv" else 12
+        feat_lin = (6 if self.cross_attn_mode == "qkv" else 4) if self.enable_feature_context else 0
         return {
-            "num_linear_layers": (20 if self.cross_attn_mode == "qkv" else 12),
+            "num_linear_layers": base_lin + feat_lin,
             "num_tensors": len(tensors),
             "total_params": total_params,
             "float32_bytes": total_params * 4,
@@ -1379,6 +1397,8 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
             "pos_hidden_dim": int(self.pos_hidden_dim),
             "cross_k": int(self.cross_k),
             "cross_attn_mode": str(self.cross_attn_mode),
+            "enable_feature_context": bool(self.enable_feature_context),
+            "detach_ref_feat": bool(self.detach_ref_feat),
             "layers": [
                 {"name": name, "shape": list(t.shape), "numel": int(t.numel())}
                 for name, t in tensors
@@ -1431,6 +1451,24 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
             raw_q_r = out[:, 13:14]
             r_step = _parameterize_quant_step(raw_q_r, cfg.q_base_rotation, cfg.q_min)
         return s_mean, s_std, raw_q_s, s_step, r_mean, r_std, raw_q_r, r_step
+
+    def _parameterize_feat_out(
+        self,
+        feat_out: torch.Tensor,
+        f_ref: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        cfg = self.config
+        c = cfg.feat_dim
+        logits_1 = self.feature_raw_logits.float().unsqueeze(0)
+        if not torch.isfinite(logits_1).all():
+            raise ValueError("HierQKV feature_raw_logits contains NaN or Inf values.")
+        base_raw_std = logits_1[:, c : 2 * c]
+        base_raw_q = logits_1[:, 2 * c : 2 * c + 1]
+        f_mean = f_ref + feat_out[:, :c]
+        f_std = F.softplus(base_raw_std + feat_out[:, c : 2 * c]) + float(cfg.sigma_min)
+        raw_q_f = base_raw_q + feat_out[:, 2 * c : 2 * c + 1]
+        f_step = _parameterize_quant_step(raw_q_f, cfg.q_base_feature, cfg.q_min)
+        return f_mean, f_std, raw_q_f, f_step
 
     def encode_all_positions(
         self,
@@ -1518,6 +1556,7 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
         h_pos: torch.Tensor,
         ref_log_s: torch.Tensor,
         ref_v_rp: Optional[torch.Tensor],
+        ref_feat: Optional[torch.Tensor] = None,
         chunk_size: Optional[int] = None,
         mode: str = "train",
         return_attn_stats: bool = False,
@@ -1530,9 +1569,13 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
         Optional[torch.Tensor],
         Optional[torch.Tensor],
         Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
         Dict[str, float],
     ]:
-        """Predict L1 (level_idx=0, ref=L0) or L2 (level_idx=1, ref=L0 U L1) Scale & Rotation params."""
+        """Predict L1 (level_idx=0, ref=L0) or L2 (level_idx=1, ref=L0 U L1) Scale, Rotation, & optional Feature."""
         if level_idx not in (0, 1):
             raise ValueError(f"level_idx must be 0 (L1) or 1 (L2), got {level_idx}.")
         q_idx = geom_cache.l1_idx if level_idx == 0 else geom_cache.l2_idx
@@ -1549,15 +1592,19 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
         if m == 0:
             er = torch.empty((0, cfg.rotation_dim), dtype=torch.float32, device=dev) if cfg.rotation_dim > 0 else None
             eq = torch.empty((0, 1), dtype=torch.float32, device=dev) if cfg.rotation_dim > 0 else None
+            ef = torch.empty((0, cfg.feat_dim), dtype=torch.float32, device=dev) if self.enable_feature_context else None
+            efq = torch.empty((0, 1), dtype=torch.float32, device=dev) if self.enable_feature_context else None
             return (
                 torch.empty((0, 3), dtype=torch.float32, device=dev),
                 torch.empty((0, 3), dtype=torch.float32, device=dev),
                 torch.empty((0, 1), dtype=torch.float32, device=dev),
                 torch.empty((0, 1), dtype=torch.float32, device=dev),
-                er, er, eq, eq, stats,
+                er, er, eq, eq, ef, ef, efq, efq, stats,
             )
         if r == 0:
             raise RuntimeError(f"Empty reference pool for cross-layer level_idx={level_idx} with m={m} queries.")
+        if self.enable_feature_context and ref_feat is None:
+            raise ValueError("ref_feat must be provided when enable_feature_context=True.")
 
         deterministic_chunked = mode in ("eval", "encode", "decode") or (chunk_size is not None)
         eff_chunk = int(DEFAULT_GEOM_CHUNK_SIZE if chunk_size is None else chunk_size)
@@ -1603,15 +1650,22 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
                 q_c6_all = geom_cache.pos_feats[q_idx, 0:6]
                 q_bar_ell_all = geom_cache.bar_ell_d[q_idx]
 
+                feat_out_all: Optional[torch.Tensor] = None
+                f_ref_all: Optional[torch.Tensor] = None
+
                 # Chunk queries to keep peak VRAM bounded (both train if huge & deterministic eval/encode/decode)
                 run_chunk = eff_chunk if deterministic_chunked else max(eff_chunk, 65536)
                 if m > run_chunk:
                     out_list, sref_list = [], []
+                    fout_list: List[torch.Tensor] = []
+                    fref_list: List[torch.Tensor] = []
                     ent_sum = 0.0
                     top1_sum = 0.0
+                    f_ent_sum = 0.0
+                    f_top1_sum = 0.0
                     for s in range(0, m, run_chunk):
                         e = min(m, s + run_chunk)
-                        o_c, sr_c, alpha_c = blk.forward_chunk(
+                        o_c, sr_c, alpha_c, fo_c, fr_c, af_c = blk.forward_chunk(
                             h_pos_q=h_pos_q_all[s:e],
                             q_c6=q_c6_all[s:e],
                             q_bar_ell_d=q_bar_ell_all[s:e],
@@ -1626,22 +1680,38 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
                             e_sym6_det_all=e_sym6_det,
                             s_max_det_all=s_max_det,
                             ref_log_s_all=ref_log_s,
+                            ref_feat_all=ref_feat,
                         )
                         out_list.append(o_c)
                         sref_list.append(sr_c)
+                        if self.enable_feature_context:
+                            assert fo_c is not None and fr_c is not None
+                            fout_list.append(fo_c)
+                            fref_list.append(fr_c)
                         if return_attn_stats:
                             with torch.no_grad():
                                 ent_sum += float(
                                     (-(alpha_c * torch.log(alpha_c.clamp_min(1e-12))).sum(dim=-1)).sum().item()
                                 )
                                 top1_sum += float(alpha_c.max(dim=-1).values.sum().item())
+                                if af_c is not None:
+                                    f_ent_sum += float(
+                                        (-(af_c * torch.log(af_c.clamp_min(1e-12))).sum(dim=-1)).sum().item()
+                                    )
+                                    f_top1_sum += float(af_c.max(dim=-1).values.sum().item())
                     out_all = torch.cat(out_list, dim=0)
                     s_ref_all = torch.cat(sref_list, dim=0)
+                    if self.enable_feature_context:
+                        feat_out_all = torch.cat(fout_list, dim=0)
+                        f_ref_all = torch.cat(fref_list, dim=0)
                     if return_attn_stats:
                         stats["attn_entropy_mean"] = ent_sum / float(m)
                         stats["attn_top1_mean"] = top1_sum / float(m)
+                        if self.enable_feature_context:
+                            stats["feat_attn_entropy_mean"] = f_ent_sum / float(m)
+                            stats["feat_attn_top1_mean"] = f_top1_sum / float(m)
                 else:
-                    out_all, s_ref_all, alpha_all = blk.forward_chunk(
+                    out_all, s_ref_all, alpha_all, feat_out_all, f_ref_all, alpha_f_all = blk.forward_chunk(
                         h_pos_q=h_pos_q_all,
                         q_c6=q_c6_all,
                         q_bar_ell_d=q_bar_ell_all,
@@ -1656,6 +1726,7 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
                         e_sym6_det_all=e_sym6_det,
                         s_max_det_all=s_max_det,
                         ref_log_s_all=ref_log_s,
+                        ref_feat_all=ref_feat,
                     )
                     if return_attn_stats:
                         with torch.no_grad():
@@ -1663,13 +1734,25 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
                                 (-(alpha_all * torch.log(alpha_all.clamp_min(1e-12))).sum(dim=-1)).mean().item()
                             )
                             stats["attn_top1_mean"] = float(alpha_all.max(dim=-1).values.mean().item())
+                            if alpha_f_all is not None:
+                                stats["feat_attn_entropy_mean"] = float(
+                                    (-(alpha_f_all * torch.log(alpha_f_all.clamp_min(1e-12))).sum(dim=-1)).mean().item()
+                                )
+                                stats["feat_attn_top1_mean"] = float(alpha_f_all.max(dim=-1).values.mean().item())
 
-                if return_attn_stats and blk.attn_mode == "qkv" and blk.raw_tau is not None:
+                if return_attn_stats and blk.attn_mode == "qkv":
                     with torch.no_grad():
-                        stats["tau"] = float(F.softplus(blk.raw_tau).item())
+                        if blk.raw_tau is not None:
+                            stats["tau"] = float(F.softplus(blk.raw_tau).item())
+                        if self.enable_feature_context and blk.raw_tau_f is not None:
+                            stats["feat_tau"] = float(F.softplus(blk.raw_tau_f).item())
 
                 sm, ss, rqs, sts, rm, rs, rqr, str_ = self._parameterize_geom_out(out_all, s_ref_all)
-                return sm, ss, rqs, sts, rm, rs, rqr, str_, stats
+                fm = fs = rqf = stf = None
+                if self.enable_feature_context:
+                    assert feat_out_all is not None and f_ref_all is not None
+                    fm, fs, rqf, stf = self._parameterize_feat_out(feat_out_all, f_ref_all)
+                return sm, ss, rqs, sts, rm, rs, rqr, str_, fm, fs, rqf, stf, stats
         finally:
             torch.backends.cuda.matmul.allow_tf32 = prev_tf32
 
@@ -1678,6 +1761,7 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
         geom_cache: HierPositionGeometryCache,
         raw_scaling: torch.Tensor,
         raw_rotation: Optional[torch.Tensor],
+        raw_feature: Optional[torch.Tensor] = None,
         mode: str = "train",
         generator: Optional[torch.Generator] = None,
         chunk_size: Optional[int] = None,
@@ -1690,6 +1774,8 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
         Optional[torch.Tensor],
         Optional[torch.Tensor],
         Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
     ]:
         """Run full causal L0 -> L1 -> L2 prediction + quantization for train or eval_hard/encode."""
         from utils.smol_quantization import hard_quantization, training_quantization
@@ -1698,12 +1784,17 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
         n = int(geom_cache.num_pts)
         dev = self.feature_raw_logits.device
         has_rot = cfg.rotation_dim > 0 and raw_rotation is not None
+        hier_feat = bool(self.enable_feature_context)
+        if hier_feat and raw_feature is None:
+            raise ValueError("raw_feature must be provided when enable_feature_context=True.")
 
-        f_mean, f_std, raw_q_f, f_step = self.predict_feature_global(n)
         if n == 0:
+            f_mean, f_std, raw_q_f, f_step = self.predict_feature_global(0)
             empty3 = torch.empty((0, 3), dtype=torch.float32, device=dev)
             empty1 = torch.empty((0, 1), dtype=torch.float32, device=dev)
+            empty_c = torch.empty((0, cfg.feat_dim), dtype=torch.float32, device=dev)
             empty_sym = None if mode == "train" else torch.empty((0, 3), dtype=torch.int32, device=dev)
+            empty_fsym = None if mode == "train" else torch.empty((0, cfg.feat_dim), dtype=torch.int32, device=dev)
             ep = EntropyParameters(
                 feature_mean=f_mean,
                 feature_std=f_std,
@@ -1723,7 +1814,15 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
                 scale_step_mode=cfg.scale_step_mode,
                 gmm_components=int(cfg.gmm_components),
             )
-            return ep, empty3, empty_sym, (empty3 if has_rot else None), (empty_sym if has_rot else None)
+            return (
+                ep,
+                empty3,
+                empty_sym,
+                (empty3 if has_rot else None),
+                (empty_sym if has_rot else None),
+                (empty_c if raw_feature is not None else None),
+                (empty_fsym if raw_feature is not None else None),
+            )
 
         def _quant(raw: torch.Tensor, step: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
             if mode == "train":
@@ -1737,7 +1836,7 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
 
         h_pos = self.encode_all_positions(geom_cache=geom_cache, chunk_size=chunk_size, mode=mode)
 
-        # Level 0
+        # Level 0 (L0-A: feature uses global 1-GMM logits)
         s_m0, s_s0, rqs0, s_st0, r_m0, r_s0, rqr0, r_st0 = self.predict_level_l0(
             geom_cache=geom_cache,
             h_pos=h_pos,
@@ -1751,13 +1850,21 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
             assert raw_rotation is not None and r_st0 is not None
             q_r0, sym_r0 = _quant(raw_rotation[geom_cache.l0_idx], r_st0)
 
+        f_m0 = f_s0 = rqf0 = f_st0 = q_f0 = sym_f0 = None
+        if hier_feat:
+            assert raw_feature is not None
+            n0 = int(geom_cache.l0_idx.numel())
+            f_m0, f_s0, rqf0, f_st0 = self.predict_feature_global(n0)
+            q_f0, sym_f0 = _quant(raw_feature[geom_cache.l0_idx], f_st0)
+
         # Level 1 (queries L0)
-        s_m1, s_s1, rqs1, s_st1, r_m1, r_s1, rqr1, r_st1, st1 = self.predict_level_cross(
+        s_m1, s_s1, rqs1, s_st1, r_m1, r_s1, rqr1, r_st1, f_m1, f_s1, rqf1, f_st1, st1 = self.predict_level_cross(
             level_idx=0,
             geom_cache=geom_cache,
             h_pos=h_pos,
             ref_log_s=q_s0,
             ref_v_rp=q_r0,
+            ref_feat=q_f0,
             chunk_size=chunk_size,
             mode=mode,
             return_attn_stats=return_stats,
@@ -1768,16 +1875,22 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
         if has_rot:
             assert raw_rotation is not None and r_st1 is not None
             q_r1, sym_r1 = _quant(raw_rotation[geom_cache.l1_idx], r_st1)
+        q_f1 = sym_f1 = None
+        if hier_feat:
+            assert raw_feature is not None and f_st1 is not None
+            q_f1, sym_f1 = _quant(raw_feature[geom_cache.l1_idx], f_st1)
 
         # Level 2 (queries L0 U L1)
         q_s01 = torch.cat([q_s0, q_s1], dim=0)
         q_r01 = torch.cat([q_r0, q_r1], dim=0) if (has_rot and q_r0 is not None and q_r1 is not None) else None
-        s_m2, s_s2, rqs2, s_st2, r_m2, r_s2, rqr2, r_st2, st2 = self.predict_level_cross(
+        q_f01 = torch.cat([q_f0, q_f1], dim=0) if (hier_feat and q_f0 is not None and q_f1 is not None) else None
+        s_m2, s_s2, rqs2, s_st2, r_m2, r_s2, rqr2, r_st2, f_m2, f_s2, rqf2, f_st2, st2 = self.predict_level_cross(
             level_idx=1,
             geom_cache=geom_cache,
             h_pos=h_pos,
             ref_log_s=q_s01,
             ref_v_rp=q_r01,
+            ref_feat=q_f01,
             chunk_size=chunk_size,
             mode=mode,
             return_attn_stats=return_stats,
@@ -1788,6 +1901,10 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
         if has_rot:
             assert raw_rotation is not None and r_st2 is not None
             q_r2, sym_r2 = _quant(raw_rotation[geom_cache.l2_idx], r_st2)
+        q_f2 = sym_f2 = None
+        if hier_feat:
+            assert raw_feature is not None and f_st2 is not None
+            q_f2, sym_f2 = _quant(raw_feature[geom_cache.l2_idx], f_st2)
 
         # Differentiable scatter back to canonical 0..N-1 order via inverse permutation
         perm = torch.cat([geom_cache.l0_idx, geom_cache.l1_idx, geom_cache.l2_idx], dim=0)
@@ -1823,6 +1940,26 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
             if sym_r0 is not None and sym_r1 is not None and sym_r2 is not None:
                 sym_rotation = _assemble(sym_r0, sym_r1, sym_r2)
 
+        q_feature: Optional[torch.Tensor] = None
+        sym_feature: Optional[torch.Tensor] = None
+        if hier_feat:
+            assert f_m0 is not None and f_m1 is not None and f_m2 is not None
+            assert f_s0 is not None and f_s1 is not None and f_s2 is not None
+            assert rqf0 is not None and rqf1 is not None and rqf2 is not None
+            assert f_st0 is not None and f_st1 is not None and f_st2 is not None
+            assert q_f0 is not None and q_f1 is not None and q_f2 is not None
+            f_mean = _assemble(f_m0, f_m1, f_m2)
+            f_std = _assemble(f_s0, f_s1, f_s2)
+            raw_q_f = _assemble(rqf0, rqf1, rqf2)
+            f_step = _assemble(f_st0, f_st1, f_st2)
+            q_feature = _assemble(q_f0, q_f1, q_f2)
+            if sym_f0 is not None and sym_f1 is not None and sym_f2 is not None:
+                sym_feature = _assemble(sym_f0, sym_f1, sym_f2)
+        else:
+            f_mean, f_std, raw_q_f, f_step = self.predict_feature_global(n)
+            if raw_feature is not None:
+                q_feature, sym_feature = _quant(raw_feature, f_step)
+
         out_stats: Optional[Dict[str, Any]] = None
         if return_stats or mode in ("eval", "encode", "decode"):
             out_stats = {
@@ -1833,6 +1970,8 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
                 "voxel_step": float(geom_cache.voxel_step),
                 "cross_k": int(self.cross_k),
                 "cross_attn_mode": str(self.cross_attn_mode),
+                "hier_feature_context": bool(self.enable_feature_context),
+                "hier_detach_ref_feat": bool(self.detach_ref_feat),
             }
             for k_st, v_st in st1.items():
                 out_stats[f"l1_{k_st}"] = float(v_st)
@@ -1861,7 +2000,7 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
             scale_step_mode=cfg.scale_step_mode,
             gmm_components=int(cfg.gmm_components),
         )
-        return ep, q_scaling, sym_scaling, q_rotation, sym_rotation
+        return ep, q_scaling, sym_scaling, q_rotation, sym_rotation, q_feature, sym_feature
 
 
 class SmolEntropyContextModel(nn.Module):
@@ -1887,6 +2026,8 @@ class SmolEntropyContextModel(nn.Module):
                 cross_k=self.config.cross_k,
                 morton_window=self.config.morton_window,
                 cross_attn_mode=self.config.cross_attn_mode,
+                enable_feature_context=self.config.hier_feature_context,
+                detach_ref_feat=self.config.hier_detach_ref_feat,
             ).to(target_dev)
         elif self.config.context_mode == "local_pos_geom":
             self.mlp_h = SmolLocalPosGeomEntropyParams(
@@ -1909,6 +2050,10 @@ class SmolEntropyContextModel(nn.Module):
     @property
     def is_hierarchical_causal(self) -> bool:
         return self.config.context_mode == "hier_qkv_geom"
+
+    @property
+    def has_hierarchical_feature(self) -> bool:
+        return self.is_hierarchical_causal and bool(self.config.hier_feature_context)
 
     @property
     def uses_hash_grid(self) -> bool:
@@ -2036,6 +2181,7 @@ class SmolEntropyContextModel(nn.Module):
         xyz: torch.Tensor,
         raw_scaling: torch.Tensor,
         raw_rotation: Optional[torch.Tensor],
+        raw_feature: Optional[torch.Tensor] = None,
         mode: str = "train",
         generator: Optional[torch.Generator] = None,
         chunk_size: Optional[int] = None,
@@ -2048,6 +2194,8 @@ class SmolEntropyContextModel(nn.Module):
     ) -> Tuple[
         EntropyParameters,
         torch.Tensor,
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
         Optional[torch.Tensor],
         Optional[torch.Tensor],
         Optional[torch.Tensor],
@@ -2065,6 +2213,7 @@ class SmolEntropyContextModel(nn.Module):
             geom_cache=active_cache,
             raw_scaling=raw_scaling,
             raw_rotation=raw_rotation,
+            raw_feature=raw_feature,
             mode=mode,
             generator=generator,
             chunk_size=chunk_size,

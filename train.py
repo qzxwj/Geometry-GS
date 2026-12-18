@@ -797,6 +797,18 @@ if __name__ == "__main__":
         help="Cross-layer attention weighting mode for hier_qkv_geom ('qkv' or 'fixed_dist').",
     )
     parser.add_argument(
+        "--smol_hier_feature_context",
+        action="store_true",
+        default=False,
+        help="Enable Phase 3 hierarchical cross-layer context for 8D appearance features (Option 1B + G1 + L0-A).",
+    )
+    parser.add_argument(
+        "--smol_hier_detach_ref_feat",
+        action="store_true",
+        default=False,
+        help="Detach lower-layer decoded features in the Feature Reference anchor (Option G2 ablation; default False = G1).",
+    )
+    parser.add_argument(
         "--smol_topology_refresh_interval",
         type=int,
         default=500,
