@@ -9,14 +9,14 @@ import numpy as np
 import torch
 
 from scene.dataset_readers import BasicPointCloud
-from scene.smol_gaussian_model import SmolGaussianModel
-from utils.smol_adc import (
-    SmolDensificationConfig,
-    SmolPruningConfig,
+from scene.gaussian_model import GaussianModel
+from utils.adc import (
+    DensificationConfig,
+    PruningConfig,
     densify_and_prune_gaussians,
     select_pruning_candidates,
 )
-from utils.smol_depth_compactness import SmolDepthCompactnessConfig
+from utils.depth_compactness import DepthCompactnessConfig
 
 
 class _DummyCam:
@@ -29,8 +29,8 @@ class TestFastADCAndSparseDepthVar(unittest.TestCase):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         torch.manual_seed(0)
 
-    def _make_model(self, n: int = 8) -> SmolGaussianModel:
-        model = SmolGaussianModel(
+    def _make_model(self, n: int = 8) -> GaussianModel:
+        model = GaussianModel(
             feat_dim=8,
             use_mlp_scaling=False,
             use_explicit_rotation=True,
@@ -83,7 +83,7 @@ class TestFastADCAndSparseDepthVar(unittest.TestCase):
             model.observation_steps.fill_(10)
             model.consecutive_invisible_steps.zero_()
 
-        d_cfg = SmolDensificationConfig(
+        d_cfg = DensificationConfig(
             gradient_threshold=2e-4,
             min_grad_observations=1,
             percent_dense=0.01,
@@ -91,7 +91,7 @@ class TestFastADCAndSparseDepthVar(unittest.TestCase):
             split_num_children=2,
             split_scale_factor=1.6,
         )
-        p_cfg = SmolPruningConfig(opacity_threshold=0.005)
+        p_cfg = PruningConfig(opacity_threshold=0.005)
 
         sel = select_pruning_candidates(model, config=p_cfg, completed_step=6000)
         self.assertEqual(sel["unique_prune_count"], 0)
@@ -129,7 +129,7 @@ class TestFastADCAndSparseDepthVar(unittest.TestCase):
         )
 
     def test_sparse_depth_var_interval_aligned_to_completed_step(self) -> None:
-        cfg = SmolDepthCompactnessConfig(
+        cfg = DepthCompactnessConfig(
             lambda_depth_var=0.004,
             start_step=15000,
             end_step=30000,
@@ -156,7 +156,7 @@ class TestFastADCAndSparseDepthVar(unittest.TestCase):
             model.observation_steps.fill_(10)
             model.consecutive_invisible_steps.zero_()
 
-        d_cfg = SmolDensificationConfig(
+        d_cfg = DensificationConfig(
             gradient_threshold=2e-4,
             min_grad_observations=1,
             max_sampling_scale=0.25 * 6.0,
@@ -165,7 +165,7 @@ class TestFastADCAndSparseDepthVar(unittest.TestCase):
             split_num_children=2,
             split_scale_factor=1.6,
         )
-        p_cfg = SmolPruningConfig(opacity_threshold=0.005)
+        p_cfg = PruningConfig(opacity_threshold=0.005)
         res = densify_and_prune_gaussians(
             model=model,
             viewpoint_camera=_DummyCam(self.device),

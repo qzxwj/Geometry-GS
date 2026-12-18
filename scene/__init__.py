@@ -1,5 +1,5 @@
-"""Scene package for Geometry-GS (SmolGaussianModel, cameras, dataset readers, attribute decoder)."""
+"""Scene package for Geometry-GS (GaussianModel, cameras, dataset readers, attribute decoder)."""
 
-from scene.smol_gaussian_model import SmolGaussianModel
+from scene.gaussian_model import GaussianModel
 
-__all__ = ["SmolGaussianModel"]
+__all__ = ["GaussianModel"]

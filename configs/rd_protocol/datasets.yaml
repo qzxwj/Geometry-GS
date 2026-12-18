@@ -11,7 +11,7 @@ datasets:
     lod: 0
     split_rule: "Sorted image_name, idx % 8 == 0 as test (llffhold=8)"
     provenance_notes: >
-      COLMAP dataset from 3DGS tandt_db.zip. Baseline run_shell_tnt.py uses --eval --lod 0
+      COLMAP dataset from 3DGS tandt_db.zip. Uses --eval --lod 0
       and default resolution=-1 (resizes only if orig_w > 1600; tandt native width is ~979-980px so resolution=1 and resolution=-1 match).
 
   deep_blending:
@@ -26,14 +26,14 @@ datasets:
     lod: 0
     split_rule: "Sorted image_name, idx % 8 == 0 as test (llffhold=8)"
     provenance_notes: >
-      COLMAP dataset from 3DGS tandt_db.zip. Matches run_shell_db.py (--eval --lod 0).
+      COLMAP dataset from 3DGS tandt_db.zip (--eval --lod 0).
 
   mipnerf360:
     tier: 1
     type: "colmap"
     source_root: "data/mipnerf360"
     scenes: ["bicycle", "garden", "stump", "flowers", "treehill", "room", "counter", "kitchen", "bonsai"]
-    # Dataset-level fallback (used when resolution_mode="hac_1600cap"); per-scene defaults live in scene_overrides.
+    # Dataset-level fallback (used when resolution_mode="dataset_level"); per-scene defaults live in scene_overrides.
     images: "images"
     resolution: -1
     white_background: false
@@ -98,8 +98,8 @@ datasets:
     provenance_notes: >
       Protocol now defaults to standard Mip-NeRF 360 / 3DGS resolution via scene_overrides
       (outdoor scenes at images_4 with resolution=1; indoor scenes at images_2 with resolution=1).
-      The legacy HAC++ run_shell_mip360.py 1600px-cap setting (images='images', resolution=-1)
-      remains selectable via --resolution-mode hac_1600cap. All compared methods must use
+      The dataset-level 1600px-cap setting (images='images', resolution=-1) remains
+      selectable via --resolution-mode dataset_level. All compared runs must use
       identical resolution settings.
 
   nerf_synthetic:
@@ -114,8 +114,7 @@ datasets:
     lod: 0
     split_rule: "transforms_train.json for train; transforms_test.json for test"
     provenance_notes: >
-      Paper/code difference: run_shell_blender.py omits --white_background (defaulting to False / black),
-      whereas standard NeRF-Synthetic evaluation composites RGBA onto white_background=True.
+      Standard NeRF-Synthetic evaluation composites RGBA onto white_background=True.
       Protocol sets white_background=True as default and enforces identical white_background across compared methods.
 
   bungeenerf:
@@ -130,4 +129,4 @@ datasets:
     lod: 30
     split_rule: "Sorted image_name, idx <= 30 as test, idx > 30 as train (lod=30)"
     provenance_notes: >
-      Matches run_shell_bungee.py (--eval --lod 30).
+      Uses --eval --lod 30.

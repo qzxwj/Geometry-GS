@@ -18,5 +18,3 @@ tqdm>=4.64
 #   pip install --no-build-isolation submodules/diff-gaussian-rasterization
 #   pip install --no-build-isolation submodules/simple-knn
 #   pip install --no-build-isolation submodules/arithmetic
-# Optional (only required for legacy HAC++ baseline, not Smol-GS):
-#   pip install --no-build-isolation submodules/gridencoder

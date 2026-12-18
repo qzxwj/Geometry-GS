@@ -1,10 +1,8 @@
-"""Unified Rate-Distortion (RD) Experiment & Provenance Manager (Step 7.2).
+"""Rate-Distortion (RD) experiment and provenance manager for Geometry-GS.
 
-Loads configs/rd_protocol/*.yaml, enforces cross-method fairness constraints,
-builds exact CLI invocations for HAC++ and Smol-GS, initializes unique traceable
-experiment directories (`exp_config.resolved.json` + `registry.jsonl`),
-packages HAC++ artifacts equivalently for fair byte-size comparison, and
-normalizes completed runs into unified RD CSV/JSON tables.
+Loads configs/rd_protocol/*.yaml, builds exact `train.py` invocations, initializes
+unique traceable experiment directories (`exp_config.resolved.json` + `registry.jsonl`),
+and normalizes completed runs into unified RD CSV/JSON tables.
 """
 
 from __future__ import annotations
@@ -17,20 +15,17 @@ import json
 import os
 import platform
 import re
-import shutil
 import socket
 import subprocess
 import sys
-import zipfile
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence
 
 import yaml
 
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_CONFIG_DIR = os.path.join(REPO_ROOT, "configs", "rd_protocol")
-SUPPORTED_METHODS = ("hac_plus", "smol_gs", "geometry_gs_step1", "geometry_gs")
-SMOL_LIKE_METHODS = ("smol_gs", "geometry_gs_step1", "geometry_gs")
+SUPPORTED_METHODS = ("geometry_gs",)
 EXPERIMENT_SUBDIRS = ("checkpoints", "compressed", "metrics", "logs", "renders")
 
 
@@ -60,18 +55,9 @@ def load_rd_protocol(config_dir: str = DEFAULT_CONFIG_DIR) -> Dict[str, Any]:
     abs_dir = os.path.abspath(config_dir)
     protocol = _read_yaml(os.path.join(abs_dir, "protocol.yaml"))
     datasets_doc = _read_yaml(os.path.join(abs_dir, "datasets.yaml"))
-    hac_doc = _read_yaml(os.path.join(abs_dir, "methods", "hac_plus.yaml"))
-    smol_doc = _read_yaml(os.path.join(abs_dir, "methods", "smol_gs.yaml"))
     methods_map: Dict[str, Any] = {
-        "hac_plus": hac_doc,
-        "smol_gs": smol_doc,
+        name: _read_yaml(os.path.join(abs_dir, "methods", f"{name}.yaml")) for name in SUPPORTED_METHODS
     }
-    step1_yaml = os.path.join(abs_dir, "methods", "geometry_gs_step1.yaml")
-    if os.path.isfile(step1_yaml):
-        methods_map["geometry_gs_step1"] = _read_yaml(step1_yaml)
-    geom_yaml = os.path.join(abs_dir, "methods", "geometry_gs.yaml")
-    if os.path.isfile(geom_yaml):
-        methods_map["geometry_gs"] = _read_yaml(geom_yaml)
 
     datasets = datasets_doc.get("datasets")
     if not isinstance(datasets, dict) or not datasets:
@@ -91,10 +77,6 @@ def load_rd_protocol(config_dir: str = DEFAULT_CONFIG_DIR) -> Dict[str, Any]:
             raise ValueError(f"Method config {m_name!r} missing 'method', 'fixed_params', or 'rate_points'.")
         if not m_doc["rate_points"]:
             raise ValueError(f"Method config {m_name!r} defines no rate_points.")
-
-    for ds_name in datasets:
-        if ds_name not in hac_doc.get("dataset_params", {}):
-            raise ValueError(f"hac_plus.yaml missing dataset_params for dataset {ds_name!r}.")
 
     return {
         "config_dir": abs_dir,
@@ -120,7 +102,7 @@ def resolve_scene_settings(
     ds = datasets[dataset_name]
     if scene_name not in ds["scenes"]:
         raise KeyError(f"Unknown scene {scene_name!r} in dataset {dataset_name!r}. Valid: {ds['scenes']}")
-    if resolution_mode not in ("protocol_default", "standard_3dgs", "hac_1600cap"):
+    if resolution_mode not in ("protocol_default", "standard_3dgs", "dataset_level"):
         raise ValueError(f"Unsupported resolution_mode {resolution_mode!r}.")
 
     images_dir = str(ds["images"])
@@ -140,7 +122,7 @@ def resolve_scene_settings(
             resolution = int(ov["standard_3dgs_resolution"])
         elif "resolution" in ov:
             resolution = int(ov["resolution"])
-    # For resolution_mode == "hac_1600cap", keep dataset-level ds["images"] and ds["resolution"].
+    # For resolution_mode == "dataset_level", keep dataset-level ds["images"] and ds["resolution"].
 
     if images_override is not None:
         images_dir = str(images_override)
@@ -218,20 +200,11 @@ def resolve_experiment_config(
         "rate_point": str(rate_point),
         "rate_params": rp_cfg,
     }
-    if method == "hac_plus":
-        ds_p = dict(m_doc["dataset_params"][dataset_name])
-        lmbda = float(rp_cfg["lmbda"])
-        mask_lr_final = float(ds_p["mask_lr_final_base"]) * lmbda / 0.001
-        if "mask_lr_final_cap" in ds_p:
-            mask_lr_final = min(mask_lr_final, float(ds_p["mask_lr_final_cap"]))
-        ds_p["mask_lr_final"] = float(mask_lr_final)
-        method_resolved["dataset_params"] = ds_p
-    else:
-        if target_steps_override is not None:
-            fixed["smol_target_steps"] = int(target_steps_override)
-        method_resolved["start_checkpoint"] = (
-            os.path.abspath(start_checkpoint) if start_checkpoint else None
-        )
+    if target_steps_override is not None:
+        fixed["target_steps"] = int(target_steps_override)
+    method_resolved["start_checkpoint"] = (
+        os.path.abspath(start_checkpoint) if start_checkpoint else None
+    )
 
     return {
         "protocol_version": str(proto["protocol_version"]),
@@ -279,217 +252,190 @@ def build_train_command(
     else:
         cmd.append("--no_eval")
 
-    if rep == "hac":
-        dp = mc["dataset_params"]
-        cmd.extend(
-            [
-                "--iterations",
-                str(int(fixed["iterations"])),
-                "--voxel_size",
-                str(float(dp["voxel_size"])),
-                "--update_init_factor",
-                str(int(dp["update_init_factor"])),
-                "--n_features",
-                str(int(fixed["n_features"])),
-                "--log2",
-                str(int(fixed["log2"])),
-                "--log2_2D",
-                str(int(fixed["log2_2D"])),
-                "--lmbda",
-                str(float(rp["lmbda"])),
-                "--mask_lr_final",
-                str(float(dp["mask_lr_final"])),
-            ]
-        )
-        for ti in fixed.get("test_iterations", [30000]):
-            cmd.extend(["--test_iterations", str(int(ti))])
-        for si in fixed.get("save_iterations", [30000]):
-            cmd.extend(["--save_iterations", str(int(si))])
-    else:
-        cmd.extend(
-            [
-                "--smol_seed",
-                str(int(resolved_config["seed"])),
-                "--smol_target_steps",
-                str(int(fixed["smol_target_steps"])),
-                "--smol_checkpoint_interval",
-                str(int(fixed["smol_checkpoint_interval"])),
-                "--smol_log_interval",
-                str(int(fixed["smol_log_interval"])),
-                "--smol_feat_dim",
-                str(int(fixed["smol_feat_dim"])),
-                "--smol_feat_init_std",
-                str(float(fixed["smol_feat_init_std"])),
-                "--smol_octree_depth",
-                str(int(fixed["smol_octree_depth"])),
-                "--smol_octree_embedding_dim",
-                str(int(fixed["smol_octree_embedding_dim"])),
-                "--smol_mlp_hidden_dim",
-                str(int(fixed["smol_mlp_hidden_dim"])),
-                "--smol_octree_hidden_dim",
-                str(int(fixed["smol_octree_hidden_dim"])),
-                "--smol_mlp_num_layers",
-                str(int(fixed["smol_mlp_num_layers"])),
-                "--smol_lambda_opacity",
-                str(float(rp["smol_lambda_opacity"])),
-                "--smol_lambda_q",
-                str(float(rp["smol_lambda_q"])),
-                "--smol_mlp_dtype",
-                str(fixed["smol_mlp_dtype"]),
-                "--smol_dedup_policy",
-                str(fixed["smol_dedup_policy"]),
-                "--smol_eval_protocol",
-                str(fixed["smol_eval_protocol"]),
-            ]
-        )
-        if fixed.get("smol_opacity_reg_mode") is not None:
-            cmd.extend(["--smol_opacity_reg_mode", str(fixed["smol_opacity_reg_mode"])])
-        if fixed.get("smol_opacity_use_checkpoint"):
-            cmd.append("--smol_opacity_use_checkpoint")
-        if fixed.get("smol_opacity_chunk_size") is not None and int(fixed["smol_opacity_chunk_size"]) > 0:
-            cmd.extend(["--smol_opacity_chunk_size", str(int(fixed["smol_opacity_chunk_size"]))])
-        if fixed.get("smol_grad_clip_norm") is not None and float(fixed["smol_grad_clip_norm"]) > 0.0:
-            cmd.extend(["--smol_grad_clip_norm", str(float(fixed["smol_grad_clip_norm"]))])
-        if fixed.get("smol_mlp_grad_clip_norm") is not None and float(fixed["smol_mlp_grad_clip_norm"]) > 0.0:
-            cmd.extend(["--smol_mlp_grad_clip_norm", str(float(fixed["smol_mlp_grad_clip_norm"]))])
-        if fixed.get("smol_skip_nonfinite_grad"):
-            cmd.append("--smol_skip_nonfinite_grad")
-        if fixed.get("smol_grad_spike_skip_norm") is not None and float(fixed["smol_grad_spike_skip_norm"]) > 0.0:
-            cmd.extend(["--smol_grad_spike_skip_norm", str(float(fixed["smol_grad_spike_skip_norm"]))])
-        if fixed.get("smol_log_scale_max") is not None:
-            cmd.extend(["--smol_log_scale_max", str(float(fixed["smol_log_scale_max"]))])
-        if fixed.get("smol_log_scale_max_aspect") is not None and float(fixed["smol_log_scale_max_aspect"]) > 0.0:
-            cmd.extend(["--smol_log_scale_max_aspect", str(float(fixed["smol_log_scale_max_aspect"]))])
+    cmd.extend(
+        [
+            "--seed",
+            str(int(resolved_config["seed"])),
+            "--target_steps",
+            str(int(fixed["target_steps"])),
+            "--checkpoint_interval",
+            str(int(fixed["checkpoint_interval"])),
+            "--log_interval",
+            str(int(fixed["log_interval"])),
+            "--feat_dim",
+            str(int(fixed["feat_dim"])),
+            "--feat_init_std",
+            str(float(fixed["feat_init_std"])),
+            "--octree_depth",
+            str(int(fixed["octree_depth"])),
+            "--octree_embedding_dim",
+            str(int(fixed["octree_embedding_dim"])),
+            "--mlp_hidden_dim",
+            str(int(fixed["mlp_hidden_dim"])),
+            "--octree_hidden_dim",
+            str(int(fixed["octree_hidden_dim"])),
+            "--mlp_num_layers",
+            str(int(fixed["mlp_num_layers"])),
+            "--lambda_opacity",
+            str(float(rp["lambda_opacity"])),
+            "--lambda_q",
+            str(float(rp["lambda_q"])),
+            "--mlp_dtype",
+            str(fixed["mlp_dtype"]),
+            "--dedup_policy",
+            str(fixed["dedup_policy"]),
+            "--eval_protocol",
+            str(fixed["eval_protocol"]),
+        ]
+    )
+    if fixed.get("opacity_reg_mode") is not None:
+        cmd.extend(["--opacity_reg_mode", str(fixed["opacity_reg_mode"])])
+    if fixed.get("opacity_use_checkpoint"):
+        cmd.append("--opacity_use_checkpoint")
+    if fixed.get("opacity_chunk_size") is not None and int(fixed["opacity_chunk_size"]) > 0:
+        cmd.extend(["--opacity_chunk_size", str(int(fixed["opacity_chunk_size"]))])
+    if fixed.get("grad_clip_norm") is not None and float(fixed["grad_clip_norm"]) > 0.0:
+        cmd.extend(["--grad_clip_norm", str(float(fixed["grad_clip_norm"]))])
+    if fixed.get("mlp_grad_clip_norm") is not None and float(fixed["mlp_grad_clip_norm"]) > 0.0:
+        cmd.extend(["--mlp_grad_clip_norm", str(float(fixed["mlp_grad_clip_norm"]))])
+    if fixed.get("skip_nonfinite_grad"):
+        cmd.append("--skip_nonfinite_grad")
+    if fixed.get("grad_spike_skip_norm") is not None and float(fixed["grad_spike_skip_norm"]) > 0.0:
+        cmd.extend(["--grad_spike_skip_norm", str(float(fixed["grad_spike_skip_norm"]))])
+    if fixed.get("log_scale_max") is not None:
+        cmd.extend(["--log_scale_max", str(float(fixed["log_scale_max"]))])
+    if fixed.get("log_scale_max_aspect") is not None and float(fixed["log_scale_max_aspect"]) > 0.0:
+        cmd.extend(["--log_scale_max_aspect", str(float(fixed["log_scale_max_aspect"]))])
 
-        def _opt(key: str) -> Any:
-            return rp[key] if key in rp else fixed.get(key)
+    def _opt(key: str) -> Any:
+        return rp[key] if key in rp else fixed.get(key)
 
-        compaction_prune_interval = _opt("smol_compaction_prune_interval")
-        if compaction_prune_interval is not None and int(compaction_prune_interval) > 0:
-            cmd.extend(["--smol_compaction_prune_interval", str(int(compaction_prune_interval))])
-        opacity_avg_mode = _opt("smol_opacity_avg_mode")
-        if opacity_avg_mode is not None:
-            cmd.extend(["--smol_opacity_avg_mode", str(opacity_avg_mode)])
-        compaction_min_opacity = _opt("smol_compaction_min_opacity")
-        if compaction_min_opacity is not None:
-            cmd.extend(["--smol_compaction_min_opacity", str(float(compaction_min_opacity))])
-        rate_loss_norm_mode = _opt("smol_rate_loss_norm_mode")
-        if rate_loss_norm_mode is not None:
-            cmd.extend(["--smol_rate_loss_norm_mode", str(rate_loss_norm_mode)])
-        feature_nll_start_step = _opt("smol_feature_nll_start_step")
-        if feature_nll_start_step is not None:
-            cmd.extend(["--smol_feature_nll_start_step", str(int(feature_nll_start_step))])
-        q_base_feature = _opt("smol_q_base_feature")
-        if q_base_feature is not None:
-            cmd.extend(["--smol_q_base_feature", str(float(q_base_feature))])
-        q_base_scaling = _opt("smol_q_base_scaling")
-        if q_base_scaling is not None:
-            cmd.extend(["--smol_q_base_scaling", str(float(q_base_scaling))])
-        use_mlp_scaling = _opt("smol_use_mlp_scaling")
-        if use_mlp_scaling is False:
-            cmd.append("--no_smol_use_mlp_scaling")
-        scale_param_mode = _opt("smol_scale_param_mode")
-        if scale_param_mode is not None:
-            cmd.extend(["--smol_scale_param_mode", str(scale_param_mode)])
-        scale_step_mode = _opt("smol_scale_step_mode")
-        if scale_step_mode is not None:
-            cmd.extend(["--smol_scale_step_mode", str(scale_step_mode)])
-        q_base_s1 = _opt("smol_q_base_s1")
-        if q_base_s1 is not None:
-            cmd.extend(["--smol_q_base_s1", str(float(q_base_s1))])
-        q_base_delta = _opt("smol_q_base_delta")
-        if q_base_delta is not None:
-            cmd.extend(["--smol_q_base_delta", str(float(q_base_delta))])
-        canon_step = _opt("smol_canonicalize_at_step")
-        if canon_step is not None and int(canon_step) > 0:
-            cmd.extend(["--smol_canonicalize_at_step", str(int(canon_step))])
-        canon_distill = _opt("smol_canonicalize_distill_steps")
-        if canon_distill is not None:
-            cmd.extend(["--smol_canonicalize_distill_steps", str(int(canon_distill))])
-        canon_rot_mode = _opt("smol_canonicalize_rotation_mode")
-        if canon_rot_mode is not None:
-            cmd.extend(["--smol_canonicalize_rotation_mode", str(canon_rot_mode)])
-        scale_order_lambda = _opt("smol_scale_order_lambda")
-        if scale_order_lambda is not None and float(scale_order_lambda) > 0.0:
-            cmd.extend(["--smol_scale_order_lambda", str(float(scale_order_lambda))])
-        scale_order_start = _opt("smol_scale_order_start_step")
-        if scale_order_start is not None:
-            cmd.extend(["--smol_scale_order_start_step", str(int(scale_order_start))])
-        scale_order_ramp = _opt("smol_scale_order_ramp_steps")
-        if scale_order_ramp is not None:
-            cmd.extend(["--smol_scale_order_ramp_steps", str(int(scale_order_ramp))])
-        aabb_update_mode = _opt("smol_aabb_update_mode")
-        if aabb_update_mode is not None:
-            cmd.extend(["--smol_aabb_update_mode", str(aabb_update_mode)])
-        aabb_oob_policy = _opt("smol_aabb_oob_policy")
-        if aabb_oob_policy is not None:
-            cmd.extend(["--smol_aabb_oob_policy", str(aabb_oob_policy)])
-        if _opt("smol_octree_input_centered"):
-            cmd.append("--smol_octree_input_centered")
-        mlp_oct_bias_init = _opt("smol_mlp_oct_bias_init")
-        if mlp_oct_bias_init is not None:
-            cmd.extend(["--smol_mlp_oct_bias_init", str(float(mlp_oct_bias_init))])
-        mlp_oct_activation = _opt("smol_mlp_oct_activation")
-        if mlp_oct_activation is not None:
-            cmd.extend(["--smol_mlp_oct_activation", str(mlp_oct_activation)])
-        mlp_oct_leaky_slope = _opt("smol_mlp_oct_leaky_slope")
-        if mlp_oct_leaky_slope is not None:
-            cmd.extend(["--smol_mlp_oct_leaky_slope", str(float(mlp_oct_leaky_slope))])
-        if _opt("smol_scale_xyz_lr_by_extent"):
-            cmd.append("--smol_scale_xyz_lr_by_extent")
-        densify_grad_threshold = _opt("densify_grad_threshold")
-        if densify_grad_threshold is not None:
-            cmd.extend(["--densify_grad_threshold", str(float(densify_grad_threshold))])
-        if _opt("smol_no_export_zip"):
-            cmd.append("--smol_no_export_zip")
-        if _opt("smol_use_explicit_rotation"):
-            cmd.append("--smol_use_explicit_rotation")
-        rot_canon_domain = _opt("smol_rotation_canon_domain")
-        if rot_canon_domain is not None:
-            cmd.extend(["--smol_rotation_canon_domain", str(rot_canon_domain)])
-        q_base_rotation = _opt("smol_q_base_rotation")
-        if q_base_rotation is not None:
-            cmd.extend(["--smol_q_base_rotation", str(float(q_base_rotation))])
-        rate_loss_ref_ch = _opt("smol_rate_loss_ref_channels")
-        if rate_loss_ref_ch is not None:
-            cmd.extend(["--smol_rate_loss_ref_channels", str(int(rate_loss_ref_ch))])
-        opacity_reg_penalty = _opt("smol_opacity_reg_penalty")
-        if opacity_reg_penalty is not None:
-            cmd.extend(["--smol_opacity_reg_penalty", str(opacity_reg_penalty)])
-        opacity_reg_cap_tau = _opt("smol_opacity_reg_cap_tau")
-        if opacity_reg_cap_tau is not None:
-            cmd.extend(["--smol_opacity_reg_cap_tau", str(float(opacity_reg_cap_tau))])
-        depth_var_lambda = _opt("smol_depth_var_lambda")
-        if depth_var_lambda is not None and float(depth_var_lambda) > 0.0:
-            cmd.extend(["--smol_depth_var_lambda", str(float(depth_var_lambda))])
-            for dv_key, dv_cast in (
-                ("smol_depth_var_start_step", int),
-                ("smol_depth_var_end_step", int),
-                ("smol_depth_var_ramp_steps", int),
-                ("smol_depth_var_eps_rel", float),
-                ("smol_depth_var_alpha_min", float),
-                ("smol_depth_var_edge_sigma", float),
-            ):
-                dv_val = _opt(dv_key)
-                if dv_val is not None:
-                    cmd.extend([f"--{dv_key}", str(dv_cast(dv_val))])
-        entropy_ctx_mode = _opt("smol_entropy_context_mode")
-        if entropy_ctx_mode is not None:
-            cmd.extend(["--smol_entropy_context_mode", str(entropy_ctx_mode)])
-        stage3_prune_mode = _opt("smol_stage3_prune_mode")
-        if stage3_prune_mode is not None and str(stage3_prune_mode) != "opacity":
-            cmd.extend(["--smol_stage3_prune_mode", str(stage3_prune_mode)])
-            for s3_key, s3_cast in (
-                ("smol_stage3_d1_threshold", float),
-                ("smol_stage3_d1_max_round_frac", float),
-                ("smol_stage3_d1_stop_step", int),
-                ("smol_stage3_d1_dead_eps", float),
-            ):
-                s3_val = _opt(s3_key)
-                if s3_val is not None:
-                    cmd.extend([f"--{s3_key}", str(s3_cast(s3_val))])
-        if mc.get("start_checkpoint"):
-            cmd.extend(["--start_checkpoint", str(mc["start_checkpoint"])])
+    compaction_prune_interval = _opt("compaction_prune_interval")
+    if compaction_prune_interval is not None and int(compaction_prune_interval) > 0:
+        cmd.extend(["--compaction_prune_interval", str(int(compaction_prune_interval))])
+    opacity_avg_mode = _opt("opacity_avg_mode")
+    if opacity_avg_mode is not None:
+        cmd.extend(["--opacity_avg_mode", str(opacity_avg_mode)])
+    compaction_min_opacity = _opt("compaction_min_opacity")
+    if compaction_min_opacity is not None:
+        cmd.extend(["--compaction_min_opacity", str(float(compaction_min_opacity))])
+    rate_loss_norm_mode = _opt("rate_loss_norm_mode")
+    if rate_loss_norm_mode is not None:
+        cmd.extend(["--rate_loss_norm_mode", str(rate_loss_norm_mode)])
+    feature_nll_start_step = _opt("feature_nll_start_step")
+    if feature_nll_start_step is not None:
+        cmd.extend(["--feature_nll_start_step", str(int(feature_nll_start_step))])
+    q_base_feature = _opt("q_base_feature")
+    if q_base_feature is not None:
+        cmd.extend(["--q_base_feature", str(float(q_base_feature))])
+    q_base_scaling = _opt("q_base_scaling")
+    if q_base_scaling is not None:
+        cmd.extend(["--q_base_scaling", str(float(q_base_scaling))])
+    use_mlp_scaling = _opt("use_mlp_scaling")
+    if use_mlp_scaling is False:
+        cmd.append("--no_use_mlp_scaling")
+    scale_param_mode = _opt("scale_param_mode")
+    if scale_param_mode is not None:
+        cmd.extend(["--scale_param_mode", str(scale_param_mode)])
+    scale_step_mode = _opt("scale_step_mode")
+    if scale_step_mode is not None:
+        cmd.extend(["--scale_step_mode", str(scale_step_mode)])
+    q_base_s1 = _opt("q_base_s1")
+    if q_base_s1 is not None:
+        cmd.extend(["--q_base_s1", str(float(q_base_s1))])
+    q_base_delta = _opt("q_base_delta")
+    if q_base_delta is not None:
+        cmd.extend(["--q_base_delta", str(float(q_base_delta))])
+    canon_step = _opt("canonicalize_at_step")
+    if canon_step is not None and int(canon_step) > 0:
+        cmd.extend(["--canonicalize_at_step", str(int(canon_step))])
+    canon_distill = _opt("canonicalize_distill_steps")
+    if canon_distill is not None:
+        cmd.extend(["--canonicalize_distill_steps", str(int(canon_distill))])
+    canon_rot_mode = _opt("canonicalize_rotation_mode")
+    if canon_rot_mode is not None:
+        cmd.extend(["--canonicalize_rotation_mode", str(canon_rot_mode)])
+    scale_order_lambda = _opt("scale_order_lambda")
+    if scale_order_lambda is not None and float(scale_order_lambda) > 0.0:
+        cmd.extend(["--scale_order_lambda", str(float(scale_order_lambda))])
+    scale_order_start = _opt("scale_order_start_step")
+    if scale_order_start is not None:
+        cmd.extend(["--scale_order_start_step", str(int(scale_order_start))])
+    scale_order_ramp = _opt("scale_order_ramp_steps")
+    if scale_order_ramp is not None:
+        cmd.extend(["--scale_order_ramp_steps", str(int(scale_order_ramp))])
+    aabb_update_mode = _opt("aabb_update_mode")
+    if aabb_update_mode is not None:
+        cmd.extend(["--aabb_update_mode", str(aabb_update_mode)])
+    aabb_oob_policy = _opt("aabb_oob_policy")
+    if aabb_oob_policy is not None:
+        cmd.extend(["--aabb_oob_policy", str(aabb_oob_policy)])
+    if _opt("octree_input_centered"):
+        cmd.append("--octree_input_centered")
+    mlp_oct_bias_init = _opt("mlp_oct_bias_init")
+    if mlp_oct_bias_init is not None:
+        cmd.extend(["--mlp_oct_bias_init", str(float(mlp_oct_bias_init))])
+    mlp_oct_activation = _opt("mlp_oct_activation")
+    if mlp_oct_activation is not None:
+        cmd.extend(["--mlp_oct_activation", str(mlp_oct_activation)])
+    mlp_oct_leaky_slope = _opt("mlp_oct_leaky_slope")
+    if mlp_oct_leaky_slope is not None:
+        cmd.extend(["--mlp_oct_leaky_slope", str(float(mlp_oct_leaky_slope))])
+    if _opt("scale_xyz_lr_by_extent"):
+        cmd.append("--scale_xyz_lr_by_extent")
+    densify_grad_threshold = _opt("densify_grad_threshold")
+    if densify_grad_threshold is not None:
+        cmd.extend(["--densify_grad_threshold", str(float(densify_grad_threshold))])
+    if _opt("no_export_zip"):
+        cmd.append("--no_export_zip")
+    if _opt("use_explicit_rotation"):
+        cmd.append("--use_explicit_rotation")
+    rot_canon_domain = _opt("rotation_canon_domain")
+    if rot_canon_domain is not None:
+        cmd.extend(["--rotation_canon_domain", str(rot_canon_domain)])
+    q_base_rotation = _opt("q_base_rotation")
+    if q_base_rotation is not None:
+        cmd.extend(["--q_base_rotation", str(float(q_base_rotation))])
+    rate_loss_ref_ch = _opt("rate_loss_ref_channels")
+    if rate_loss_ref_ch is not None:
+        cmd.extend(["--rate_loss_ref_channels", str(int(rate_loss_ref_ch))])
+    opacity_reg_penalty = _opt("opacity_reg_penalty")
+    if opacity_reg_penalty is not None:
+        cmd.extend(["--opacity_reg_penalty", str(opacity_reg_penalty)])
+    opacity_reg_cap_tau = _opt("opacity_reg_cap_tau")
+    if opacity_reg_cap_tau is not None:
+        cmd.extend(["--opacity_reg_cap_tau", str(float(opacity_reg_cap_tau))])
+    depth_var_lambda = _opt("depth_var_lambda")
+    if depth_var_lambda is not None and float(depth_var_lambda) > 0.0:
+        cmd.extend(["--depth_var_lambda", str(float(depth_var_lambda))])
+        for dv_key, dv_cast in (
+            ("depth_var_start_step", int),
+            ("depth_var_end_step", int),
+            ("depth_var_ramp_steps", int),
+            ("depth_var_eps_rel", float),
+            ("depth_var_alpha_min", float),
+            ("depth_var_edge_sigma", float),
+        ):
+            dv_val = _opt(dv_key)
+            if dv_val is not None:
+                cmd.extend([f"--{dv_key}", str(dv_cast(dv_val))])
+    entropy_ctx_mode = _opt("entropy_context_mode")
+    if entropy_ctx_mode is not None:
+        cmd.extend(["--entropy_context_mode", str(entropy_ctx_mode)])
+    stage3_prune_mode = _opt("stage3_prune_mode")
+    if stage3_prune_mode is not None and str(stage3_prune_mode) != "opacity":
+        cmd.extend(["--stage3_prune_mode", str(stage3_prune_mode)])
+        for s3_key, s3_cast in (
+            ("stage3_d1_threshold", float),
+            ("stage3_d1_max_round_frac", float),
+            ("stage3_d1_stop_step", int),
+            ("stage3_d1_dead_eps", float),
+        ):
+            s3_val = _opt(s3_key)
+            if s3_val is not None:
+                cmd.extend([f"--{s3_key}", str(s3_cast(s3_val))])
+    if mc.get("start_checkpoint"):
+        cmd.extend(["--start_checkpoint", str(mc["start_checkpoint"])])
 
     return cmd
 
@@ -549,7 +495,6 @@ def collect_environment_provenance() -> Dict[str, Any]:
         "gpu_name": gpu_name,
         "git_head": git_head,
         "git_dirty": bool(git_dirty_raw) if git_dirty_raw is not None else None,
-        "tmc3_path": shutil.which("tmc3"),
     }
 
 
@@ -606,89 +551,6 @@ def prepare_experiment_dir(
     return paths
 
 
-def package_hac_bitstreams_for_fair_size(
-    model_path: str,
-    out_zip: str,
-    iteration: int = 30_000,
-    compresslevel: int = 6,
-) -> Dict[str, Any]:
-    """Package HAC++ `bitstreams/` and MLP weights (`checkpoint.pth`) into an equivalent `.zip`."""
-    abs_model = os.path.abspath(model_path)
-    bitstreams_dir = os.path.join(abs_model, "bitstreams")
-    if not os.path.isdir(bitstreams_dir):
-        raise FileNotFoundError(f"HAC++ bitstreams directory not found: {bitstreams_dir}")
-    mlp_ckpt = os.path.join(abs_model, "point_cloud", f"iteration_{int(iteration)}", "checkpoint.pth")
-    if not os.path.isfile(mlp_ckpt):
-        raise FileNotFoundError(f"HAC++ MLP checkpoint not found: {mlp_ckpt}")
-
-    files_to_pack: List[Tuple[str, str]] = []
-    for root, _, fnames in os.walk(bitstreams_dir):
-        for fname in sorted(fnames):
-            full = os.path.join(root, fname)
-            rel = os.path.relpath(full, abs_model)
-            files_to_pack.append((rel, full))
-    if not files_to_pack:
-        raise ValueError(f"No bitstream files found under {bitstreams_dir}")
-    files_to_pack.append(("mlp_checkpoint.pth", mlp_ckpt))
-    files_to_pack.sort(key=lambda item: item[0])
-
-    abs_zip = os.path.abspath(out_zip)
-    os.makedirs(os.path.dirname(abs_zip), exist_ok=True)
-    tmp_zip = abs_zip + ".tmp"
-    fixed_dt = (2026, 1, 1, 0, 0, 0)
-    uncompressed_bytes = 0
-    bitstream_raw_bytes = 0
-    mlp_raw_bytes = 0
-
-    with zipfile.ZipFile(
-        tmp_zip,
-        mode="w",
-        compression=zipfile.ZIP_DEFLATED,
-        compresslevel=int(compresslevel),
-    ) as zf:
-        for arcname, src_path in files_to_pack:
-            with open(src_path, "rb") as handle:
-                blob = handle.read()
-            sz = len(blob)
-            uncompressed_bytes += sz
-            if arcname == "mlp_checkpoint.pth":
-                mlp_raw_bytes += sz
-            else:
-                bitstream_raw_bytes += sz
-            zi = zipfile.ZipInfo(filename=arcname, date_time=fixed_dt)
-            zi.compress_type = zipfile.ZIP_DEFLATED
-            zf.writestr(zi, blob, compress_type=zipfile.ZIP_DEFLATED, compresslevel=int(compresslevel))
-    os.replace(tmp_zip, abs_zip)
-
-    final_zip_bytes = int(os.path.getsize(abs_zip))
-    return {
-        "zip_path": abs_zip,
-        "num_files": len(files_to_pack),
-        "bitstream_raw_bytes": int(bitstream_raw_bytes),
-        "mlp_checkpoint_raw_bytes": int(mlp_raw_bytes),
-        "uncompressed_bytes": int(uncompressed_bytes),
-        "final_zip_bytes": final_zip_bytes,
-        "final_zip_mb_decimal": float(final_zip_bytes) / 1e6,
-        "final_zip_mib": float(final_zip_bytes) / float(1024 * 1024),
-    }
-
-
-def _parse_hac_outputs_log(log_path: str) -> Dict[str, Optional[float]]:
-    if not os.path.isfile(log_path):
-        return {"num_gaussians": None, "rendering_fps": None}
-    num_gaussians: Optional[float] = None
-    rendering_fps: Optional[float] = None
-    with open(log_path, "r", encoding="utf-8", errors="replace") as handle:
-        text = handle.read()
-    m_fps = re.findall(r"Test FPS:\s*([0-9]+(?:\.[0-9]+)?)", text)
-    if m_fps:
-        rendering_fps = float(m_fps[-1])
-    m_pts = re.findall(r"total_points[^0-9]*([0-9]+)", text)
-    if m_pts:
-        num_gaussians = float(int(m_pts[-1]))
-    return {"num_gaussians": num_gaussians, "rendering_fps": rendering_fps}
-
-
 def normalize_run_metrics(exp_dir: str, method: Optional[str] = None) -> Dict[str, Any]:
     """Read raw outputs in `exp_dir` and write unified `metrics/rd_metrics.json`."""
     abs_exp = os.path.abspath(exp_dir)
@@ -707,95 +569,19 @@ def normalize_run_metrics(exp_dir: str, method: Optional[str] = None) -> Dict[st
 
     exp_id = str(cfg_data.get("exp_id", os.path.basename(abs_exp)))
 
-    if resolved_method in SMOL_LIKE_METHODS:
-        rd_sum_path = os.path.join(abs_exp, "rd_summary.json")
-        nozip_eval_path = os.path.join(abs_exp, "metrics", "nozip_rd_eval.json")
-        if os.path.isfile(rd_sum_path):
-            with open(rd_sum_path, "r", encoding="utf-8") as handle:
-                rd_sum = json.load(handle)
-            sb = rd_sum["size_breakdown"]
-            ev = rd_sum.get("isolated_eval") or {}
-            png_ev = ev.get("png_uint8_metrics") or {}
-            zip_bytes = int(sb["final_zip"]["bytes"])
-            uncomp_bytes = int(sb["components_uncompressed"]["uncompressed_package_total"]["bytes"])
-            row: Dict[str, Any] = {
-                "exp_id": exp_id,
-                "method": resolved_method,
-                "dataset": sc.get("dataset"),
-                "scene": sc.get("scene"),
-                "rate_point": mc.get("rate_point"),
-                "seed": resolved_cfg.get("seed", 0),
-                "resolution": sc.get("resolution"),
-                "images": sc.get("images"),
-                "white_background": sc.get("white_background"),
-                "num_gaussians": int(rd_sum["num_gaussians"]),
-                "size_bytes_final_zip": zip_bytes,
-                "size_bytes_uncompressed": uncomp_bytes,
-                "size_mb_decimal": float(zip_bytes) / 1e6,
-                "size_mib": float(zip_bytes) / float(1024 * 1024),
-                "psnr_f32": ev.get("psnr"),
-                "ssim_f32": ev.get("ssim"),
-                "lpips_f32": ev.get("lpips"),
-                "psnr_png_u8": png_ev.get("psnr"),
-                "ssim_png_u8": png_ev.get("ssim"),
-                "lpips_png_u8": png_ev.get("lpips"),
-                "rendering_fps": ev.get("rendering_fps"),
-                "zip_path": rd_sum.get("zip_path"),
-            }
-        elif os.path.isfile(nozip_eval_path):
-            with open(nozip_eval_path, "r", encoding="utf-8") as handle:
-                nz = json.load(handle)
-            sa = nz["size_accounting"]
-            em = nz["metrics"]
-            bitstream_bytes = int(sa["total_bitstream_bytes"])
-            row = {
-                "exp_id": exp_id,
-                "method": resolved_method,
-                "dataset": sc.get("dataset"),
-                "scene": sc.get("scene"),
-                "rate_point": mc.get("rate_point"),
-                "seed": resolved_cfg.get("seed", 0),
-                "resolution": sc.get("resolution"),
-                "images": sc.get("images"),
-                "white_background": sc.get("white_background"),
-                "num_gaussians": int(nz["num_gaussians"]),
-                "size_bytes_final_zip": None,
-                "size_bytes_bitstream": bitstream_bytes,
-                "size_bytes_uncompressed": bitstream_bytes,
-                "size_mb_decimal": float(bitstream_bytes) / 1e6,
-                "size_mib": float(bitstream_bytes) / float(1024 * 1024),
-                "psnr_f32": em.get("psnr_f32"),
-                "ssim_f32": em.get("ssim_f32"),
-                "lpips_f32": em.get("lpips_vgg_norm_true_f32"),
-                "inria_lpips_f32": em.get("inria_lpips_vgg_f32"),
-                "psnr_png_u8": em.get("psnr_u8"),
-                "ssim_png_u8": em.get("ssim_u8"),
-                "lpips_png_u8": em.get("lpips_vgg_norm_true_u8"),
-                "inria_lpips_png_u8": em.get("inria_lpips_vgg_u8"),
-                "rendering_fps": em.get("rendering_fps"),
-                "zip_path": None,
-            }
-        else:
-            raise FileNotFoundError(
-                f"Missing Smol-GS rd_summary.json or metrics/nozip_rd_eval.json in {abs_exp}"
-            )
-    else:
-        res_path = os.path.join(abs_exp, "results.json")
-        if not os.path.isfile(res_path):
-            raise FileNotFoundError(f"Missing HAC++ results.json in {abs_exp}")
-        with open(res_path, "r", encoding="utf-8") as handle:
-            res_json = json.load(handle)
-        method_key = next(iter(res_json.keys()))
-        m_vals = res_json[method_key]
-        m_iter = re.search(r"(\d+)$", method_key)
-        iter_num = int(m_iter.group(1)) if m_iter else 30_000
-        pack_zip = os.path.join(abs_exp, "compressed", "hac_package.zip")
-        pack_info = package_hac_bitstreams_for_fair_size(abs_exp, pack_zip, iteration=iter_num)
-        log_info = _parse_hac_outputs_log(os.path.join(abs_exp, "outputs.log"))
-        zip_bytes = int(pack_info["final_zip_bytes"])
-        row = {
+    rd_sum_path = os.path.join(abs_exp, "rd_summary.json")
+    nozip_eval_path = os.path.join(abs_exp, "metrics", "nozip_rd_eval.json")
+    if os.path.isfile(rd_sum_path):
+        with open(rd_sum_path, "r", encoding="utf-8") as handle:
+            rd_sum = json.load(handle)
+        sb = rd_sum["size_breakdown"]
+        ev = rd_sum.get("isolated_eval") or {}
+        png_ev = ev.get("png_uint8_metrics") or {}
+        zip_bytes = int(sb["final_zip"]["bytes"])
+        uncomp_bytes = int(sb["components_uncompressed"]["uncompressed_package_total"]["bytes"])
+        row: Dict[str, Any] = {
             "exp_id": exp_id,
-            "method": "hac_plus",
+            "method": resolved_method,
             "dataset": sc.get("dataset"),
             "scene": sc.get("scene"),
             "rate_point": mc.get("rate_point"),
@@ -803,20 +589,57 @@ def normalize_run_metrics(exp_dir: str, method: Optional[str] = None) -> Dict[st
             "resolution": sc.get("resolution"),
             "images": sc.get("images"),
             "white_background": sc.get("white_background"),
-            "num_gaussians": int(log_info["num_gaussians"]) if log_info["num_gaussians"] is not None else None,
+            "num_gaussians": int(rd_sum["num_gaussians"]),
             "size_bytes_final_zip": zip_bytes,
-            "size_bytes_uncompressed": int(pack_info["uncompressed_bytes"]),
+            "size_bytes_uncompressed": uncomp_bytes,
             "size_mb_decimal": float(zip_bytes) / 1e6,
             "size_mib": float(zip_bytes) / float(1024 * 1024),
-            "psnr_f32": None,
-            "ssim_f32": None,
-            "lpips_f32": None,
-            "psnr_png_u8": float(m_vals["PSNR"]),
-            "ssim_png_u8": float(m_vals["SSIM"]),
-            "lpips_png_u8": float(m_vals["LPIPS"]),
-            "rendering_fps": log_info["rendering_fps"],
-            "zip_path": pack_info["zip_path"],
+            "psnr_f32": ev.get("psnr"),
+            "ssim_f32": ev.get("ssim"),
+            "lpips_f32": ev.get("lpips"),
+            "psnr_png_u8": png_ev.get("psnr"),
+            "ssim_png_u8": png_ev.get("ssim"),
+            "lpips_png_u8": png_ev.get("lpips"),
+            "rendering_fps": ev.get("rendering_fps"),
+            "zip_path": rd_sum.get("zip_path"),
         }
+    elif os.path.isfile(nozip_eval_path):
+        with open(nozip_eval_path, "r", encoding="utf-8") as handle:
+            nz = json.load(handle)
+        sa = nz["size_accounting"]
+        em = nz["metrics"]
+        bitstream_bytes = int(sa["total_bitstream_bytes"])
+        row = {
+            "exp_id": exp_id,
+            "method": resolved_method,
+            "dataset": sc.get("dataset"),
+            "scene": sc.get("scene"),
+            "rate_point": mc.get("rate_point"),
+            "seed": resolved_cfg.get("seed", 0),
+            "resolution": sc.get("resolution"),
+            "images": sc.get("images"),
+            "white_background": sc.get("white_background"),
+            "num_gaussians": int(nz["num_gaussians"]),
+            "size_bytes_final_zip": None,
+            "size_bytes_bitstream": bitstream_bytes,
+            "size_bytes_uncompressed": bitstream_bytes,
+            "size_mb_decimal": float(bitstream_bytes) / 1e6,
+            "size_mib": float(bitstream_bytes) / float(1024 * 1024),
+            "psnr_f32": em.get("psnr_f32"),
+            "ssim_f32": em.get("ssim_f32"),
+            "lpips_f32": em.get("lpips_vgg_norm_true_f32"),
+            "inria_lpips_f32": em.get("inria_lpips_vgg_f32"),
+            "psnr_png_u8": em.get("psnr_u8"),
+            "ssim_png_u8": em.get("ssim_u8"),
+            "lpips_png_u8": em.get("lpips_vgg_norm_true_u8"),
+            "inria_lpips_png_u8": em.get("inria_lpips_vgg_u8"),
+            "rendering_fps": em.get("rendering_fps"),
+            "zip_path": None,
+        }
+    else:
+        raise FileNotFoundError(
+            f"Missing rd_summary.json or metrics/nozip_rd_eval.json in {abs_exp}"
+        )
 
     out_metrics_path = os.path.join(abs_exp, "metrics", "rd_metrics.json")
     _atomic_write_json(out_metrics_path, row)
@@ -893,7 +716,6 @@ def summarize_experiments(
 
 def _cmd_validate(args: argparse.Namespace) -> int:
     bundle = load_rd_protocol(args.config_dir)
-    tmc3_path = shutil.which("tmc3")
     ds_status: Dict[str, Any] = {}
     for ds_name, ds_cfg in bundle["datasets"].items():
         ds_root = os.path.abspath(os.path.join(REPO_ROOT, str(ds_cfg["source_root"])))
@@ -913,8 +735,6 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         "methods": {
             k: list(v["rate_points"].keys()) for k, v in bundle["methods"].items()
         },
-        "tmc3_available": tmc3_path is not None,
-        "tmc3_path": tmc3_path,
         "datasets": ds_status,
     }
     print(json.dumps(report, indent=2, sort_keys=True))
@@ -1025,7 +845,7 @@ def _cmd_summarize(args: argparse.Namespace) -> int:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Smol-GS / HAC++ Unified RD Experiment Manager.")
+    parser = argparse.ArgumentParser(description="Geometry-GS RD experiment manager.")
     parser.add_argument("--config-dir", default=DEFAULT_CONFIG_DIR)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -1038,7 +858,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_plan.add_argument("--rate-points", nargs="+", default=None)
     p_plan.add_argument("--seed", type=int, default=None)
     p_plan.add_argument("--start-checkpoint", default=None)
-    p_plan.add_argument("--resolution-mode", choices=["protocol_default", "standard_3dgs", "hac_1600cap"], default="protocol_default")
+    p_plan.add_argument("--resolution-mode", choices=["protocol_default", "standard_3dgs", "dataset_level"], default="protocol_default")
 
     p_run = sub.add_parser("run", help="Prepare and optionally execute a single RD experiment.")
     p_run.add_argument("--method", choices=list(SUPPORTED_METHODS), required=True)
@@ -1049,7 +869,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_run.add_argument("--output-root", default=None)
     p_run.add_argument("--start-checkpoint", default=None)
     p_run.add_argument("--target-steps", type=int, default=None)
-    p_run.add_argument("--resolution-mode", choices=["protocol_default", "standard_3dgs", "hac_1600cap"], default="protocol_default")
+    p_run.add_argument("--resolution-mode", choices=["protocol_default", "standard_3dgs", "dataset_level"], default="protocol_default")
     p_run.add_argument("--dry-run", action="store_true", default=False)
 
     p_sum = sub.add_parser("summarize", help="Aggregate normalized RD metrics into CSV/JSON.")

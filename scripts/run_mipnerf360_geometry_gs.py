@@ -1,14 +1,12 @@
 """Resumable Mip-NeRF 360 Geometry-GS Runner (Exact In-Memory Bitstream + Dual-LPIPS).
 
 Uses `utils.rd_experiment_manager` and `configs/rd_protocol/methods/geometry_gs.yaml`
-to train and evaluate Geometry-GS (Reproduced Smol-GS v3 baseline + 5 core innovations):
+to train and evaluate Geometry-GS with its 5 core innovations:
   1. Explicit physical log-scale decoupling (no MLP_s, q_base_scaling=0.04)
   2. Explicit static rotation decoupling + O24 Classical Rodrigues coding (v_rp, q_base_rotation=0.08)
   3. Single-layer surface compactness along rays (exp_cap tau=0.20 + depth_var lambda=0.002)
-  4. 2-Component GMM entropy model across features, scales, and rotations
+  4. 3-level causal hierarchical GMKC entropy context model across features, scales, and rotations
   5. Scene-unified exact CUDA leave-one-out D_L1 compaction pruning (9e-8) + rate reallocation
-
-For reproducing the unmodified Smol-GS v3 baseline, use `scripts/run_mipnerf360_smol_nozip.py`.
 """
 
 from __future__ import annotations
@@ -48,19 +46,6 @@ DEFAULT_SCENES = [
     "bonsai",
     "counter",
 ]
-
-# Reproduced Smol-GS v3 Phase-6 baseline reference (results/smol_gs_mipnerf360/phase6_all9_table.csv)
-SMOL_V3_REPRO_REF = {
-    "garden":   {"kind": "outdoor", "images": "images_4", "psnr": 27.5514, "ssim": 0.8602, "inria_lpips": 0.1335, "size_mb": 10.689234, "num_gaussians": 1058622, "fps": 61.57},
-    "bicycle":  {"kind": "outdoor", "images": "images_4", "psnr": 25.2181, "ssim": 0.7596, "inria_lpips": 0.2557, "size_mb": 7.832784,  "num_gaussians": 766193,  "fps": 78.67},
-    "stump":    {"kind": "outdoor", "images": "images_4", "psnr": 26.6495, "ssim": 0.7722, "inria_lpips": 0.2500, "size_mb": 5.907513,  "num_gaussians": 549326,  "fps": 89.80},
-    "flowers":  {"kind": "outdoor", "images": "images_4", "psnr": 21.5753, "ssim": 0.5980, "inria_lpips": 0.3648, "size_mb": 8.735297,  "num_gaussians": 861409,  "fps": 83.34},
-    "treehill": {"kind": "outdoor", "images": "images_4", "psnr": 23.3749, "ssim": 0.6455, "inria_lpips": 0.3535, "size_mb": 7.736344,  "num_gaussians": 757057,  "fps": 75.64},
-    "kitchen":  {"kind": "indoor",  "images": "images_2", "psnr": 31.2621, "ssim": 0.9210, "inria_lpips": 0.1433, "size_mb": 3.777255,  "num_gaussians": 364916,  "fps": 78.86},
-    "room":     {"kind": "indoor",  "images": "images_2", "psnr": 31.9768, "ssim": 0.9178, "inria_lpips": 0.2312, "size_mb": 2.817824,  "num_gaussians": 270818,  "fps": 112.97},
-    "bonsai":   {"kind": "indoor",  "images": "images_2", "psnr": 32.8306, "ssim": 0.9419, "inria_lpips": 0.2159, "size_mb": 4.069577,  "num_gaussians": 424399,  "fps": 105.56},
-    "counter":  {"kind": "indoor",  "images": "images_2", "psnr": 29.5204, "ssim": 0.9064, "inria_lpips": 0.2147, "size_mb": 3.597940,  "num_gaussians": 333553,  "fps": 93.96},
-}
 
 
 def _now_str() -> str:
@@ -159,10 +144,9 @@ def export_training_curve_csv(
 
 def _collect_record(scene: str, exp_dir: Path, rcfg: Dict[str, Any]) -> Dict[str, Any]:
     ev = json.loads((exp_dir / "metrics/nozip_rd_eval.json").read_text(encoding="utf-8"))
-    manifest = json.loads((exp_dir / "smol_run_manifest.json").read_text(encoding="utf-8"))
+    manifest = json.loads((exp_dir / "run_manifest.json").read_text(encoding="utf-8"))
     em = ev["metrics"]
     sa = ev["size_accounting"]
-    ref = SMOL_V3_REPRO_REF[scene]
     n_pts = int(ev["num_gaussians"])
     size_mb = float(sa["size_mb_decimal"])
     sc = rcfg["scene_config"]
@@ -181,14 +165,13 @@ def _collect_record(scene: str, exp_dir: Path, rcfg: Dict[str, Any]) -> Dict[str
 
     return {
         "scene": scene,
-        "kind": ref["kind"],
+        "kind": sc.get("scene_profile"),
         "scene_profile": sc.get("scene_profile"),
         "images": sc["images"],
         "rate_point": rcfg["method_config"]["rate_point"],
-        "gmm_components": int(_opt("smol_gmm_components") or 1),
-        "stage3_prune_mode": str(_opt("smol_stage3_prune_mode") or "opacity"),
-        "stage3_d1_threshold": float(_opt("smol_stage3_d1_threshold") or 0.0),
-        "lambda_q": float(rp["smol_lambda_q"]),
+        "stage3_prune_mode": str(_opt("stage3_prune_mode") or "opacity"),
+        "stage3_d1_threshold": float(_opt("stage3_d1_threshold") or 0.0),
+        "lambda_q": float(rp["lambda_q"]),
         "num_gaussians": n_pts,
         "total_bitstream_bytes": int(sa["total_bitstream_bytes"]),
         "size_mb_decimal": size_mb,
@@ -208,15 +191,6 @@ def _collect_record(scene: str, exp_dir: Path, rcfg: Dict[str, Any]) -> Dict[str
         "training_curve_csv": str(curve_csv_path),
         "training_curve_points": len(curve_rows),
         "skipped_nonfinite_grad_steps": int(manifest.get("skipped_nonfinite_grad_steps", 0)),
-        "smol_v3_repro_ref": ref,
-        "delta_vs_smol_v3_repro": {
-            "psnr_db": float(em["psnr_f32"]) - float(ref["psnr"]),
-            "ssim": float(em["ssim_f32"]) - float(ref["ssim"]),
-            "inria_lpips": float(em["inria_lpips_vgg_f32"]) - float(ref["inria_lpips"]),
-            "size_mb": size_mb - float(ref["size_mb"]),
-            "size_pct": (size_mb - float(ref["size_mb"])) / float(ref["size_mb"]) * 100.0,
-            "fps_pct": (float(em["rendering_fps"]) - float(ref["fps"])) / float(ref["fps"]) * 100.0,
-        },
     }
 
 
@@ -237,27 +211,11 @@ def _group_avg(records: Dict[str, Dict[str, Any]], names: List[str]) -> Dict[str
         "lpips_vgg_norm_true_f32": mean([r["lpips_vgg_norm_true_f32"] for r in recs]),
         "rendering_fps": mean([r["rendering_fps"] for r in recs]),
     }
-    ref = {
-        "psnr": mean([SMOL_V3_REPRO_REF[n]["psnr"] for n in present]),
-        "ssim": mean([SMOL_V3_REPRO_REF[n]["ssim"] for n in present]),
-        "inria_lpips": mean([SMOL_V3_REPRO_REF[n]["inria_lpips"] for n in present]),
-        "size_mb": mean([SMOL_V3_REPRO_REF[n]["size_mb"] for n in present]),
-        "fps": mean([SMOL_V3_REPRO_REF[n]["fps"] for n in present]),
-    }
     return {
         "count": len(present),
         "total": len(names),
         "scenes": present,
         "geometry_gs": ours,
-        "smol_v3_repro_ref": ref,
-        "delta_vs_smol_v3_repro": {
-            "psnr_db": ours["psnr_f32"] - ref["psnr"],
-            "ssim": ours["ssim_f32"] - ref["ssim"],
-            "inria_lpips": ours["inria_lpips_f32"] - ref["inria_lpips"],
-            "size_mb": ours["size_mb_decimal"] - ref["size_mb"],
-            "size_pct": (ours["size_mb_decimal"] - ref["size_mb"]) / ref["size_mb"] * 100.0,
-            "fps_pct": (ours["rendering_fps"] - ref["fps"]) / ref["fps"] * 100.0,
-        },
     }
 
 
@@ -283,7 +241,7 @@ def _write_summary(exp_root: Path, records: Dict[str, Dict[str, Any]], rate_poin
 
     csv_path = exp_root / "geometry_gs_mipnerf360_table.csv"
     fields = [
-        "scene", "kind", "images", "rate_point", "gmm_components", "stage3_prune_mode",
+        "scene", "kind", "images", "rate_point", "stage3_prune_mode",
         "stage3_d1_threshold", "lambda_q", "num_gaussians", "size_mb_decimal", "bps",
         "psnr_f32", "psnr_u8", "ssim_f32", "inria_lpips_vgg_f32",
         "lpips_vgg_norm_true_f32", "rendering_fps",
@@ -336,7 +294,7 @@ def main() -> None:
         exp_id = f"geometry_gs_{args.rate_point}_{scene}_s{args.seed}"
         exp_dir = exp_root / exp_id
         nozip_path = exp_dir / "metrics/nozip_rd_eval.json"
-        manifest_path = exp_dir / "smol_run_manifest.json"
+        manifest_path = exp_dir / "run_manifest.json"
         ck35 = exp_dir / "checkpoints/stage_ckpt_step35000.pth"
 
         rcfg = resolve_experiment_config(
@@ -364,7 +322,7 @@ def main() -> None:
 
         cmd = build_train_command(rcfg, exp_dir=str(exp_dir), python_executable=sys.executable)
         if args.eval_interval > 0:
-            cmd.extend(["--smol_eval_interval", str(int(args.eval_interval))])
+            cmd.extend(["--eval_interval", str(int(args.eval_interval))])
         cmd_unbuf = [cmd[0], "-u"] + cmd[1:]
 
         need_train = not (
@@ -405,7 +363,7 @@ def main() -> None:
             "--resolution",
             str(int(sc["resolution"])),
             "--mlp-dtype",
-            str(rcfg["method_config"]["fixed_params"]["smol_mlp_dtype"]),
+            str(rcfg["method_config"]["fixed_params"]["mlp_dtype"]),
             "--out-json",
             str(nozip_path),
         ]
@@ -425,13 +383,12 @@ def main() -> None:
         rec = _collect_record(scene, exp_dir, rcfg)
         records[scene] = rec
         _write_summary(exp_root, records, args.rate_point)
-        ds = rec["delta_vs_smol_v3_repro"]
         print(
             f"[{_now_str()}] DONE {scene:9s}: N={rec['num_gaussians']:7d} "
-            f"Size={rec['size_mb_decimal']:6.3f}MB ({ds['size_pct']:+5.1f}% vs Smol-v3) "
-            f"PSNR={rec['psnr_f32']:.4f} ({ds['psnr_db']:+6.3f}) "
+            f"Size={rec['size_mb_decimal']:6.3f}MB "
+            f"PSNR={rec['psnr_f32']:.4f} "
             f"SSIM={rec['ssim_f32']:.4f} Inria={rec['inria_lpips_vgg_f32']:.4f} "
-            f"FPS={rec['rendering_fps']:.2f} ({ds['fps_pct']:+5.1f}%)",
+            f"FPS={rec['rendering_fps']:.2f}",
             flush=True,
         )
 

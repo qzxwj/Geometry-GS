@@ -1,118 +1,111 @@
 method:
   name: "geometry_gs"
-  display_name: "Geometry-GS (Smol-GS Baseline + 5 Core Innovations)"
+  display_name: "Geometry-GS"
   representation: "geometry_gs"
   requires_external_binary: null
-  paper_ref: "Geometry-GS (built upon independent Smol-GS v3 reproduction, arXiv:2512.00850v3)"
-  official_code_status: >
-    Unified Geometry-GS release configuration combining the reproduced Smol-GS v3 baseline with
-    all 5 validated innovations: (1) explicit physical log-scale decoupling (no MLP_s),
+  description: >
+    Unified Geometry-GS release configuration with all 5 innovations: (1) explicit physical log-scale decoupling (no MLP_s),
     (2) explicit static rotation decoupling with O24 Classical Rodrigues coding (v_rp),
     (3) single-layer surface compactness along rays (exp_cap + ray depth variance),
-    (4) 2-Component GMM entropy model across all coded streams, and
+    (4) 3-level causal hierarchical GMKC entropy context model across all coded streams, and
     (5) exact CUDA leave-one-out D_L1 compaction pruning with rate budget reallocation.
 
 fixed_params:
-  # Inherited Smol-GS v3 Phase-6 solidified base parameters (unchanged)
-  smol_target_steps: 35000
-  smol_checkpoint_interval: 5000
-  smol_log_interval: 50
-  smol_feat_dim: 8
-  smol_feat_init_std: 0.01
-  smol_octree_depth: 16
-  smol_octree_embedding_dim: 8
-  smol_mlp_hidden_dim: 128
-  smol_octree_hidden_dim: 64
-  smol_mlp_num_layers: 3
-  smol_mlp_dtype: "float16"
-  smol_dedup_policy: "first"
-  smol_eval_protocol: "both"
-  smol_opacity_reg_mode: "full"
-  smol_opacity_use_checkpoint: true
-  smol_opacity_chunk_size: 262144
-  smol_grad_clip_norm: 2.0
-  smol_mlp_grad_clip_norm: 0.0
-  smol_skip_nonfinite_grad: true
-  smol_grad_spike_skip_norm: 0.0
-  smol_log_scale_max: 5.0
-  smol_log_scale_max_aspect: 8.0
-  smol_scale_xyz_lr_by_extent: true
+  # Base schedule, representation, and codec parameters
+  target_steps: 35000
+  checkpoint_interval: 5000
+  log_interval: 50
+  feat_dim: 8
+  feat_init_std: 0.01
+  octree_depth: 16
+  octree_embedding_dim: 8
+  mlp_hidden_dim: 128
+  octree_hidden_dim: 64
+  mlp_num_layers: 3
+  mlp_dtype: "float16"
+  dedup_policy: "first"
+  eval_protocol: "both"
+  opacity_reg_mode: "full"
+  opacity_use_checkpoint: true
+  opacity_chunk_size: 262144
+  grad_clip_norm: 2.0
+  mlp_grad_clip_norm: 0.0
+  skip_nonfinite_grad: true
+  grad_spike_skip_norm: 0.0
+  log_scale_max: 5.0
+  log_scale_max_aspect: 8.0
+  scale_xyz_lr_by_extent: true
   densify_grad_threshold: 0.0002
-  smol_no_export_zip: true
-  smol_compaction_prune_interval: 500
-  smol_opacity_avg_mode: "visible"
-  smol_rate_loss_norm_mode: "per_element"
-  smol_feature_nll_start_step: 22000
-  smol_q_base_feature: 0.11
-  smol_aabb_update_mode: "frozen"
-  smol_aabb_oob_policy: "clamp"
-  smol_octree_input_centered: true
-  smol_mlp_oct_bias_init: 0.1
-  smol_mlp_oct_activation: "leaky_relu"
-  smol_mlp_oct_leaky_slope: 0.01
+  no_export_zip: true
+  compaction_prune_interval: 500
+  opacity_avg_mode: "visible"
+  rate_loss_norm_mode: "per_element"
+  feature_nll_start_step: 22000
+  q_base_feature: 0.11
+  aabb_update_mode: "frozen"
+  aabb_oob_policy: "clamp"
+  octree_input_centered: true
+  mlp_oct_bias_init: 0.1
+  mlp_oct_activation: "leaky_relu"
+  mlp_oct_leaky_slope: 0.01
 
   # Innovation 1: Explicit physical scale decoupling (remove view-dependent MLP_s)
-  smol_use_mlp_scaling: false
-  smol_scale_param_mode: "unordered_log"
-  smol_scale_step_mode: "shared"
-  smol_q_base_scaling: 0.04
+  use_mlp_scaling: false
+  scale_param_mode: "unordered_log"
+  scale_step_mode: "shared"
+  q_base_scaling: 0.04
 
   # Innovation 2: Explicit static rotation decoupling + O24 Classical Rodrigues (v_rp) coding
-  smol_use_explicit_rotation: true
-  smol_rotation_canon_domain: "o24"
-  smol_q_base_rotation: 0.08
-  smol_rate_loss_ref_channels: 11
+  use_explicit_rotation: true
+  rotation_canon_domain: "o24"
+  q_base_rotation: 0.08
+  rate_loss_ref_channels: 11
 
   # Innovation 3: Single-layer surface compactness along rays (exp_cap + depth_var)
-  smol_opacity_reg_penalty: "exp_cap"
-  smol_opacity_reg_cap_tau: 0.20
-  smol_depth_var_lambda: 0.002
-  smol_depth_var_start_step: 15000
-  smol_depth_var_end_step: 30000
-  smol_depth_var_ramp_steps: 500
-  smol_depth_var_eps_rel: 0.05
-  smol_depth_var_alpha_min: 0.90
-  smol_depth_var_edge_sigma: 0.10
+  opacity_reg_penalty: "exp_cap"
+  opacity_reg_cap_tau: 0.20
+  depth_var_lambda: 0.002
+  depth_var_start_step: 15000
+  depth_var_end_step: 30000
+  depth_var_ramp_steps: 500
+  depth_var_eps_rel: 0.05
+  depth_var_alpha_min: 0.90
+  depth_var_edge_sigma: 0.10
 
-  # Innovation 4: 3-level causal hierarchical GMKC entropy context model (hier_qkv_geom)
-  smol_entropy_context_mode: "hier_qkv_geom"
+  # Innovation 4: 3-level causal hierarchical GMKC entropy context model (hier_geom)
+  entropy_context_mode: "hier_geom"
 
   # Innovation 5: Scene-unified exact CUDA D_L1 compaction pruning (Stage 3, zero per-scene tuning)
-  smol_stage3_prune_mode: "d_l1_abs"
-  smol_stage3_d1_threshold: 9.0e-8
-  smol_stage3_d1_max_round_frac: 0.35
-  smol_stage3_d1_stop_step: 19500
-  smol_stage3_d1_dead_eps: 1.0e-10
+  stage3_prune_mode: "d_l1_abs"
+  stage3_d1_threshold: 9.0e-8
+  stage3_d1_max_round_frac: 0.35
+  stage3_d1_stop_step: 19500
+  stage3_d1_dead_eps: 1.0e-10
 
 scene_profile_overrides:
   # Only physical scale safety bounds differ between unbounded outdoor vs indoor scenes;
   # Stage 3 D_L1 pruning threshold is strictly unified across all scenes.
   outdoor:
-    smol_log_scale_max: 5.0
-    smol_log_scale_max_aspect: 8.0
+    log_scale_max: 5.0
+    log_scale_max_aspect: 8.0
   indoor:
-    smol_log_scale_max: 3.0
-    smol_log_scale_max_aspect: 6.0
+    log_scale_max: 3.0
+    log_scale_max_aspect: 6.0
 
 rate_points:
   geometry_base:
     track: "geometry_gs_unified_d1_budget"
-    smol_lambda_opacity: 3.0e-7
-    smol_lambda_q: 5.0e-4
-    description: "Geometry-GS default compact point: unified Stage 3 D_L1 (9e-8) + 2-GMM + rate budget reallocation (lq=5e-4)"
+    lambda_opacity: 3.0e-7
+    lambda_q: 5.0e-4
+    description: "Geometry-GS default compact point: unified Stage 3 D_L1 (9e-8) + hierarchical GMKC entropy context + rate budget reallocation (lq=5e-4)"
   geometry_compact:
     track: "geometry_gs_unified_d1_budget"
-    smol_lambda_opacity: 3.0e-7
-    smol_lambda_q: 2.0e-3
-    description: "Geometry-GS ultra-compact point: unified Stage 3 D_L1 (9e-8) + 2-GMM + strong quantization (lq=2e-3)"
+    lambda_opacity: 3.0e-7
+    lambda_q: 2.0e-3
+    description: "Geometry-GS ultra-compact point: unified Stage 3 D_L1 (9e-8) + hierarchical GMKC entropy context + strong quantization (lq=2e-3)"
   geometry_hq:
     track: "geometry_gs_unified_d1_budget"
-    smol_lambda_opacity: 3.0e-7
-    smol_lambda_q: 5.0e-4
-    smol_stage3_d1_threshold: 6.0e-8
-    description: "Geometry-GS high-PSNR point: gentler unified Stage 3 D_L1 (6e-8) + 2-GMM (lq=5e-4)"
-  geometry_1gmm_d1:
-    track: "geometry_gs_ablations"
-    smol_lambda_opacity: 3.0e-7
-    smol_lambda_q: 5.0e-4
-    description: "Ablation: Stage 3 D_L1 (9e-8) + rate reallocation (lq=5e-4) with hier_qkv_geom entropy model"
+    lambda_opacity: 3.0e-7
+    lambda_q: 5.0e-4
+    stage3_d1_threshold: 6.0e-8
+    description: "Geometry-GS high-PSNR point: gentler unified Stage 3 D_L1 (6e-8) + hierarchical GMKC entropy context (lq=5e-4)"

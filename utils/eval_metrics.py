@@ -1,4 +1,4 @@
-"""Canonical image quality metric helpers shared across Smol-GS and HAC++ evaluations."""
+"""Canonical image quality metric helpers shared by training-time and standalone evaluation."""
 
 from __future__ import annotations
 
@@ -127,7 +127,7 @@ def evaluate_image_directories(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
-    parser = argparse.ArgumentParser(description="Canonical 3DGS/Smol-GS PNG directory evaluator.")
+    parser = argparse.ArgumentParser(description="Canonical 3DGS PNG directory evaluator.")
     parser.add_argument("--renders-dir", required=True)
     parser.add_argument("--gt-dir", required=True)
     parser.add_argument("--out-json", default=None)

@@ -1,4 +1,4 @@
-"""Regression tests for Geometry-GS release configuration, aliases, and CLI entry points."""
+"""Regression tests for Geometry-GS release configuration and CLI entry points."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from scripts import eval_geometry_gs, eval_smol_nozip, run_mipnerf360_geometry_gs
+from scripts import run_mipnerf360_geometry_gs
 from utils.rd_experiment_manager import (
     SUPPORTED_METHODS,
     build_train_command,
@@ -24,15 +24,12 @@ class TestGeometryGSRelease(unittest.TestCase):
     def setUp(self) -> None:
         self.bundle = load_rd_protocol()
 
-    def test_protocol_registers_geometry_gs_and_keeps_baselines(self) -> None:
-        self.assertIn("geometry_gs", SUPPORTED_METHODS)
-        self.assertIn("geometry_gs", self.bundle["methods"])
-        self.assertIn("smol_gs", self.bundle["methods"])
-        self.assertIn("geometry_gs_step1", self.bundle["methods"])
-        self.assertIn("hac_plus", self.bundle["methods"])
+    def test_protocol_registers_geometry_gs(self) -> None:
+        self.assertEqual(SUPPORTED_METHODS, ("geometry_gs",))
+        self.assertEqual(list(self.bundle["methods"].keys()), ["geometry_gs"])
         self.assertEqual(
             list(self.bundle["methods"]["geometry_gs"]["rate_points"].keys()),
-            ["geometry_base", "geometry_compact", "geometry_hq", "geometry_1gmm_d1"],
+            ["geometry_base", "geometry_compact", "geometry_hq"],
         )
 
     def test_geometry_gs_emits_all_five_innovations_and_unified_threshold(self) -> None:
@@ -53,40 +50,40 @@ class TestGeometryGSRelease(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--representation") + 1], "geometry_gs")
 
             # Innovation 1: explicit physical log-scale decoupling
-            self.assertIn("--no_smol_use_mlp_scaling", cmd)
-            self.assertEqual(cmd[cmd.index("--smol_scale_param_mode") + 1], "unordered_log")
-            self.assertAlmostEqual(float(cmd[cmd.index("--smol_q_base_scaling") + 1]), 0.04)
+            self.assertIn("--no_use_mlp_scaling", cmd)
+            self.assertEqual(cmd[cmd.index("--scale_param_mode") + 1], "unordered_log")
+            self.assertAlmostEqual(float(cmd[cmd.index("--q_base_scaling") + 1]), 0.04)
 
             # Innovation 2: explicit static rotation + O24 Rodrigues coding
-            self.assertIn("--smol_use_explicit_rotation", cmd)
-            self.assertEqual(cmd[cmd.index("--smol_rotation_canon_domain") + 1], "o24")
-            self.assertAlmostEqual(float(cmd[cmd.index("--smol_q_base_rotation") + 1]), 0.08)
-            self.assertEqual(int(cmd[cmd.index("--smol_rate_loss_ref_channels") + 1]), 11)
+            self.assertIn("--use_explicit_rotation", cmd)
+            self.assertEqual(cmd[cmd.index("--rotation_canon_domain") + 1], "o24")
+            self.assertAlmostEqual(float(cmd[cmd.index("--q_base_rotation") + 1]), 0.08)
+            self.assertEqual(int(cmd[cmd.index("--rate_loss_ref_channels") + 1]), 11)
 
             # Innovation 3: single-layer surface compactness along rays
-            self.assertEqual(cmd[cmd.index("--smol_opacity_reg_penalty") + 1], "exp_cap")
-            self.assertAlmostEqual(float(cmd[cmd.index("--smol_opacity_reg_cap_tau") + 1]), 0.20)
-            self.assertAlmostEqual(float(cmd[cmd.index("--smol_depth_var_lambda") + 1]), 0.002)
-            self.assertEqual(int(cmd[cmd.index("--smol_depth_var_start_step") + 1]), 15000)
-            self.assertEqual(int(cmd[cmd.index("--smol_depth_var_end_step") + 1]), 30000)
+            self.assertEqual(cmd[cmd.index("--opacity_reg_penalty") + 1], "exp_cap")
+            self.assertAlmostEqual(float(cmd[cmd.index("--opacity_reg_cap_tau") + 1]), 0.20)
+            self.assertAlmostEqual(float(cmd[cmd.index("--depth_var_lambda") + 1]), 0.002)
+            self.assertEqual(int(cmd[cmd.index("--depth_var_start_step") + 1]), 15000)
+            self.assertEqual(int(cmd[cmd.index("--depth_var_end_step") + 1]), 30000)
 
             # Innovation 4: 3-level causal hierarchical GMKC entropy context model
             self.assertEqual(
-                cmd[cmd.index("--smol_entropy_context_mode") + 1], "hier_qkv_geom"
+                cmd[cmd.index("--entropy_context_mode") + 1], "hier_geom"
             )
 
             # Innovation 5: unified exact CUDA D_L1 compaction pruning + rate budget reallocation
-            self.assertEqual(cmd[cmd.index("--smol_stage3_prune_mode") + 1], "d_l1_abs")
-            self.assertAlmostEqual(float(cmd[cmd.index("--smol_stage3_d1_threshold") + 1]), 9e-8, places=15)
-            self.assertAlmostEqual(float(cmd[cmd.index("--smol_lambda_q") + 1]), 5e-4, places=12)
-            self.assertNotIn("--smol_compaction_min_opacity", cmd)
+            self.assertEqual(cmd[cmd.index("--stage3_prune_mode") + 1], "d_l1_abs")
+            self.assertAlmostEqual(float(cmd[cmd.index("--stage3_d1_threshold") + 1]), 9e-8, places=15)
+            self.assertAlmostEqual(float(cmd[cmd.index("--lambda_q") + 1]), 5e-4, places=12)
+            self.assertNotIn("--compaction_min_opacity", cmd)
 
         # Verify outdoor vs indoor only differ in image dir / scale safety clamp, NOT pruning threshold
         self.assertEqual(cmds["kitchen"][cmds["kitchen"].index("--images") + 1], "images_2")
         self.assertEqual(cmds["bicycle"][cmds["bicycle"].index("--images") + 1], "images_4")
         self.assertEqual(
-            cmds["kitchen"][cmds["kitchen"].index("--smol_stage3_d1_threshold") + 1],
-            cmds["bicycle"][cmds["bicycle"].index("--smol_stage3_d1_threshold") + 1],
+            cmds["kitchen"][cmds["kitchen"].index("--stage3_d1_threshold") + 1],
+            cmds["bicycle"][cmds["bicycle"].index("--stage3_d1_threshold") + 1],
         )
 
     def test_geometry_gs_rate_point_overrides(self) -> None:
@@ -98,30 +95,16 @@ class TestGeometryGSRelease(unittest.TestCase):
             rate_point="geometry_compact",
         )
         cmd_compact = build_train_command(rcfg_compact, exp_dir="/tmp/exp_geom_compact")
-        self.assertAlmostEqual(float(cmd_compact[cmd_compact.index("--smol_lambda_q") + 1]), 2e-3, places=12)
+        self.assertAlmostEqual(float(cmd_compact[cmd_compact.index("--lambda_q") + 1]), 2e-3, places=12)
         self.assertEqual(
-            cmd_compact[cmd_compact.index("--smol_entropy_context_mode") + 1], "hier_qkv_geom"
+            cmd_compact[cmd_compact.index("--entropy_context_mode") + 1], "hier_geom"
         )
 
-        rcfg_1gmm = resolve_experiment_config(
-            bundle=self.bundle,
-            method="geometry_gs",
-            dataset_name="mipnerf360",
-            scene_name="room",
-            rate_point="geometry_1gmm_d1",
-        )
-        cmd_1gmm = build_train_command(rcfg_1gmm, exp_dir="/tmp/exp_geom_1gmm")
-        self.assertEqual(
-            cmd_1gmm[cmd_1gmm.index("--smol_entropy_context_mode") + 1], "hier_qkv_geom"
-        )
-        self.assertEqual(cmd_1gmm[cmd_1gmm.index("--smol_stage3_prune_mode") + 1], "d_l1_abs")
-
-    def test_train_py_accepts_geometry_gs_representation_alias(self) -> None:
+    def test_train_py_accepts_geometry_gs_representation(self) -> None:
         train_path = os.path.join(REPO_ROOT, "train.py")
         with open(train_path, "r", encoding="utf-8") as handle:
             source = handle.read()
-        self.assertIn('if representation in ("geometry_gs", "geometry-gs"):', source)
-        self.assertIn('if representation != "smol":', source)
+        self.assertIn('if representation not in ("geometry_gs", "geometry-gs"):', source)
 
         # Verify every CLI flag emitted by build_train_command for geometry_gs parses cleanly
         # with train.py's actual ArgumentParser.
@@ -142,7 +125,7 @@ class TestGeometryGSRelease(unittest.TestCase):
         exec(trimmed, ns)
         parser = ns["parser"]
 
-        for rate_point in ("geometry_base", "geometry_compact", "geometry_hq", "geometry_1gmm_d1"):
+        for rate_point in ("geometry_base", "geometry_compact", "geometry_hq"):
             rcfg = resolve_experiment_config(
                 bundle=self.bundle,
                 method="geometry_gs",
@@ -154,17 +137,14 @@ class TestGeometryGSRelease(unittest.TestCase):
             cmd = build_train_command(rcfg, exp_dir="/tmp/exp_geom_parse")
             parsed = parser.parse_args(cmd[2:])
             self.assertEqual(parsed.representation, "geometry_gs")
-            self.assertFalse(parsed.smol_use_mlp_scaling)
-            self.assertTrue(parsed.smol_use_explicit_rotation)
-            self.assertEqual(parsed.smol_rotation_canon_domain, "o24")
-            self.assertEqual(parsed.smol_stage3_prune_mode, "d_l1_abs")
-            self.assertAlmostEqual(parsed.smol_opacity_reg_cap_tau, 0.20)
-            self.assertAlmostEqual(parsed.smol_depth_var_lambda, 0.002)
+            self.assertFalse(parsed.use_mlp_scaling)
+            self.assertTrue(parsed.use_explicit_rotation)
+            self.assertEqual(parsed.rotation_canon_domain, "o24")
+            self.assertEqual(parsed.stage3_prune_mode, "d_l1_abs")
+            self.assertAlmostEqual(parsed.opacity_reg_cap_tau, 0.20)
+            self.assertAlmostEqual(parsed.depth_var_lambda, 0.002)
 
-    def test_eval_geometry_gs_delegates_to_eval_smol_nozip(self) -> None:
-        self.assertIs(eval_geometry_gs.main, eval_smol_nozip.main)
-        self.assertIs(eval_geometry_gs.evaluate_ckpt_nozip, eval_smol_nozip.evaluate_ckpt_nozip)
-
+    def test_eval_geometry_gs_cli_help(self) -> None:
         proc = subprocess.run(
             [sys.executable, os.path.join(REPO_ROOT, "scripts/eval_geometry_gs.py"), "--help"],
             cwd=REPO_ROOT,

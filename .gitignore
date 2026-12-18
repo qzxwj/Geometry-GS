@@ -31,6 +31,5 @@ submodules/*/
 *.ply
 *.zip
 !submodules/*.zip
-*.smolgeo
-*.smolhash
-*.smolac
+*.octree
+*.attr

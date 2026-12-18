@@ -48,17 +48,9 @@ class ParamGroup:
                 setattr(group, arg[0], arg[1])
         return group
 
-class ModelParams(ParamGroup): 
+class ModelParams(ParamGroup):
     def __init__(self, parser, sentinel=False):
         self.sh_degree = 3
-        self.feat_dim = 50
-        self.n_offsets = 10
-        self.voxel_size =  0.001 # if voxel_size<=0, using 1nn dist
-        self.update_depth = 3
-        self.update_init_factor = 16
-        self.update_hierachy_factor = 4
-
-        self.use_feat_bank = False
         self._source_path = ""
         self._model_path = ""
         self._images = "images"
@@ -68,28 +60,28 @@ class ModelParams(ParamGroup):
         self.eval = True
         self.lod = 0
 
-        # Geometry-GS / Smol-GS Abstract Gaussian representation options
+        # Geometry-GS abstract Gaussian representation options
         self.representation = "geometry_gs"
-        self.smol_feat_dim = 8
-        self.smol_feat_init_std = 0.01
-        self.smol_mlp_hidden_dim = 128
-        self.smol_mlp_num_layers = 3
-        self.smol_octree_depth = 16
-        self.smol_octree_embedding_dim = 8
-        self.smol_octree_hidden_dim = 64
-        self.smol_pos_enc_dim = 8
-        self.smol_pos_encoding_mode = "zero_placeholder"
-        self.smol_positional_encoding = "none"
-        self.smol_aabb_update_mode = "dynamic"
-        self.smol_aabb_oob_policy = "raise"
-        self.smol_octree_input_centered = False
-        self.smol_mlp_oct_activation = "relu"
-        self.smol_mlp_oct_leaky_slope = 0.01
-        self.smol_use_mlp_scaling = True
-        self.smol_use_explicit_rotation = False
-        self.smol_scale_param_mode = "unordered_log"
-        self.smol_use_prefilter = False
-        self.smol_validate_inputs = False
+        self.feat_dim = 8
+        self.feat_init_std = 0.01
+        self.mlp_hidden_dim = 128
+        self.mlp_num_layers = 3
+        self.octree_depth = 16
+        self.octree_embedding_dim = 8
+        self.octree_hidden_dim = 64
+        self.pos_enc_dim = 8
+        self.pos_encoding_mode = "zero_placeholder"
+        self.positional_encoding = "none"
+        self.aabb_update_mode = "dynamic"
+        self.aabb_oob_policy = "raise"
+        self.octree_input_centered = False
+        self.mlp_oct_activation = "relu"
+        self.mlp_oct_leaky_slope = 0.01
+        self.use_mlp_scaling = True
+        self.use_explicit_rotation = False
+        self.scale_param_mode = "unordered_log"
+        self.use_prefilter = False
+        self.validate_inputs = False
         super().__init__(parser, "Loading Parameters", sentinel)
 
     def extract(self, args):
@@ -107,108 +99,41 @@ class PipelineParams(ParamGroup):
 class OptimizationParams(ParamGroup):
     def __init__(self, parser):
         self.iterations = 30_000
-        self.position_lr_init = 0.0
-        self.position_lr_final = 0.0
-        self.position_lr_delay_mult = 0.01
-        self.position_lr_max_steps = 30_000
-
-        self.offset_lr_init = 0.01
-        self.offset_lr_final = 0.0001
-        self.offset_lr_delay_mult = 0.01
-        self.offset_lr_max_steps = 30_000
-
-        self.mask_lr_init = 0.01
-        self.mask_lr_final = 0.0001
-        self.mask_lr_delay_mult = 0.01
-        self.mask_lr_max_steps = 30_000
-
-        self.feature_lr = 0.0075
-        self.opacity_lr = 0.02
-        self.scaling_lr = 0.007
-        self.rotation_lr = 0.002
-
-        self.mlp_opacity_lr_init = 0.002
-        self.mlp_opacity_lr_final = 0.00002
-        self.mlp_opacity_lr_delay_mult = 0.01
-        self.mlp_opacity_lr_max_steps = 30_000
-
-        self.mlp_cov_lr_init = 0.004
-        self.mlp_cov_lr_final = 0.004
-        self.mlp_cov_lr_delay_mult = 0.01
-        self.mlp_cov_lr_max_steps = 30_000
-
-        self.mlp_color_lr_init = 0.008
-        self.mlp_color_lr_final = 0.00005
-        self.mlp_color_lr_delay_mult = 0.01
-        self.mlp_color_lr_max_steps = 30_000
-
-        self.mlp_featurebank_lr_init = 0.01
-        self.mlp_featurebank_lr_final = 0.00001
-        self.mlp_featurebank_lr_delay_mult = 0.01
-        self.mlp_featurebank_lr_max_steps = 30_000
-
-        self.encoding_xyz_lr_init = 0.005
-        self.encoding_xyz_lr_final = 0.00001
-        self.encoding_xyz_lr_delay_mult = 0.33
-        self.encoding_xyz_lr_max_steps = 30_000
-
-        self.mlp_grid_lr_init = 0.005
-        self.mlp_grid_lr_final = 0.00001
-        self.mlp_grid_lr_delay_mult = 0.01
-        self.mlp_grid_lr_max_steps = 30_000
-
-        self.mlp_deform_lr_init = 0.005
-        self.mlp_deform_lr_final = 0.0005
-        self.mlp_deform_lr_delay_mult = 0.01
-        self.mlp_deform_lr_max_steps = 30_000
-
-        self.mlp_hyp_lr_init = 0.005
-        self.mlp_hyp_lr_final = 0.0005
-        self.mlp_hyp_lr_delay_mult = 0.01
-        self.mlp_hyp_lr_max_steps = 30_000
 
         self.percent_dense = 0.01
         self.lambda_dssim = 0.2
-        
-        # for anchor densification
-        self.start_stat = 500
-        self.update_from = 1500
-        self.update_interval = 100
-        self.update_until = 15_000
-        
-        self.min_opacity = 0.005  # 0.2
-        self.success_threshold = 0.8
+        self.min_opacity = 0.005
         self.densify_grad_threshold = 0.0002
 
-        # Smol-GS Abstract Gaussian optimization parameters (Appendix A.2 Table A5)
-        self.smol_xyz_lr_init = 0.0002
-        self.smol_xyz_lr_final = 1e-5
-        self.smol_xyz_lr_max_steps = 30_000
-        self.smol_scale_xyz_lr_by_extent = False
+        # Abstract Gaussian optimization parameters
+        self.xyz_lr_init = 0.0002
+        self.xyz_lr_final = 1e-5
+        self.xyz_lr_max_steps = 30_000
+        self.scale_xyz_lr_by_extent = False
 
-        self.smol_feature_lr_init = 0.0075
-        self.smol_feature_lr_final = 0.0075
-        self.smol_feature_lr_max_steps = 30_000
+        self.feature_lr_init = 0.0075
+        self.feature_lr_final = 0.0075
+        self.feature_lr_max_steps = 30_000
 
-        self.smol_scaling_ctrl_lr_init = 0.01
-        self.smol_scaling_ctrl_lr_final = 0.002
-        self.smol_scaling_ctrl_lr_max_steps = 30_000
+        self.scaling_ctrl_lr_init = 0.01
+        self.scaling_ctrl_lr_final = 0.002
+        self.scaling_ctrl_lr_max_steps = 30_000
 
-        self.smol_rotation_lr_init = 0.002
-        self.smol_rotation_lr_final = 0.001
-        self.smol_rotation_lr_max_steps = 30_000
+        self.rotation_lr_init = 0.002
+        self.rotation_lr_final = 0.001
+        self.rotation_lr_max_steps = 30_000
 
-        self.smol_mlp_opacity_lr_init = 0.002
-        self.smol_mlp_opacity_lr_final = 2e-5
-        self.smol_mlp_color_lr_init = 0.008
-        self.smol_mlp_color_lr_final = 5e-5
-        self.smol_mlp_rotation_lr_init = 0.004
-        self.smol_mlp_rotation_lr_final = 0.004
-        self.smol_mlp_scaling_lr_init = 0.004
-        self.smol_mlp_scaling_lr_final = 0.004
-        self.smol_mlp_oct_lr_init = 0.008
-        self.smol_mlp_oct_lr_final = 0.008
-        self.smol_mlp_lr_max_steps = 30_000
+        self.mlp_opacity_lr_init = 0.002
+        self.mlp_opacity_lr_final = 2e-5
+        self.mlp_color_lr_init = 0.008
+        self.mlp_color_lr_final = 5e-5
+        self.mlp_rotation_lr_init = 0.004
+        self.mlp_rotation_lr_final = 0.004
+        self.mlp_scaling_lr_init = 0.004
+        self.mlp_scaling_lr_final = 0.004
+        self.mlp_oct_lr_init = 0.008
+        self.mlp_oct_lr_final = 0.008
+        self.mlp_lr_max_steps = 30_000
 
         super().__init__(parser, "Optimization Parameters")
 
