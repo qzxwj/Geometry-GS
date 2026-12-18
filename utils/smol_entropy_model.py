@@ -34,31 +34,30 @@ from utils.smol_hash_grid import (
 from utils.smol_geometry import SmolAABB
 from utils.smol_geom_context import (
     DEFAULT_CROSS_K,
-    DEFAULT_DEC_SHAPE_DIM,
     DEFAULT_GEOM_CHUNK_SIZE,
     DEFAULT_KNN_K,
     DEFAULT_MORTON_WINDOW,
     DEFAULT_OCTREE_DEPTH,
-    DEFAULT_PAIR_GEOM_DIM,
     DEFAULT_POS_FEAT_DIM,
     DEFAULT_POS_HIDDEN_DIM,
     SUPPORTED_CROSS_ATTN_MODES,
     HierPositionGeometryCache,
     PositionGeometryCache,
-    SmolCrossLayerGeomBlock,
-    SmolDecodedShapeEncoder,
     SmolLocalGeomPredictorMLP0,
     SmolLocalPositionEncoder,
     SmolLocalRotPredictor,
+    SmolMahalanobisKernelBlock,
+    bijective_permute,
     build_hier_position_geometry_cache,
     build_position_geometry_cache,
-    compute_decoded_ellipsoid_features,
     compute_nbr_local_frames,
     compute_pca_local_frames,
     compute_scale_anisotropy_features,
+    get_compiled_gmkc_kernels,
     global_v_rp_to_local_d2_v_rp,
     local_v_rp_to_global_d2_v_rp,
-    precompute_ref_principal_axes,
+    precompute_ref_ellipsoid_metric,
+    should_use_compiled_gmkc,
 )
 
 
@@ -343,7 +342,7 @@ class SmolEntropyContextConfig:
     morton_window: int = DEFAULT_MORTON_WINDOW
     topology_refresh_interval: int = DEFAULT_TOPOLOGY_REFRESH_INTERVAL
     cross_k: int = DEFAULT_CROSS_K
-    cross_attn_mode: str = "qkv"
+    cross_attn_mode: str = "maha_kernel"
     hier_feature_context: bool = False
     hier_detach_ref_feat: bool = False
     hier_local_rot_frame: bool = False
@@ -422,7 +421,7 @@ class SmolEntropyContextConfig:
                 data.get("topology_refresh_interval", DEFAULT_TOPOLOGY_REFRESH_INTERVAL)
             ),
             cross_k=int(data.get("cross_k", DEFAULT_CROSS_K)),
-            cross_attn_mode=str(data.get("cross_attn_mode", "qkv")),
+            cross_attn_mode=str(data.get("cross_attn_mode", "maha_kernel")),
             hier_feature_context=bool(data.get("hier_feature_context", False)),
             hier_detach_ref_feat=bool(data.get("hier_detach_ref_feat", False)),
             hier_local_rot_frame=bool(data.get("hier_local_rot_frame", False)),
@@ -1291,14 +1290,12 @@ class SmolLocalPosGeomEntropyParams(nn.Module):
 
 
 class SmolHierQKVGeomEntropyParams(nn.Module):
-    """Hash-free 3-level hierarchical explicit geometric context model (Phase 2: Option K-B + S1 + 3A).
+    """Hash-free 3-level hierarchical Bidirectional Gaussian Mahalanobis Kernel context model (GMKC).
 
-    - Feature stream: global 1-GMM (2*C + 1 scalars, untouched in Phase 2).
     - Shared PositionEncoder (13 -> 32 -> 16 + LN) produces h_pos for all N points.
-    - Shared DecShapeEncoder (9 -> 32 -> 16 + LN) encodes lower-layer decoded ellipsoids f_j^dec.
-    - L0 (~10%): MLP_0 (16 -> 32 -> 14) anchored at bar_ell_d_i.
-    - L1 (~25%): independent CrossLayerGeomBlock querying L0 (Top-K_nbr).
-    - L2 (~65%): independent CrossLayerGeomBlock querying L0 U L1 (Top-K_nbr).
+    - L0 (~10%): MLP_0 (16 -> 32 -> 7/14) anchored at bar_ell_d_i, global 1-GMM feature, optional PCA local rot head.
+    - L1 (~25%): SmolMahalanobisKernelBlock querying L0 (Top-K_nbr).
+    - L2 (~65%): SmolMahalanobisKernelBlock querying L0 U L1 (Top-K_nbr).
     """
 
     def __init__(
@@ -1308,7 +1305,7 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
         knn_k: int = DEFAULT_KNN_K,
         cross_k: int = DEFAULT_CROSS_K,
         morton_window: int = DEFAULT_MORTON_WINDOW,
-        cross_attn_mode: str = "qkv",
+        cross_attn_mode: str = "maha_kernel",
         enable_feature_context: bool = False,
         detach_ref_feat: bool = False,
         enable_local_rot_frame: bool = False,
@@ -1335,16 +1332,13 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
         self.enable_feature_context = bool(enable_feature_context)
         self.detach_ref_feat = bool(detach_ref_feat)
         self.enable_local_rot_frame = bool(enable_local_rot_frame) and (int(self.config.rotation_dim) > 0)
+        self._last_train_q_loc: Optional[torch.Tensor] = None
 
         self.feature_raw_logits = nn.Parameter(
             torch.zeros((2 * self.config.feat_dim + 1,), dtype=torch.float32)
         )
         self.pos_encoder = SmolLocalPositionEncoder(
             in_dim=DEFAULT_POS_FEAT_DIM,
-            hidden_dim=self.pos_hidden_dim,
-        )
-        self.dec_shape_encoder = SmolDecodedShapeEncoder(
-            in_dim=DEFAULT_DEC_SHAPE_DIM,
             hidden_dim=self.pos_hidden_dim,
         )
         self.mlp_0 = SmolLocalGeomPredictorMLP0(
@@ -1356,9 +1350,8 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
         )
         self.cross_blocks = nn.ModuleList(
             [
-                SmolCrossLayerGeomBlock(
+                SmolMahalanobisKernelBlock(
                     hidden_dim=self.pos_hidden_dim,
-                    pair_dim=DEFAULT_PAIR_GEOM_DIM,
                     rotation_dim=self.config.rotation_dim,
                     attn_mode=self.cross_attn_mode,
                     feat_dim=self.config.feat_dim,
@@ -1375,7 +1368,7 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
         return self.config.output_dim
 
     def ordered_serialized_tensors(self) -> List[Tuple[str, torch.Tensor]]:
-        """Deterministic tensor order for compact SMOLGE03/04/05 binary serialization."""
+        """Deterministic tensor order for compact SMOLGE06 binary serialization."""
         out: List[Tuple[str, torch.Tensor]] = [
             ("feature_raw_logits", self.feature_raw_logits),
             ("pos_encoder.fc1.weight", self.pos_encoder.fc1.weight),
@@ -1384,12 +1377,6 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
             ("pos_encoder.fc2.bias", self.pos_encoder.fc2.bias),
             ("pos_encoder.norm.weight", self.pos_encoder.norm.weight),
             ("pos_encoder.norm.bias", self.pos_encoder.norm.bias),
-            ("dec_shape_encoder.fc1.weight", self.dec_shape_encoder.fc1.weight),
-            ("dec_shape_encoder.fc1.bias", self.dec_shape_encoder.fc1.bias),
-            ("dec_shape_encoder.fc2.weight", self.dec_shape_encoder.fc2.weight),
-            ("dec_shape_encoder.fc2.bias", self.dec_shape_encoder.fc2.bias),
-            ("dec_shape_encoder.norm.weight", self.dec_shape_encoder.norm.weight),
-            ("dec_shape_encoder.norm.bias", self.dec_shape_encoder.norm.bias),
             ("mlp_0.fc1.weight", self.mlp_0.fc1.weight),
             ("mlp_0.fc1.bias", self.mlp_0.fc1.bias),
             ("mlp_0.fc2.weight", self.mlp_0.fc2.weight),
@@ -1399,15 +1386,15 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
             assert self.rot_head_l0 is not None
             out.extend(self.rot_head_l0.ordered_tensors("rot_head_l0"))
         for lvl_i, blk in enumerate(self.cross_blocks):
-            assert isinstance(blk, SmolCrossLayerGeomBlock)
+            assert isinstance(blk, SmolMahalanobisKernelBlock)
             out.extend(blk.ordered_tensors(f"cross_blocks.{lvl_i}"))
         return out
 
     def parameter_summary(self) -> Dict[str, Any]:
         tensors = self.ordered_serialized_tensors()
         total_params = sum(int(t.numel()) for _, t in tensors)
-        base_lin = 20 if self.cross_attn_mode == "qkv" else 12
-        feat_lin = (6 if self.cross_attn_mode == "qkv" else 4) if self.enable_feature_context else 0
+        base_lin = 4 + 2 * (3 if self.cross_attn_mode == "maha_kernel" else 2)
+        feat_lin = (2 * (3 if self.cross_attn_mode == "maha_kernel" else 2)) if self.enable_feature_context else 0
         rot_lin = 6 if self.enable_local_rot_frame else 0
         return {
             "num_linear_layers": base_lin + feat_lin + rot_lin,
@@ -1431,11 +1418,12 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
     def predict_feature_global(
         self,
         num_pts: int,
+        check_finite: bool = True,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         cfg = self.config
         c = cfg.feat_dim
         logits_1 = self.feature_raw_logits.float().unsqueeze(0)
-        if not torch.isfinite(logits_1).all():
+        if check_finite and not torch.isfinite(logits_1).all():
             raise ValueError("HierQKV feature_raw_logits contains NaN or Inf values.")
         f_mean_1 = logits_1[:, :c]
         f_std_1 = F.softplus(logits_1[:, c : 2 * c]) + float(cfg.sigma_min)
@@ -1503,11 +1491,11 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
             head = self.rot_head_l0
         elif level_tag == "l1":
             blk0 = self.cross_blocks[0]
-            assert isinstance(blk0, SmolCrossLayerGeomBlock)
+            assert isinstance(blk0, SmolMahalanobisKernelBlock)
             head = blk0.rot_head
         elif level_tag == "l2":
             blk1 = self.cross_blocks[1]
-            assert isinstance(blk1, SmolCrossLayerGeomBlock)
+            assert isinstance(blk1, SmolMahalanobisKernelBlock)
             head = blk1.rot_head
         else:
             raise ValueError(f"Unsupported level_tag={level_tag!r}; expected 'l0', 'l1', or 'l2'.")
@@ -1539,11 +1527,12 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
         self,
         feat_out: torch.Tensor,
         f_ref: torch.Tensor,
+        check_finite: bool = True,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         cfg = self.config
         c = cfg.feat_dim
         logits_1 = self.feature_raw_logits.float().unsqueeze(0)
-        if not torch.isfinite(logits_1).all():
+        if check_finite and not torch.isfinite(logits_1).all():
             raise ValueError("HierQKV feature_raw_logits contains NaN or Inf values.")
         base_raw_std = logits_1[:, c : 2 * c]
         base_raw_q = logits_1[:, 2 * c : 2 * c + 1]
@@ -1666,7 +1655,7 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
         ref_idx = geom_cache.l0_idx if level_idx == 0 else geom_cache.l01_idx
         edge = geom_cache.l1_to_l0 if level_idx == 0 else geom_cache.l2_to_l01
         blk = self.cross_blocks[level_idx]
-        assert isinstance(blk, SmolCrossLayerGeomBlock)
+        assert isinstance(blk, SmolMahalanobisKernelBlock)
 
         m = int(q_idx.numel())
         r = int(ref_idx.numel())
@@ -1717,64 +1706,30 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
             torch.backends.cuda.matmul.allow_tf32 = False
         try:
             with torch.cuda.amp.autocast(enabled=False):
-                ref_bar_ell = geom_cache.bar_ell_d[ref_idx]
-                f_dec, e_sym6, s_max = compute_decoded_ellipsoid_features(
-                    log_s=ref_log_s,
-                    v_rp=ref_v_rp,
-                    bar_ell_d=ref_bar_ell,
+                rot_ref, scale2_ref, mean_log_s_ref, e_min_ref, e_max_ref = precompute_ref_ellipsoid_metric(
+                    ref_log_s=ref_log_s,
+                    ref_v_rp=ref_v_rp,
                 )
-                e_sym6_det = e_sym6.detach()
-                s_max_det = s_max.detach()
 
-                e_min_ref: Optional[torch.Tensor] = None
-                e_max_ref: Optional[torch.Tensor] = None
                 q_pca_q_all: Optional[torch.Tensor] = None
                 if self.enable_local_rot_frame:
-                    assert ref_v_rp is not None
-                    e_min_ref, e_max_ref = precompute_ref_principal_axes(ref_log_s=ref_log_s, ref_v_rp=ref_v_rp)
                     pca_q_all, _, _ = geom_cache.get_pca_local_frames()
                     q_pca_q_all = pca_q_all[q_idx]
 
-                # Pre-project node-level K and V once on reference pool [R] (chunked deterministically if needed)
-                if deterministic_chunked and r > eff_chunk:
-                    v_parts = []
-                    k_parts = [] if blk.attn_mode == "qkv" else None
-                    for s in range(0, r, eff_chunk):
-                        e = min(r, s + eff_chunk)
-                        h_dec_v_c = self.dec_shape_encoder(f_dec[s:e])
-                        v_parts.append(blk.w_v_dec(h_dec_v_c))
-                        if blk.attn_mode == "qkv":
-                            assert blk.w_k is not None and k_parts is not None
-                            h_dec_k_c = self.dec_shape_encoder(f_dec[s:e].detach())
-                            k_parts.append(blk.w_k(h_dec_k_c))
-                    v_node_all = torch.cat(v_parts, dim=0)
-                    k_node_all = torch.cat(k_parts, dim=0) if k_parts is not None else None
-                else:
-                    h_dec_v = self.dec_shape_encoder(f_dec)
-                    v_node_all = blk.w_v_dec(h_dec_v)
-                    if blk.attn_mode == "qkv":
-                        assert blk.w_k is not None
-                        h_dec_k = self.dec_shape_encoder(f_dec.detach())
-                        k_node_all = blk.w_k(h_dec_k)
-                    else:
-                        k_node_all = None
-
+                xyz_ref_all = geom_cache.xyz[ref_idx]
+                xyz_q_all = geom_cache.xyz[q_idx]
                 h_pos_q_all = h_pos[q_idx]
-                q_c6_all = geom_cache.pos_feats[q_idx, 0:6]
                 q_bar_ell_all = geom_cache.bar_ell_d[q_idx]
 
                 feat_out_all: Optional[torch.Tensor] = None
                 f_ref_all: Optional[torch.Tensor] = None
                 local_rot_aux: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None
 
-                # Chunk queries to keep peak VRAM bounded (both train if huge & deterministic eval/encode/decode)
-                run_chunk = eff_chunk if deterministic_chunked else max(eff_chunk, 65536)
-                if m > run_chunk:
+                # Training runs full level in one call (faster, zero extra peak VRAM); eval/encode/decode chunks deterministically.
+                if deterministic_chunked and m > eff_chunk:
                     out_list, sref_list = [], []
                     fout_list: List[torch.Tensor] = []
                     fref_list: List[torch.Tensor] = []
-                    c_list: List[torch.Tensor] = []
-                    alpha_det_list: List[torch.Tensor] = []
                     qloc_list: List[torch.Tensor] = []
                     cohn_list: List[torch.Tensor] = []
                     coht_list: List[torch.Tensor] = []
@@ -1782,22 +1737,23 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
                     top1_sum = 0.0
                     f_ent_sum = 0.0
                     f_top1_sum = 0.0
-                    for s in range(0, m, run_chunk):
-                        e = min(m, s + run_chunk)
-                        o_c, sr_c, alpha_c, fo_c, fr_c, af_c, ci_c = blk.forward_chunk(
+                    tau_g_sum = torch.zeros((4,), dtype=torch.float64, device=dev)
+                    tau_f_sum = torch.zeros((4,), dtype=torch.float64, device=dev)
+                    has_tau_g = False
+                    has_tau_f = False
+                    for s in range(0, m, eff_chunk):
+                        e = min(m, s + eff_chunk)
+                        o_c, sr_c, alpha_c, fo_c, fr_c, af_c, tg_c, tf_c = blk.forward_chunk(
                             h_pos_q=h_pos_q_all[s:e],
-                            q_c6=q_c6_all[s:e],
+                            xyz_q=xyz_q_all[s:e],
                             q_bar_ell_d=q_bar_ell_all[s:e],
                             nbr_idx=edge.nbr_ref_local_idx[s:e],
-                            unit_dir=edge.unit_dir[s:e],
                             log_one_plus_d=edge.log_one_plus_d_ratio[s:e],
-                            g1_rel_dist=edge.g1_rel_dist[s:e],
-                            g2_target_align=edge.g2_target_align[s:e],
-                            g5_boundary_align=edge.g5_boundary_align[s:e],
-                            k_node_all=k_node_all,
-                            v_node_all=v_node_all,
-                            e_sym6_det_all=e_sym6_det,
-                            s_max_det_all=s_max_det,
+                            d_qry_maha=edge.d_qry_maha[s:e],
+                            xyz_ref_all=xyz_ref_all,
+                            rot_ref_all=rot_ref,
+                            scale2_ref_all=scale2_ref,
+                            mean_log_s_ref_all=mean_log_s_ref,
                             ref_log_s_all=ref_log_s,
                             ref_feat_all=ref_feat,
                         )
@@ -1808,21 +1764,17 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
                             fout_list.append(fo_c)
                             fref_list.append(fr_c)
                         if self.enable_local_rot_frame:
-                            c_list.append(ci_c)
-                            if deterministic_chunked:
-                                assert e_min_ref is not None and e_max_ref is not None and q_pca_q_all is not None
-                                ql_c, cn_c, ct_c = compute_nbr_local_frames(
-                                    e_min_ref=e_min_ref,
-                                    e_max_ref=e_max_ref,
-                                    nbr_idx=edge.nbr_ref_local_idx[s:e],
-                                    alpha_det=alpha_c.detach(),
-                                    fallback_pca_q_loc=q_pca_q_all[s:e],
-                                )
-                                qloc_list.append(ql_c)
-                                cohn_list.append(cn_c)
-                                coht_list.append(ct_c)
-                            else:
-                                alpha_det_list.append(alpha_c.detach())
+                            assert q_pca_q_all is not None
+                            ql_c, cn_c, ct_c = compute_nbr_local_frames(
+                                e_min_ref=e_min_ref,
+                                e_max_ref=e_max_ref,
+                                nbr_idx=edge.nbr_ref_local_idx[s:e],
+                                alpha_det=alpha_c.detach(),
+                                fallback_pca_q_loc=q_pca_q_all[s:e],
+                            )
+                            qloc_list.append(ql_c)
+                            cohn_list.append(cn_c)
+                            coht_list.append(ct_c)
                         if return_attn_stats:
                             with torch.no_grad():
                                 ent_sum += float(
@@ -1834,27 +1786,22 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
                                         (-(af_c * torch.log(af_c.clamp_min(1e-12))).sum(dim=-1)).sum().item()
                                     )
                                     f_top1_sum += float(af_c.max(dim=-1).values.sum().item())
+                                if tg_c is not None:
+                                    tau_g_sum = tau_g_sum + tg_c.to(torch.float64).sum(dim=0)
+                                    has_tau_g = True
+                                if tf_c is not None:
+                                    tau_f_sum = tau_f_sum + tf_c.to(torch.float64).sum(dim=0)
+                                    has_tau_f = True
                     out_all = torch.cat(out_list, dim=0)
                     s_ref_all = torch.cat(sref_list, dim=0)
                     if self.enable_feature_context:
                         feat_out_all = torch.cat(fout_list, dim=0)
                         f_ref_all = torch.cat(fref_list, dim=0)
                     if self.enable_local_rot_frame:
-                        c_all = torch.cat(c_list, dim=0)
-                        if deterministic_chunked:
-                            qloc_all = torch.cat(qloc_list, dim=0)
-                            cohn_all = torch.cat(cohn_list, dim=0)
-                            coht_all = torch.cat(coht_list, dim=0)
-                        else:
-                            assert e_min_ref is not None and e_max_ref is not None and q_pca_q_all is not None
-                            qloc_all, cohn_all, coht_all = compute_nbr_local_frames(
-                                e_min_ref=e_min_ref,
-                                e_max_ref=e_max_ref,
-                                nbr_idx=edge.nbr_ref_local_idx,
-                                alpha_det=torch.cat(alpha_det_list, dim=0),
-                                fallback_pca_q_loc=q_pca_q_all,
-                            )
-                        local_rot_aux = (c_all, qloc_all, cohn_all, coht_all)
+                        qloc_all = torch.cat(qloc_list, dim=0)
+                        cohn_all = torch.cat(cohn_list, dim=0)
+                        coht_all = torch.cat(coht_list, dim=0)
+                        local_rot_aux = (h_pos_q_all, qloc_all, cohn_all, coht_all)
                     if return_attn_stats:
                         stats["attn_entropy_mean"] = ent_sum / float(m)
                         stats["attn_top1_mean"] = top1_sum / float(m)
@@ -1864,26 +1811,37 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
                         if local_rot_aux is not None:
                             stats["coh_n_mean"] = float(local_rot_aux[2].mean().item())
                             stats["coh_t_mean"] = float(local_rot_aux[3].mean().item())
+                        if has_tau_g:
+                            tg_mean = (tau_g_sum / float(m)).cpu().tolist()
+                            stats["tau_g_ref"] = float(tg_mean[0])
+                            stats["tau_g_qry"] = float(tg_mean[1])
+                            stats["tau_g_iso"] = float(tg_mean[2])
+                            stats["tau_g_vol"] = float(tg_mean[3])
+                        if has_tau_f:
+                            tf_mean = (tau_f_sum / float(m)).cpu().tolist()
+                            stats["tau_f_ref"] = float(tf_mean[0])
+                            stats["tau_f_qry"] = float(tf_mean[1])
+                            stats["tau_f_iso"] = float(tf_mean[2])
+                            stats["tau_f_vol"] = float(tf_mean[3])
                 else:
-                    out_all, s_ref_all, alpha_all, feat_out_all, f_ref_all, alpha_f_all, c_all = blk.forward_chunk(
-                        h_pos_q=h_pos_q_all,
-                        q_c6=q_c6_all,
-                        q_bar_ell_d=q_bar_ell_all,
-                        nbr_idx=edge.nbr_ref_local_idx,
-                        unit_dir=edge.unit_dir,
-                        log_one_plus_d=edge.log_one_plus_d_ratio,
-                        g1_rel_dist=edge.g1_rel_dist,
-                        g2_target_align=edge.g2_target_align,
-                        g5_boundary_align=edge.g5_boundary_align,
-                        k_node_all=k_node_all,
-                        v_node_all=v_node_all,
-                        e_sym6_det_all=e_sym6_det,
-                        s_max_det_all=s_max_det,
-                        ref_log_s_all=ref_log_s,
-                        ref_feat_all=ref_feat,
+                    out_all, s_ref_all, alpha_all, feat_out_all, f_ref_all, alpha_f_all, tg_all, tf_all = (
+                        blk.forward_chunk(
+                            h_pos_q=h_pos_q_all,
+                            xyz_q=xyz_q_all,
+                            q_bar_ell_d=q_bar_ell_all,
+                            nbr_idx=edge.nbr_ref_local_idx,
+                            log_one_plus_d=edge.log_one_plus_d_ratio,
+                            d_qry_maha=edge.d_qry_maha,
+                            xyz_ref_all=xyz_ref_all,
+                            rot_ref_all=rot_ref,
+                            scale2_ref_all=scale2_ref,
+                            mean_log_s_ref_all=mean_log_s_ref,
+                            ref_log_s_all=ref_log_s,
+                            ref_feat_all=ref_feat,
+                        )
                     )
                     if self.enable_local_rot_frame:
-                        assert e_min_ref is not None and e_max_ref is not None and q_pca_q_all is not None
+                        assert q_pca_q_all is not None
                         qloc_all, cohn_all, coht_all = compute_nbr_local_frames(
                             e_min_ref=e_min_ref,
                             e_max_ref=e_max_ref,
@@ -1891,7 +1849,7 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
                             alpha_det=alpha_all.detach(),
                             fallback_pca_q_loc=q_pca_q_all,
                         )
-                        local_rot_aux = (c_all, qloc_all, cohn_all, coht_all)
+                        local_rot_aux = (h_pos_q_all, qloc_all, cohn_all, coht_all)
                     if return_attn_stats:
                         with torch.no_grad():
                             stats["attn_entropy_mean"] = float(
@@ -1906,19 +1864,26 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
                             if local_rot_aux is not None:
                                 stats["coh_n_mean"] = float(local_rot_aux[2].mean().item())
                                 stats["coh_t_mean"] = float(local_rot_aux[3].mean().item())
-
-                if return_attn_stats and blk.attn_mode == "qkv":
-                    with torch.no_grad():
-                        if blk.raw_tau is not None:
-                            stats["tau"] = float(F.softplus(blk.raw_tau).item())
-                        if self.enable_feature_context and blk.raw_tau_f is not None:
-                            stats["feat_tau"] = float(F.softplus(blk.raw_tau_f).item())
+                            if tg_all is not None:
+                                tg_mean = tg_all.mean(dim=0).cpu().tolist()
+                                stats["tau_g_ref"] = float(tg_mean[0])
+                                stats["tau_g_qry"] = float(tg_mean[1])
+                                stats["tau_g_iso"] = float(tg_mean[2])
+                                stats["tau_g_vol"] = float(tg_mean[3])
+                            if tf_all is not None:
+                                tf_mean = tf_all.mean(dim=0).cpu().tolist()
+                                stats["tau_f_ref"] = float(tf_mean[0])
+                                stats["tau_f_qry"] = float(tf_mean[1])
+                                stats["tau_f_iso"] = float(tf_mean[2])
+                                stats["tau_f_vol"] = float(tf_mean[3])
 
                 sm, ss, rqs, sts, rm, rs, rqr, str_ = self._parameterize_geom_out(out_all, s_ref_all)
                 fm = fs = rqf = stf = None
                 if self.enable_feature_context:
                     assert feat_out_all is not None and f_ref_all is not None
-                    fm, fs, rqf, stf = self._parameterize_feat_out(feat_out_all, f_ref_all)
+                    fm, fs, rqf, stf = self._parameterize_feat_out(
+                        feat_out_all, f_ref_all, check_finite=(mode != "train")
+                    )
                 return sm, ss, rqs, sts, rm, rs, rqr, str_, fm, fs, rqf, stf, local_rot_aux, stats
         finally:
             torch.backends.cuda.matmul.allow_tf32 = prev_tf32
@@ -1935,6 +1900,7 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
         max_abs_symbol: int = (1 << 23) - 1,
         check_symbol_bounds: bool = True,
         return_stats: bool = False,
+        step_recon_scale: float = 1.0,
     ) -> Tuple[
         EntropyParameters,
         torch.Tensor,
@@ -1964,6 +1930,8 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
             raise ValueError("raw_feature must be provided when enable_feature_context=True.")
 
         if n == 0:
+            if mode == "train":
+                self._last_train_q_loc = None
             f_mean, f_std, raw_q_f, f_step = self.predict_feature_global(0)
             empty3 = torch.empty((0, 3), dtype=torch.float32, device=dev)
             empty1 = torch.empty((0, 1), dtype=torch.float32, device=dev)
@@ -2011,6 +1979,42 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
                 check_bounds=check_symbol_bounds,
             )
 
+        # Zero-math-drift compiled fast path for full GMKC training on CUDA (eval/encode/decode NEVER use this).
+        if (
+            mode == "train"
+            and chunk_size is None
+            and not return_stats
+            and self.cross_attn_mode == "maha_kernel"
+            and hier_feat
+            and local_rot
+            and has_rot
+            and raw_rotation is not None
+            and raw_feature is not None
+            and int(geom_cache.l0_idx.numel()) > 0
+            and int(geom_cache.l1_idx.numel()) > 0
+            and int(geom_cache.l2_idx.numel()) > 0
+            and should_use_compiled_gmkc(n, raw_scaling.is_cuda)
+        ):
+            kernels = get_compiled_gmkc_kernels()
+            if kernels is not None:
+                return self._forward_causal_train_compiled(
+                    geom_cache=geom_cache,
+                    raw_scaling=raw_scaling,
+                    raw_rotation=raw_rotation,
+                    raw_feature=raw_feature,
+                    generator=generator,
+                    kernels=kernels,
+                    step_recon_scale=float(step_recon_scale),
+                )
+
+        eff_step_recon_scale = float(step_recon_scale) if mode == "train" else 1.0
+
+        def _scale_local_rot_render(raw_dr: torch.Tensor, q_dr: torch.Tensor) -> torch.Tensor:
+            if eff_step_recon_scale == 1.0:
+                return q_dr
+            noise_dr = q_dr - raw_dr
+            return q_dr + (eff_step_recon_scale - 1.0) * (noise_dr - noise_dr.detach())
+
         h_pos = self.encode_all_positions(geom_cache=geom_cache, chunk_size=chunk_size, mode=mode)
 
         # Level 0 (L0-A: feature uses global 1-GMM logits; local_rot uses PCA frame + causal decoded q_s0)
@@ -2044,7 +2048,7 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
                 )
                 raw_dr0 = global_v_rp_to_local_d2_v_rp(raw_rotation[geom_cache.l0_idx], q_loc0)
                 q_dr0, sym_r0 = _quant(raw_dr0, r_st0)
-                q_r0 = local_v_rp_to_global_d2_v_rp(q_dr0, q_loc0)
+                q_r0 = local_v_rp_to_global_d2_v_rp(_scale_local_rot_render(raw_dr0, q_dr0), q_loc0)
                 if return_stats and coh_n0.numel() > 0:
                     l0_coh_n_mean = float(coh_n0.mean().item())
                     l0_coh_t_mean = float(coh_t0.mean().item())
@@ -2057,7 +2061,7 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
         if hier_feat:
             assert raw_feature is not None
             n0 = int(geom_cache.l0_idx.numel())
-            f_m0, f_s0, rqf0, f_st0 = self.predict_feature_global(n0)
+            f_m0, f_s0, rqf0, f_st0 = self.predict_feature_global(n0, check_finite=(mode != "train"))
             q_f0, sym_f0 = _quant(raw_feature[geom_cache.l0_idx], f_st0)
 
         # Level 1 (queries L0)
@@ -2094,7 +2098,7 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
                 )
                 raw_dr1 = global_v_rp_to_local_d2_v_rp(raw_rotation[geom_cache.l1_idx], q_loc1)
                 q_dr1, sym_r1 = _quant(raw_dr1, r_st1)
-                q_r1 = local_v_rp_to_global_d2_v_rp(q_dr1, q_loc1)
+                q_r1 = local_v_rp_to_global_d2_v_rp(_scale_local_rot_render(raw_dr1, q_dr1), q_loc1)
             else:
                 assert r_st1 is not None
                 q_r1, sym_r1 = _quant(raw_rotation[geom_cache.l1_idx], r_st1)
@@ -2141,7 +2145,7 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
                 )
                 raw_dr2 = global_v_rp_to_local_d2_v_rp(raw_rotation[geom_cache.l2_idx], q_loc2)
                 q_dr2, sym_r2 = _quant(raw_dr2, r_st2)
-                q_r2 = local_v_rp_to_global_d2_v_rp(q_dr2, q_loc2)
+                q_r2 = local_v_rp_to_global_d2_v_rp(_scale_local_rot_render(raw_dr2, q_dr2), q_loc2)
             else:
                 assert r_st2 is not None
                 q_r2, sym_r2 = _quant(raw_rotation[geom_cache.l2_idx], r_st2)
@@ -2151,13 +2155,14 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
             assert raw_feature is not None and f_st2 is not None
             q_f2, sym_f2 = _quant(raw_feature[geom_cache.l2_idx], f_st2)
 
-        # Differentiable scatter back to canonical 0..N-1 order via inverse permutation
-        perm = torch.cat([geom_cache.l0_idx, geom_cache.l1_idx, geom_cache.l2_idx], dim=0)
-        inv_perm = torch.empty_like(perm)
-        inv_perm[perm] = torch.arange(n, dtype=torch.int64, device=dev)
+        # Differentiable scatter back to canonical 0..N-1 order via cached inverse permutation (zero RadixSort)
+        perm, inv_perm = geom_cache.get_perm_cache(include_pca=False)[:2]
 
         def _assemble(t0: torch.Tensor, t1: torch.Tensor, t2: torch.Tensor) -> torch.Tensor:
-            return torch.cat([t0, t1, t2], dim=0)[inv_perm]
+            cat_t = torch.cat([t0, t1, t2], dim=0)
+            if cat_t.requires_grad:
+                return bijective_permute(cat_t, inv_perm, perm)
+            return torch.index_select(cat_t, 0, inv_perm)
 
         s_mean = _assemble(s_m0, s_m1, s_m2)
         s_std = _assemble(s_s0, s_s1, s_s2)
@@ -2186,6 +2191,18 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
             coded_rotation = _assemble(q_dr0, q_dr1, q_dr2) if local_rot else q_rotation
             if sym_r0 is not None and sym_r1 is not None and sym_r2 is not None:
                 sym_rotation = _assemble(sym_r0, sym_r1, sym_r2)
+            if mode == "train":
+                if local_rot:
+                    with torch.no_grad():
+                        self._last_train_q_loc = torch.index_select(
+                            torch.cat((q_loc0.detach(), q_loc1.detach(), q_loc2.detach()), dim=0),
+                            0,
+                            inv_perm,
+                        )
+                else:
+                    self._last_train_q_loc = None
+        elif mode == "train":
+            self._last_train_q_loc = None
 
         q_feature: Optional[torch.Tensor] = None
         sym_feature: Optional[torch.Tensor] = None
@@ -2252,6 +2269,245 @@ class SmolHierQKVGeomEntropyParams(nn.Module):
             gmm_components=int(cfg.gmm_components),
         )
         return ep, q_scaling, sym_scaling, q_rotation, sym_rotation, q_feature, sym_feature, coded_rotation
+
+    def _forward_causal_train_compiled(
+        self,
+        geom_cache: HierPositionGeometryCache,
+        raw_scaling: torch.Tensor,
+        raw_rotation: torch.Tensor,
+        raw_feature: torch.Tensor,
+        generator: Optional[torch.Generator],
+        kernels: Dict[str, Any],
+        step_recon_scale: float = 1.0,
+    ) -> Tuple[
+        EntropyParameters,
+        torch.Tensor,
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+    ]:
+        """Zero-math-drift compiled fast path for GMKC training (100% canonical outputs, zero mid-forward syncs)."""
+        cfg = self.config
+        c = int(cfg.feat_dim)
+        smin = float(cfg.sigma_min)
+        qmin = float(cfg.q_min)
+        qbs = float(cfg.q_base_scaling)
+        qbr = float(cfg.q_base_rotation)
+        qbf = float(cfg.q_base_feature)
+        n0 = int(geom_cache.l0_idx.numel())
+        n1 = int(geom_cache.l1_idx.numel())
+        n01 = n0 + n1
+
+        (
+            perm,
+            inv_perm,
+            pos_feats_p,
+            bar_ell_p,
+            xyz_p,
+            pca_q0,
+            pca_cn0,
+            pca_ct0,
+            pca_q1,
+            pca_q2,
+        ) = geom_cache.get_perm_cache(include_pca=True)
+        e1 = geom_cache.l1_to_l0
+        e2 = geom_cache.l2_to_l01
+
+        k_d2 = kernels["d2_lqg"]
+        k_pre = kernels["precomp_ref"]
+        k_nbr = kernels["nbr_frame"]
+        k_d4 = kernels["maha_d4"]
+        k_agg = kernels["maha_agg"]
+        k_aniso = kernels["aniso"]
+        k_ps = kernels["param_s"]
+        k_pr = kernels["param_r"]
+        k_pf = kernels["param_f"]
+
+        with torch.cuda.amp.autocast(enabled=False):
+            step_scale_t = torch.tensor(
+                float(step_recon_scale),
+                dtype=raw_rotation.dtype,
+                device=raw_rotation.device,
+            )
+            if generator is not None:
+                u_s = torch.rand(raw_scaling.shape, dtype=raw_scaling.dtype, device=raw_scaling.device, generator=generator) - 0.5
+                u_r = torch.rand(raw_rotation.shape, dtype=raw_rotation.dtype, device=raw_rotation.device, generator=generator) - 0.5
+                u_f = torch.rand(raw_feature.shape, dtype=raw_feature.dtype, device=raw_feature.device, generator=generator) - 0.5
+            else:
+                u_s = torch.rand_like(raw_scaling) - 0.5
+                u_r = torch.rand_like(raw_rotation) - 0.5
+                u_f = torch.rand_like(raw_feature) - 0.5
+
+            rs_p = bijective_permute(raw_scaling, perm, inv_perm)
+            rr_p = bijective_permute(raw_rotation, perm, inv_perm)
+            rf_p = bijective_permute(raw_feature, perm, inv_perm)
+
+            h_pos_p = self.pos_encoder(pos_feats_p)
+            h0, h1, h2 = h_pos_p[:n0], h_pos_p[n0:n01], h_pos_p[n01:]
+            be0, be1, be2 = bar_ell_p[:n0], bar_ell_p[n0:n01], bar_ell_p[n01:]
+
+            # --- Level 0 ---
+            assert self.rot_head_l0 is not None
+            s_m0, s_s0, rqs0, s_st0, q_s0 = k_ps(self.mlp_0(h0), be0, rs_p[:n0], u_s[:n0], smin, qbs, qmin)
+            r_m0, r_s0, rqr0, r_st0 = k_pr(
+                self.rot_head_l0(torch.cat((h0, pca_cn0, pca_ct0, k_aniso(q_s0.detach())), dim=-1)),
+                smin,
+                qbr,
+                qmin,
+            )
+            q_dr0, q_r0 = k_d2(rr_p[:n0], pca_q0, r_st0, u_r[:n0], step_scale_t)
+
+            logits_1 = self.feature_raw_logits.float().unsqueeze(0)
+            base_std = logits_1[:, c : 2 * c]
+            base_q = logits_1[:, 2 * c : 2 * c + 1]
+            f_m0 = logits_1[:, :c].expand(n0, -1)
+            f_s0 = (F.softplus(base_std) + smin).expand(n0, -1)
+            rqf0 = base_q.expand(n0, -1)
+            f_st0 = _parameterize_quant_step(base_q, qbf, qmin).expand(n0, -1)
+            q_f0 = rf_p[:n0] + u_f[:n0] * f_st0
+
+            # --- Level 1 (queries L0) ---
+            blk0 = self.cross_blocks[0]
+            assert isinstance(blk0, SmolMahalanobisKernelBlock)
+            assert blk0.w_tau_g is not None and blk0.w_tau_f is not None
+            assert blk0.feat_norm is not None and blk0.feat_fc1 is not None and blk0.feat_fc2 is not None
+            assert blk0.rot_head is not None
+            with torch.no_grad():
+                rot0_r, sc20_r, mls0_r, emin0, emax0 = k_pre(q_s0.detach(), q_r0.detach())
+                d4_1 = k_d4(
+                    xyz_p[n0:n01], be1, e1.nbr_ref_local_idx, e1.log_one_plus_d_ratio, e1.d_qry_maha,
+                    xyz_p[:n0], rot0_r, sc20_r, mls0_r,
+                )
+            ref_f0_src = q_f0.detach() if blk0.detach_ref_feat else q_f0
+            al1, sr1, srel1, sdisp1, deff1, fr1, vdisp1 = k_agg(
+                F.softplus(blk0.w_tau_g(h1)),
+                F.softplus(blk0.w_tau_f(h1)),
+                d4_1,
+                be1,
+                e1.nbr_ref_local_idx,
+                q_s0,
+                ref_f0_src,
+                q_f0.detach(),
+            )
+            o1 = blk0.s_fc2(F.relu(blk0.s_fc1(blk0.s_norm(torch.cat((h1, srel1, sdisp1, deff1), dim=-1)))))
+            fo1 = blk0.feat_fc2(F.relu(blk0.feat_fc1(blk0.feat_norm(torch.cat((h1, fr1, vdisp1), dim=-1)))))
+            with torch.no_grad():
+                ql1, cn1, ct1 = k_nbr(emin0, emax0, e1.nbr_ref_local_idx, al1.detach(), pca_q1)
+            s_m1, s_s1, rqs1, s_st1, q_s1 = k_ps(o1, sr1, rs_p[n0:n01], u_s[n0:n01], smin, qbs, qmin)
+            r_m1, r_s1, rqr1, r_st1 = k_pr(
+                blk0.rot_head(torch.cat((h1, cn1, ct1, k_aniso(q_s1.detach())), dim=-1)),
+                smin,
+                qbr,
+                qmin,
+            )
+            q_dr1, q_r1 = k_d2(rr_p[n0:n01], ql1, r_st1, u_r[n0:n01], step_scale_t)
+            f_m1, f_s1, rqf1, f_st1, q_f1 = k_pf(fo1, fr1, base_std, base_q, rf_p[n0:n01], u_f[n0:n01], smin, qbf, qmin, c)
+
+            # --- Level 2 (queries L0 U L1) ---
+            q_s01 = torch.cat((q_s0, q_s1), dim=0)
+            q_r01 = torch.cat((q_r0, q_r1), dim=0)
+            q_f01 = torch.cat((q_f0, q_f1), dim=0)
+            blk1 = self.cross_blocks[1]
+            assert isinstance(blk1, SmolMahalanobisKernelBlock)
+            assert blk1.w_tau_g is not None and blk1.w_tau_f is not None
+            assert blk1.feat_norm is not None and blk1.feat_fc1 is not None and blk1.feat_fc2 is not None
+            assert blk1.rot_head is not None
+            with torch.no_grad():
+                rot01_r, sc201_r, mls01_r, emin01, emax01 = k_pre(q_s01.detach(), q_r01.detach())
+                d4_2 = k_d4(
+                    xyz_p[n01:], be2, e2.nbr_ref_local_idx, e2.log_one_plus_d_ratio, e2.d_qry_maha,
+                    xyz_p[:n01], rot01_r, sc201_r, mls01_r,
+                )
+            ref_f01_src = q_f01.detach() if blk1.detach_ref_feat else q_f01
+            al2, sr2, srel2, sdisp2, deff2, fr2, vdisp2 = k_agg(
+                F.softplus(blk1.w_tau_g(h2)),
+                F.softplus(blk1.w_tau_f(h2)),
+                d4_2,
+                be2,
+                e2.nbr_ref_local_idx,
+                q_s01,
+                ref_f01_src,
+                q_f01.detach(),
+            )
+            o2 = blk1.s_fc2(F.relu(blk1.s_fc1(blk1.s_norm(torch.cat((h2, srel2, sdisp2, deff2), dim=-1)))))
+            fo2 = blk1.feat_fc2(F.relu(blk1.feat_fc1(blk1.feat_norm(torch.cat((h2, fr2, vdisp2), dim=-1)))))
+            with torch.no_grad():
+                ql2, cn2, ct2 = k_nbr(emin01, emax01, e2.nbr_ref_local_idx, al2.detach(), pca_q2)
+            s_m2, s_s2, rqs2, s_st2, q_s2 = k_ps(o2, sr2, rs_p[n01:], u_s[n01:], smin, qbs, qmin)
+            r_m2, r_s2, rqr2, r_st2 = k_pr(
+                blk1.rot_head(torch.cat((h2, cn2, ct2, k_aniso(q_s2.detach())), dim=-1)),
+                smin,
+                qbr,
+                qmin,
+            )
+            q_dr2, q_r2 = k_d2(rr_p[n01:], ql2, r_st2, u_r[n01:], step_scale_t)
+            f_m2, f_s2, rqf2, f_st2, q_f2 = k_pf(fo2, fr2, base_std, base_q, rf_p[n01:], u_f[n01:], smin, qbf, qmin, c)
+
+            # Single packed bijective inverse-permutation back to canonical 0..N-1 order
+            packed_p = torch.cat(
+                (
+                    torch.cat((s_m0, s_m1, s_m2), dim=0),
+                    torch.cat((s_s0, s_s1, s_s2), dim=0),
+                    torch.cat((rqs0, rqs1, rqs2), dim=0),
+                    torch.cat((s_st0, s_st1, s_st2), dim=0),
+                    torch.cat((q_s01, q_s2), dim=0),
+                    torch.cat((r_m0, r_m1, r_m2), dim=0),
+                    torch.cat((r_s0, r_s1, r_s2), dim=0),
+                    torch.cat((rqr0, rqr1, rqr2), dim=0),
+                    torch.cat((r_st0, r_st1, r_st2), dim=0),
+                    torch.cat((q_r01, q_r2), dim=0),
+                    torch.cat((q_dr0, q_dr1, q_dr2), dim=0),
+                    torch.cat((f_m0, f_m1, f_m2), dim=0),
+                    torch.cat((f_s0, f_s1, f_s2), dim=0),
+                    torch.cat((rqf0, rqf1, rqf2), dim=0),
+                    torch.cat((f_st0, f_st1, f_st2), dim=0),
+                    torch.cat((q_f01, q_f2), dim=0),
+                ),
+                dim=-1,
+            )
+            packed = bijective_permute(packed_p, inv_perm, perm)
+            with torch.no_grad():
+                self._last_train_q_loc = torch.index_select(
+                    torch.cat((pca_q0, ql1, ql2), dim=0).detach(),
+                    0,
+                    inv_perm,
+                )
+            (
+                s_mean, s_std, raw_q_s, s_step, q_scaling,
+                r_mean, r_std, raw_q_r, r_step, q_rotation, coded_rotation,
+                f_mean, f_std, raw_q_f, f_step, q_feature,
+            ) = torch.split(
+                packed,
+                [3, 3, 1, 1, 3, 3, 3, 3, 3, 3, 3, c, c, 1, 1, c],
+                dim=-1,
+            )
+
+        ep = EntropyParameters(
+            feature_mean=f_mean,
+            feature_std=f_std,
+            scaling_mean=s_mean,
+            scaling_std=s_std,
+            feature_quant_adjustment=raw_q_f,
+            scaling_quant_adjustment=raw_q_s,
+            feature_step=f_step,
+            scaling_step=s_step,
+            rotation_mean=r_mean,
+            rotation_std=r_std,
+            rotation_quant_adjustment=raw_q_r,
+            rotation_step=r_step,
+            hash_feature=None,
+            raw_logits=None,
+            norm_stats=None,
+            mode="train",
+            scale_domain=cfg.scale_domain,
+            std_parameterization="standard_deviation",
+            scale_step_mode=cfg.scale_step_mode,
+            gmm_components=int(cfg.gmm_components),
+        )
+        return ep, q_scaling, None, q_rotation, None, q_feature, None, coded_rotation
 
 
 class SmolEntropyContextModel(nn.Module):
@@ -2329,6 +2585,8 @@ class SmolEntropyContextModel(nn.Module):
 
     def clear_geometry_cache(self) -> None:
         self._geom_cache = None
+        if hasattr(self.mlp_h, "_last_train_q_loc"):
+            self.mlp_h._last_train_q_loc = None
 
     @torch.no_grad()
     def refresh_geometry_cache(
@@ -2451,6 +2709,7 @@ class SmolEntropyContextModel(nn.Module):
         aabb: Optional[SmolAABB] = None,
         morton_codes: Optional[torch.Tensor] = None,
         geom_cache: Optional[HierPositionGeometryCache] = None,
+        step_recon_scale: float = 1.0,
     ) -> Tuple[
         EntropyParameters,
         torch.Tensor,
@@ -2481,6 +2740,7 @@ class SmolEntropyContextModel(nn.Module):
             max_abs_symbol=max_abs_symbol,
             check_symbol_bounds=check_symbol_bounds,
             return_stats=return_stats,
+            step_recon_scale=float(step_recon_scale),
         )
 
     def predict_entropy_parameters(

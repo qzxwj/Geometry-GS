@@ -792,9 +792,9 @@ if __name__ == "__main__":
     parser.add_argument(
         "--smol_cross_attn_mode",
         type=str,
-        choices=["qkv", "fixed_dist"],
-        default="qkv",
-        help="Cross-layer attention weighting mode for hier_qkv_geom ('qkv' or 'fixed_dist').",
+        choices=["maha_kernel", "fixed_dist"],
+        default="maha_kernel",
+        help="Cross-layer weighting mode for hier_qkv_geom ('maha_kernel' GMKC or 'fixed_dist' ablation).",
     )
     parser.add_argument(
         "--smol_hier_feature_context",
@@ -819,6 +819,45 @@ if __name__ == "__main__":
         type=int,
         default=500,
         help="Stage 4 (22k-30k) topology refresh interval in steps for local_pos_geom (default 500).",
+    )
+    parser.add_argument(
+        "--smol_disable_scu",
+        action="store_true",
+        default=False,
+        help="Hard kill-switch disabling Strided Context Update (forces --smol_entropy_update_interval=1 for ablations).",
+    )
+    parser.add_argument(
+        "--smol_entropy_update_interval",
+        type=int,
+        default=1,
+        help="Strided Context Update (SCU) interval K for Stage 4-5 entropy context forward/NLL (default 1 = off).",
+    )
+    parser.add_argument(
+        "--smol_entropy_dense_warmup_steps",
+        type=int,
+        default=200,
+        help="Dense K=1 warmup steps at Stage 4 NLL start (and half-window at Stage 5 entry & final polish) when SCU K>1 (default 200).",
+    )
+    parser.add_argument(
+        "--no_smol_entropy_stride_scale_lambda",
+        action="store_false",
+        dest="smol_entropy_stride_scale_lambda",
+        default=True,
+        help="Disable unbiased K*lambda_q rate-loss scaling on strided active steps when SCU K>1 (ablation only).",
+    )
+    parser.add_argument(
+        "--no_smol_entropy_step_recon_scale",
+        action="store_false",
+        dest="smol_entropy_step_recon_scale",
+        default=True,
+        help="Disable unbiased K* recon-grad scaling for quantization step heads on strided active steps (ablation only).",
+    )
+    parser.add_argument(
+        "--smol_scu_cached_rot_mode",
+        type=str,
+        choices=["local_d2", "global_iso"],
+        default="local_d2",
+        help="Cached-step rotation noise mode under SCU ('local_d2' = Option R1 anisotropic local D2; 'global_iso' = Option R2 isotropic ablation).",
     )
     parser.add_argument(
         "--smol_stage3_prune_mode",

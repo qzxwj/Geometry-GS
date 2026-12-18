@@ -21,6 +21,7 @@ Implements the first stage of hash-free explicit geometric context modeling for 
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
@@ -52,9 +53,10 @@ DEFAULT_HIER_L0_T_MIN: int = 3
 DEFAULT_HIER_MID_T0: int = 8
 DEFAULT_HIER_MID_T_MIN: int = 1
 DEFAULT_CROSS_K: int = 8
-DEFAULT_DEC_SHAPE_DIM: int = 9
-DEFAULT_PAIR_GEOM_DIM: int = 6
-SUPPORTED_CROSS_ATTN_MODES = ("qkv", "fixed_dist")
+DEFAULT_MAHA_METRIC_DIM: int = 4
+DEFAULT_MAHA_EPS: float = 0.05
+DEFAULT_MAHA_TAU_INIT: float = 0.7
+SUPPORTED_CROSS_ATTN_MODES = ("maha_kernel", "fixed_dist")
 
 
 @dataclass
@@ -526,17 +528,14 @@ class SmolLocalGeomPredictorMLP0(nn.Module):
 
 @dataclass
 class CrossLayerEdgeCache:
-    """Deterministic static pure-position pairwise features for cross-layer Top-K attention."""
+    """Deterministic static pure-position pairwise metrics for Bidirectional Mahalanobis Kernel context."""
 
     num_queries: int
     num_refs: int
     k: int
     nbr_ref_local_idx: torch.Tensor  # [M, k] int64 indices into 0..R-1 (ref pool)
-    unit_dir: torch.Tensor  # [M, k, 3] float32 unit vector (x_j - x_i) / d_ij
-    log_one_plus_d_ratio: torch.Tensor  # [M, k] float32 log(1 + d_ij / bar_d_i) >= 0
-    g1_rel_dist: torch.Tensor  # [M, k] float32 tanh(log(max(d_ij, vox) / bar_d_i))
-    g2_target_align: torch.Tensor  # [M, k] float32 u_ij^T C_i u_ij in [0, 1]
-    g5_boundary_align: torch.Tensor  # [M, k] float32 u_ij . u_bar_i in [-1, 1]
+    log_one_plus_d_ratio: torch.Tensor  # [M, k] float32 D_iso = log(1 + d_ij / bar_d_i) >= 0
+    d_qry_maha: torch.Tensor  # [M, k] float32 D_qry = 0.5*log(1 + (d_ij/bar_d_i)^2 u_ij^T (C_i + eps I)^{-1} u_ij) >= 0
 
 
 @dataclass
@@ -544,6 +543,7 @@ class HierPositionGeometryCache:
     """Deterministic 3-level adaptive octree partition + All->All 13D cache + L1->L0 / L2->L01 cross caches."""
 
     pos_cache: PositionGeometryCache
+    xyz: torch.Tensor  # [N, 3] float32 detached canonical coordinates
     l0_idx: torch.Tensor  # [N0] int64 ascending canonical indices
     l1_idx: torch.Tensor  # [N1] int64 ascending canonical indices
     l2_idx: torch.Tensor  # [N2] int64 ascending canonical indices
@@ -562,6 +562,7 @@ class HierPositionGeometryCache:
     _pca_q_loc: Optional[torch.Tensor] = None
     _pca_coh_n: Optional[torch.Tensor] = None
     _pca_coh_t: Optional[torch.Tensor] = None
+    _perm_cache: Optional[Tuple[torch.Tensor, ...]] = None
 
     @property
     def num_pts(self) -> int:
@@ -592,6 +593,42 @@ class HierPositionGeometryCache:
             self._pca_coh_n = coh_n
             self._pca_coh_t = coh_t
         return self._pca_q_loc, self._pca_coh_n, self._pca_coh_t
+
+    @torch.no_grad()
+    def get_perm_cache(self, include_pca: bool = True) -> Tuple[torch.Tensor, ...]:
+        """Lazily build and cache level-ordered (L0|L1|L2) permutation, inverse permutation, and contiguous static views."""
+        if self._perm_cache is None or (include_pca and len(self._perm_cache) < 10):
+            n = int(self.num_pts)
+            dev = self.l0_idx.device
+            perm = torch.cat((self.l0_idx, self.l1_idx, self.l2_idx), dim=0).contiguous()
+            inv_perm = torch.empty_like(perm)
+            if n > 0:
+                inv_perm[perm] = torch.arange(n, dtype=torch.int64, device=dev)
+            pos_feats_p = self.pos_feats[perm].contiguous()
+            bar_ell_p = self.bar_ell_d[perm].contiguous()
+            xyz_p = self.xyz[perm].contiguous()
+            if include_pca:
+                pca_q, pca_cn, pca_ct = self.get_pca_local_frames()
+                pca_q0 = pca_q[self.l0_idx].contiguous()
+                pca_cn0 = pca_cn[self.l0_idx].contiguous()
+                pca_ct0 = pca_ct[self.l0_idx].contiguous()
+                pca_q1 = pca_q[self.l1_idx].contiguous()
+                pca_q2 = pca_q[self.l2_idx].contiguous()
+                self._perm_cache = (
+                    perm,
+                    inv_perm,
+                    pos_feats_p,
+                    bar_ell_p,
+                    xyz_p,
+                    pca_q0,
+                    pca_cn0,
+                    pca_ct0,
+                    pca_q1,
+                    pca_q2,
+                )
+            else:
+                self._perm_cache = (perm, inv_perm, pos_feats_p, bar_ell_p, xyz_p)
+        return self._perm_cache
 
 
 @torch.no_grad()
@@ -787,7 +824,6 @@ def _build_cross_layer_edge_cache(
     xyz_f64: torch.Tensor,
     pos_feats: torch.Tensor,
     bar_ell_d_1d: torch.Tensor,
-    voxel_step: float,
     morton_codes: torch.Tensor,
     q_coords: torch.Tensor,
     q_idx: torch.Tensor,
@@ -795,7 +831,7 @@ def _build_cross_layer_edge_cache(
     cross_k: int,
     window_each: int,
 ) -> CrossLayerEdgeCache:
-    """Build deterministic static pairwise pure-position geometry cache for cross-layer attention."""
+    """Build deterministic static pairwise pure-position metrics (D_iso, D_qry) for GMKC."""
     m = int(q_idx.numel())
     r = int(ref_idx.numel())
     k_int = int(cross_k)
@@ -806,11 +842,8 @@ def _build_cross_layer_edge_cache(
             num_refs=r,
             k=k_int,
             nbr_ref_local_idx=torch.empty((m, k_int), dtype=torch.int64, device=dev),
-            unit_dir=torch.empty((m, k_int, 3), dtype=torch.float32, device=dev),
             log_one_plus_d_ratio=torch.empty((m, k_int), dtype=torch.float32, device=dev),
-            g1_rel_dist=torch.empty((m, k_int), dtype=torch.float32, device=dev),
-            g2_target_align=torch.empty((m, k_int), dtype=torch.float32, device=dev),
-            g5_boundary_align=torch.empty((m, k_int), dtype=torch.float32, device=dev),
+            d_qry_maha=torch.empty((m, k_int), dtype=torch.float32, device=dev),
         )
 
     nbr_local, raw_dist = retrieve_cross_layer_neighbors_dual_morton(
@@ -825,25 +858,18 @@ def _build_cross_layer_edge_cache(
 
     ref_xyz_f64 = xyz_f64[ref_idx]
     q_xyz_f64 = xyz_f64[q_idx]
-    q_bar_ell = bar_ell_d_1d[q_idx].unsqueeze(1)  # [M, 1] float64
-    q_bar_d = torch.exp(q_bar_ell)  # [M, 1] float64 >= voxel_step
+    q_bar_d = torch.exp(bar_ell_d_1d[q_idx].unsqueeze(1))  # [M, 1] float64 >= voxel_step
     q_c6 = pos_feats[q_idx, 0:6].to(torch.float64)  # [M, 6]
-    q_ubar = pos_feats[q_idx, 8:11].to(torch.float64)  # [M, 3]
 
-    unit_dir = torch.empty((m, k_int, 3), dtype=torch.float32, device=dev)
     log_one_plus_d = torch.empty((m, k_int), dtype=torch.float32, device=dev)
-    g1_rel = torch.empty((m, k_int), dtype=torch.float32, device=dev)
-    g2_align = torch.empty((m, k_int), dtype=torch.float32, device=dev)
-    g5_bound = torch.empty((m, k_int), dtype=torch.float32, device=dev)
+    d_qry_maha = torch.empty((m, k_int), dtype=torch.float32, device=dev)
 
     chunk = 32768
     for s in range(0, m, chunk):
         e = min(m, s + chunk)
+        b_cnt = e - s
         rd = raw_dist[s:e]  # [B, k] float64
-        safe_d = rd.clamp_min(float(voxel_step))
-        log_d = torch.log(safe_d)
-        bd = q_bar_d[s:e]
-        be = q_bar_ell[s:e]
+        bd = q_bar_d[s:e]  # [B, 1] float64
 
         diff = ref_xyz_f64[nbr_local[s:e]] - q_xyz_f64[s:e].unsqueeze(1)  # [B, k, 3]
         valid = rd > 1e-12
@@ -853,40 +879,31 @@ def _build_cross_layer_edge_cache(
             torch.zeros_like(diff),
         )  # [B, k, 3] float64
 
-        ux, uy, uz = u[..., 0], u[..., 1], u[..., 2]
         c_sub = q_c6[s:e]  # [B, 6]
-        c_xx = c_sub[:, 0:1]
-        c_yy = c_sub[:, 1:2]
-        c_zz = c_sub[:, 2:3]
-        c_xy = c_sub[:, 3:4]
-        c_xz = c_sub[:, 4:5]
-        c_yz = c_sub[:, 5:6]
-        u_c_u = (
-            ux * ux * c_xx
-            + uy * uy * c_yy
-            + uz * uz * c_zz
-            + 2.0 * (ux * uy * c_xy + ux * uz * c_xz + uy * uz * c_yz)
-        ).clamp(0.0, 1.0)
+        c_mat = torch.empty((b_cnt, 3, 3), dtype=torch.float64, device=dev)
+        c_mat[:, 0, 0] = c_sub[:, 0]
+        c_mat[:, 1, 1] = c_sub[:, 1]
+        c_mat[:, 2, 2] = c_sub[:, 2]
+        c_mat[:, 0, 1] = c_mat[:, 1, 0] = c_sub[:, 3]
+        c_mat[:, 0, 2] = c_mat[:, 2, 0] = c_sub[:, 4]
+        c_mat[:, 1, 2] = c_mat[:, 2, 1] = c_sub[:, 5]
 
-        ub = q_ubar[s:e].unsqueeze(1)  # [B, 1, 3]
-        u_dot_ubar = (u * ub).sum(dim=-1).clamp(-1.0, 1.0)
+        evals, evecs = eigh_sym3x3_deterministic(c_mat)  # [B, 3], [B, 3, 3] f64
+        # Explicit elementwise projection (100% deterministic & chunk-invariant)
+        proj = (u.unsqueeze(-1) * evecs.unsqueeze(1)).sum(dim=2)  # [B, k, 3] f64
+        quad = (proj * proj / (evals.clamp_min(0.0) + float(DEFAULT_MAHA_EPS)).unsqueeze(1)).sum(dim=-1)  # [B, k]
 
-        unit_dir[s:e] = u.to(torch.float32)
-        log_one_plus_d[s:e] = torch.log1p((rd / bd).clamp_min(0.0)).to(torch.float32)
-        g1_rel[s:e] = torch.tanh(log_d - be).to(torch.float32)
-        g2_align[s:e] = u_c_u.to(torch.float32)
-        g5_bound[s:e] = u_dot_ubar.to(torch.float32)
+        d_ratio = (rd / bd).clamp_min(0.0)  # [B, k] f64
+        log_one_plus_d[s:e] = torch.log1p(d_ratio).to(torch.float32)
+        d_qry_maha[s:e] = (0.5 * torch.log1p((d_ratio * d_ratio * quad).clamp_min(0.0))).to(torch.float32)
 
     return CrossLayerEdgeCache(
         num_queries=m,
         num_refs=r,
         k=k_int,
         nbr_ref_local_idx=nbr_local.contiguous(),
-        unit_dir=unit_dir.contiguous(),
         log_one_plus_d_ratio=log_one_plus_d.contiguous(),
-        g1_rel_dist=g1_rel.contiguous(),
-        g2_target_align=g2_align.contiguous(),
-        g5_boundary_align=g5_bound.contiguous(),
+        d_qry_maha=d_qry_maha.contiguous(),
     )
 
 
@@ -924,14 +941,12 @@ def build_hier_position_geometry_cache(
             num_refs=0,
             k=ck,
             nbr_ref_local_idx=torch.empty((0, ck), dtype=torch.int64, device=dev),
-            unit_dir=torch.empty((0, ck, 3), dtype=torch.float32, device=dev),
             log_one_plus_d_ratio=torch.empty((0, ck), dtype=torch.float32, device=dev),
-            g1_rel_dist=torch.empty((0, ck), dtype=torch.float32, device=dev),
-            g2_target_align=torch.empty((0, ck), dtype=torch.float32, device=dev),
-            g5_boundary_align=torch.empty((0, ck), dtype=torch.float32, device=dev),
+            d_qry_maha=torch.empty((0, ck), dtype=torch.float32, device=dev),
         )
         return HierPositionGeometryCache(
             pos_cache=pos_cache,
+            xyz=torch.empty((0, 3), dtype=torch.float32, device=dev),
             l0_idx=empty_i,
             l1_idx=empty_i,
             l2_idx=empty_i,
@@ -995,7 +1010,6 @@ def build_hier_position_geometry_cache(
         xyz_f64=xyz_f64,
         pos_feats=pos_cache.pos_feats,
         bar_ell_d_1d=bar_ell_d_1d,
-        voxel_step=float(pos_cache.voxel_step),
         morton_codes=m_codes,
         q_coords=q_coords,
         q_idx=l1_idx,
@@ -1007,7 +1021,6 @@ def build_hier_position_geometry_cache(
         xyz_f64=xyz_f64,
         pos_feats=pos_cache.pos_feats,
         bar_ell_d_1d=bar_ell_d_1d,
-        voxel_step=float(pos_cache.voxel_step),
         morton_codes=m_codes,
         q_coords=q_coords,
         q_idx=l2_idx,
@@ -1018,6 +1031,7 @@ def build_hier_position_geometry_cache(
 
     return HierPositionGeometryCache(
         pos_cache=pos_cache,
+        xyz=xyz_det.contiguous(),
         l0_idx=l0_idx.contiguous(),
         l1_idx=l1_idx.contiguous(),
         l2_idx=l2_idx.contiguous(),
@@ -1054,56 +1068,6 @@ def v_rp_to_rotation_matrix(v_rp: torch.Tensor, eps: float = 1e-8) -> torch.Tens
     row1 = torch.stack((2.0 * (xy + rz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - rx)), dim=-1)
     row2 = torch.stack((2.0 * (xz - ry), 2.0 * (yz + rx), 1.0 - 2.0 * (xx + yy)), dim=-1)
     return torch.stack((row0, row1, row2), dim=-2)
-
-
-def compute_decoded_ellipsoid_features(
-    log_s: torch.Tensor,
-    v_rp: Optional[torch.Tensor],
-    bar_ell_d: torch.Tensor,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute O24/D2-invariant 9D decoded ellipsoid features from lower-layer (log_s, v_rp).
-
-    Returns:
-        f_dec:  [R, 9] = [vec_sym(E_tilde) (6D), tanh(sort_desc(log_s) - bar_ell_d) (3D)] in [-1, 1]
-        e_sym6: [R, 6] = [E_xx, E_yy, E_zz, E_xy, E_xz, E_yz] where E_tilde = Sigma / tr(Sigma)
-        s_max:  [R]    = max(log_s, dim=-1)
-    """
-    r = int(log_s.shape[0])
-    dev = log_s.device
-    dtype = log_s.dtype
-    if r == 0:
-        return (
-            torch.empty((0, DEFAULT_DEC_SHAPE_DIM), dtype=dtype, device=dev),
-            torch.empty((0, 6), dtype=dtype, device=dev),
-            torch.empty((0,), dtype=dtype, device=dev),
-        )
-
-    s_sorted, _ = torch.sort(log_s, dim=-1, descending=True)  # [R, 3]
-    s_max = s_sorted[:, 0]  # [R]
-    s_rel3 = torch.tanh(s_sorted - bar_ell_d)  # [R, 3] in (-1, 1)
-
-    if v_rp is not None:
-        rot = v_rp_to_rotation_matrix(v_rp)  # [R, 3, 3]
-        p = torch.softmax(2.0 * log_s, dim=-1)  # [R, 3], strictly invariant to constant shift
-        r_scaled = rot * p.unsqueeze(1)  # [R, 3, 3]
-        e_mat = torch.bmm(r_scaled, rot.transpose(1, 2))  # [R, 3, 3] symmetric trace=1
-        e_sym6 = torch.stack(
-            (
-                e_mat[:, 0, 0],
-                e_mat[:, 1, 1],
-                e_mat[:, 2, 2],
-                e_mat[:, 0, 1],
-                e_mat[:, 0, 2],
-                e_mat[:, 1, 2],
-            ),
-            dim=-1,
-        ).clamp(-1.0, 1.0)
-    else:
-        e_sym6 = torch.zeros((r, 6), dtype=dtype, device=dev)
-        e_sym6[:, 0:3] = 1.0 / 3.0
-
-    f_dec = torch.cat([e_sym6, s_rel3], dim=-1)
-    return f_dec, e_sym6, s_max
 
 
 # ==============================================================================
@@ -1483,22 +1447,41 @@ def rotmat_cols_to_quat_deterministic_f32(
 
 
 @torch.no_grad()
-def precompute_ref_principal_axes(
+def precompute_ref_ellipsoid_metric(
     ref_log_s: torch.Tensor,
-    ref_v_rp: torch.Tensor,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Precompute unit shortest (e_min) and longest (e_max) principal axes [R, 3] (float32) for Option B."""
+    ref_v_rp: Optional[torch.Tensor],
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-pass detached parser for lower-layer reference ellipsoids.
+
+    Returns:
+        rot_ref:        [R, 3, 3] float32 rotation matrices (columns = principal axes; identity if ref_v_rp is None)
+        scale2_ref:     [R, 3]    float32 exp(2 * log_s).clamp(1e-10, 1e4)
+        mean_log_s_ref: [R]       float32 mean(log_s, dim=-1)
+        e_min:          [R, 3]    float32 unit shortest principal axis (for sign-aligned local rot frame)
+        e_max:          [R, 3]    float32 unit longest principal axis (for sign-aligned local rot frame)
+    """
     r_cnt = int(ref_log_s.shape[0])
     dev = ref_log_s.device
     if r_cnt == 0:
-        e = torch.empty((0, 3), dtype=torch.float32, device=dev)
-        return e, e
-    rot = v_rp_to_rotation_matrix(ref_v_rp.detach().float())
-    s_idx = torch.argsort(ref_log_s.detach().float(), dim=-1, descending=True, stable=True)
+        return (
+            torch.empty((0, 3, 3), dtype=torch.float32, device=dev),
+            torch.empty((0, 3), dtype=torch.float32, device=dev),
+            torch.empty((0,), dtype=torch.float32, device=dev),
+            torch.empty((0, 3), dtype=torch.float32, device=dev),
+            torch.empty((0, 3), dtype=torch.float32, device=dev),
+        )
+    ls = ref_log_s.detach().float()
+    scale2_ref = torch.exp((2.0 * ls).clamp(-24.0, 10.0)).clamp(1e-10, 1e4).contiguous()
+    mean_log_s_ref = ls.mean(dim=-1).contiguous()
+    if ref_v_rp is not None:
+        rot_ref = v_rp_to_rotation_matrix(ref_v_rp.detach().float()).contiguous()
+    else:
+        rot_ref = torch.eye(3, dtype=torch.float32, device=dev).unsqueeze(0).expand(r_cnt, -1, -1).contiguous()
+    s_idx = torch.argsort(ls, dim=-1, descending=True, stable=True)
     ar = torch.arange(r_cnt, device=dev)
-    e_max = rot[ar, :, s_idx[:, 0]].contiguous()
-    e_min = rot[ar, :, s_idx[:, 2]].contiguous()
-    return e_min, e_max
+    e_max = rot_ref[ar, :, s_idx[:, 0]].contiguous()
+    e_min = rot_ref[ar, :, s_idx[:, 2]].contiguous()
+    return rot_ref, scale2_ref, mean_log_s_ref, e_min, e_max
 
 
 @torch.no_grad()
@@ -1612,44 +1595,33 @@ class SmolLocalRotPredictor(nn.Module):
         return self.fc2(F.relu(self.fc1(self.norm(x))))
 
 
-class SmolDecodedShapeEncoder(nn.Module):
-    """Shared lower-layer decoded ellipsoid encoder: [R, 9] -> 9 -> 2d -> d -> LayerNorm(d)."""
+class SmolMahalanobisKernelBlock(nn.Module):
+    """Bidirectional Gaussian Mahalanobis Kernel Cross-Layer Context Block (GMKC, Option D1 + T1).
 
-    def __init__(self, in_dim: int = DEFAULT_DEC_SHAPE_DIM, hidden_dim: int = DEFAULT_POS_HIDDEN_DIM) -> None:
-        super().__init__()
-        self.in_dim = int(in_dim)
-        self.hidden_dim = int(hidden_dim)
-        self.mid_dim = 2 * self.hidden_dim
-        self.fc1 = nn.Linear(self.in_dim, self.mid_dim)
-        self.fc2 = nn.Linear(self.mid_dim, self.hidden_dim)
-        self.norm = nn.LayerNorm(self.hidden_dim)
+    Replaces heavy 16D Q-K-V projections with a unified, scale- & O24-invariant 4-term physical metric:
+      D_ij = [D_ref, D_qry, D_iso, D_vol] >= 0:
+        - D_ref: 0.5 * log1p(sum_k ((x_i - x_j).e_{j,k})^2 / (s_{j,k}^2 + 0.05 * bar_d_i^2))
+        - D_qry: 0.5 * log1p((d_ij / bar_d_i)^2 * u_ij^T (C_i + 0.05 I)^{-1} u_ij)  (static cached)
+        - D_iso: log1p(d_ij / bar_d_i)                                              (static cached)
+        - D_vol: log1p(|mean(log s_j) - bar_ell_d_i|)                               (volume consistency)
 
-    def forward(self, f_dec: torch.Tensor) -> torch.Tensor:
-        z = F.relu(self.fc1(f_dec))
-        return self.norm(self.fc2(z))
+    Supports:
+      - `attn_mode='maha_kernel'`: Query-adaptive positive temperatures
+          tau_i^(m) = softplus(W_tau^(m) h_pos_i + b_tau^(m)) in R_+^4,
+          alpha_ij^(m) = softmax_j(-tau_i^(m) . D_ij).
+      - `attn_mode='fixed_dist'`: Parameter-free ablation baseline alpha_ij = softmax_j(-D_iso).
 
-
-class SmolCrossLayerGeomBlock(nn.Module):
-    """Single cross-layer Geometric Cross-Attention (Option K-B + S1 Scale Reference) + 2-layer MLP head.
-
-    Supports `attn_mode='qkv'` (learned Q-K-V with bounded distance prior) and
-    `attn_mode='fixed_dist'` (ablation baseline using fixed bounded weights ~ 1 / (1 + d_ij / bar_d_i)).
-
-    When `enable_feature_context=True` (Phase 3, Option 1B + G1):
-      - Reuses the exact geometric key `k_ij` and distance bias `log_one_plus_d` with an independent
-        appearance query projection `w_q_f` and distance decay `tau_f` to compute `alpha_f`.
-      - Aggregates lower-layer decoded features via first-order anchor `f_ref = sum_j alpha_f_ij f_j`
-        and detached second-order dispersion `v_disp = log1p(sqrt(sum_j alpha_f_det (f_j_det - f_ref_det)^2 + eps))`.
-      - Feeds `[c_i, f_ref, v_disp]` through `LayerNorm -> 2-layer MLP (zero-init output)` to predict
-        residual `(delta_mu_f, delta_raw_std_f, delta_raw_q_f)`.
+    Direct statistical moment aggregation feeds zero-initialized prediction heads:
+      - Scale/geom head: [h_pos_q (d), s_ref - bar_ell_d (3), s_disp (3), d_eff (2)] -> LN -> 2d -> ReLU -> 7 (or 14)
+      - Feature head:    [h_pos_q (d), f_ref (C), v_disp (C)] -> LN -> 2d -> ReLU -> 2*C + 1
+      - Local rot head:  SmolLocalRotPredictor (d+4 -> LN -> 24 -> ReLU -> 9) conditioned on h_pos_q
     """
 
     def __init__(
         self,
         hidden_dim: int = DEFAULT_POS_HIDDEN_DIM,
-        pair_dim: int = DEFAULT_PAIR_GEOM_DIM,
         rotation_dim: int = 3,
-        attn_mode: str = "qkv",
+        attn_mode: str = "maha_kernel",
         feat_dim: int = 8,
         enable_feature_context: bool = False,
         detach_ref_feat: bool = False,
@@ -1659,7 +1631,6 @@ class SmolCrossLayerGeomBlock(nn.Module):
         if attn_mode not in SUPPORTED_CROSS_ATTN_MODES:
             raise ValueError(f"Unsupported attn_mode={attn_mode!r}; expected {SUPPORTED_CROSS_ATTN_MODES}.")
         self.hidden_dim = int(hidden_dim)
-        self.pair_dim = int(pair_dim)
         self.rotation_dim = int(rotation_dim)
         self.attn_mode = str(attn_mode)
         self.feat_dim = int(feat_dim)
@@ -1667,31 +1638,24 @@ class SmolCrossLayerGeomBlock(nn.Module):
         self.detach_ref_feat = bool(detach_ref_feat)
         self.enable_local_rot_frame = bool(enable_local_rot_frame) and (self.rotation_dim > 0)
 
-        init_raw_tau = math.log(math.expm1(1.0))
-        if self.attn_mode == "qkv":
-            self.w_q = nn.Linear(self.hidden_dim, self.hidden_dim)
-            self.w_k = nn.Linear(self.hidden_dim, self.hidden_dim)
-            self.mlp_k_g_fc1 = nn.Linear(self.pair_dim, self.hidden_dim)
-            self.mlp_k_g_fc2 = nn.Linear(self.hidden_dim, self.hidden_dim)
-            self.k_norm = nn.LayerNorm(self.hidden_dim)
-            # softplus(raw_tau) initialized to 1.0 -> raw_tau = log(exp(1.0) - 1.0)
-            self.raw_tau = nn.Parameter(torch.tensor([init_raw_tau], dtype=torch.float32))
+        init_tau_bias = math.log(math.expm1(float(DEFAULT_MAHA_TAU_INIT)))
+        if self.attn_mode == "maha_kernel":
+            self.w_tau_g: Optional[nn.Linear] = nn.Linear(self.hidden_dim, DEFAULT_MAHA_METRIC_DIM)
+            nn.init.zeros_(self.w_tau_g.weight)
+            nn.init.constant_(self.w_tau_g.bias, init_tau_bias)
         else:
-            self.w_q = None
-            self.w_k = None
-            self.mlp_k_g_fc1 = None
-            self.mlp_k_g_fc2 = None
-            self.k_norm = None
-            self.raw_tau = None
+            self.w_tau_g = None
 
-        self.w_v_dec = nn.Linear(self.hidden_dim, self.hidden_dim)
-        self.w_v_g = nn.Linear(self.pair_dim, self.hidden_dim)
-        self.w_o = nn.Linear(self.hidden_dim, self.hidden_dim)
-        self.c_norm = nn.LayerNorm(self.hidden_dim)
-        self.mlp_head = SmolLocalGeomPredictorMLP0(
-            hidden_dim=self.hidden_dim,
-            rotation_dim=(0 if self.enable_local_rot_frame else self.rotation_dim),
-        )
+        # Geometry/Scale head: [h_pos_q (d), s_ref - bar_ell_d (3), s_disp (3), d_eff (2)] -> d + 8
+        s_in_dim = self.hidden_dim + 8
+        s_mid_dim = 2 * self.hidden_dim
+        s_out_dim = 7 if (self.enable_local_rot_frame or self.rotation_dim == 0) else 14
+        self.s_norm = nn.LayerNorm(s_in_dim)
+        self.s_fc1 = nn.Linear(s_in_dim, s_mid_dim)
+        self.s_fc2 = nn.Linear(s_mid_dim, s_out_dim)
+        nn.init.zeros_(self.s_fc2.weight)
+        nn.init.zeros_(self.s_fc2.bias)
+
         self.rot_head: Optional[SmolLocalRotPredictor] = (
             SmolLocalRotPredictor(hidden_dim=self.hidden_dim) if self.enable_local_rot_frame else None
         )
@@ -1699,14 +1663,12 @@ class SmolCrossLayerGeomBlock(nn.Module):
         if self.enable_feature_context:
             if self.feat_dim < 1:
                 raise ValueError(f"feat_dim must be >= 1 when enable_feature_context=True, got {self.feat_dim}.")
-            if self.attn_mode == "qkv":
-                self.w_q_f: Optional[nn.Linear] = nn.Linear(self.hidden_dim, self.hidden_dim)
-                self.raw_tau_f: Optional[nn.Parameter] = nn.Parameter(
-                    torch.tensor([init_raw_tau], dtype=torch.float32)
-                )
+            if self.attn_mode == "maha_kernel":
+                self.w_tau_f: Optional[nn.Linear] = nn.Linear(self.hidden_dim, DEFAULT_MAHA_METRIC_DIM)
+                nn.init.zeros_(self.w_tau_f.weight)
+                nn.init.constant_(self.w_tau_f.bias, init_tau_bias)
             else:
-                self.w_q_f = None
-                self.raw_tau_f = None
+                self.w_tau_f = None
             feat_in_dim = self.hidden_dim + 2 * self.feat_dim
             feat_mid_dim = 2 * self.hidden_dim
             feat_out_dim = 2 * self.feat_dim + 1
@@ -1716,57 +1678,38 @@ class SmolCrossLayerGeomBlock(nn.Module):
             nn.init.zeros_(self.feat_fc2.weight)
             nn.init.zeros_(self.feat_fc2.bias)
         else:
-            self.w_q_f = None
-            self.raw_tau_f = None
+            self.w_tau_f = None
             self.feat_norm = None
             self.feat_fc1 = None
             self.feat_fc2 = None
 
     def ordered_tensors(self, prefix: str) -> list:
         out = []
-        if self.attn_mode == "qkv":
-            assert self.w_q is not None and self.w_k is not None
-            assert self.mlp_k_g_fc1 is not None and self.mlp_k_g_fc2 is not None
-            assert self.k_norm is not None and self.raw_tau is not None
+        if self.attn_mode == "maha_kernel":
+            assert self.w_tau_g is not None
             out.extend(
                 [
-                    (f"{prefix}.w_q.weight", self.w_q.weight),
-                    (f"{prefix}.w_q.bias", self.w_q.bias),
-                    (f"{prefix}.w_k.weight", self.w_k.weight),
-                    (f"{prefix}.w_k.bias", self.w_k.bias),
-                    (f"{prefix}.mlp_k_g_fc1.weight", self.mlp_k_g_fc1.weight),
-                    (f"{prefix}.mlp_k_g_fc1.bias", self.mlp_k_g_fc1.bias),
-                    (f"{prefix}.mlp_k_g_fc2.weight", self.mlp_k_g_fc2.weight),
-                    (f"{prefix}.mlp_k_g_fc2.bias", self.mlp_k_g_fc2.bias),
-                    (f"{prefix}.k_norm.weight", self.k_norm.weight),
-                    (f"{prefix}.k_norm.bias", self.k_norm.bias),
-                    (f"{prefix}.raw_tau", self.raw_tau),
+                    (f"{prefix}.w_tau_g.weight", self.w_tau_g.weight),
+                    (f"{prefix}.w_tau_g.bias", self.w_tau_g.bias),
                 ]
             )
         out.extend(
             [
-                (f"{prefix}.w_v_dec.weight", self.w_v_dec.weight),
-                (f"{prefix}.w_v_dec.bias", self.w_v_dec.bias),
-                (f"{prefix}.w_v_g.weight", self.w_v_g.weight),
-                (f"{prefix}.w_v_g.bias", self.w_v_g.bias),
-                (f"{prefix}.w_o.weight", self.w_o.weight),
-                (f"{prefix}.w_o.bias", self.w_o.bias),
-                (f"{prefix}.c_norm.weight", self.c_norm.weight),
-                (f"{prefix}.c_norm.bias", self.c_norm.bias),
-                (f"{prefix}.mlp_head.fc1.weight", self.mlp_head.fc1.weight),
-                (f"{prefix}.mlp_head.fc1.bias", self.mlp_head.fc1.bias),
-                (f"{prefix}.mlp_head.fc2.weight", self.mlp_head.fc2.weight),
-                (f"{prefix}.mlp_head.fc2.bias", self.mlp_head.fc2.bias),
+                (f"{prefix}.s_norm.weight", self.s_norm.weight),
+                (f"{prefix}.s_norm.bias", self.s_norm.bias),
+                (f"{prefix}.s_fc1.weight", self.s_fc1.weight),
+                (f"{prefix}.s_fc1.bias", self.s_fc1.bias),
+                (f"{prefix}.s_fc2.weight", self.s_fc2.weight),
+                (f"{prefix}.s_fc2.bias", self.s_fc2.bias),
             ]
         )
         if self.enable_feature_context:
-            if self.attn_mode == "qkv":
-                assert self.w_q_f is not None and self.raw_tau_f is not None
+            if self.attn_mode == "maha_kernel":
+                assert self.w_tau_f is not None
                 out.extend(
                     [
-                        (f"{prefix}.w_q_f.weight", self.w_q_f.weight),
-                        (f"{prefix}.w_q_f.bias", self.w_q_f.bias),
-                        (f"{prefix}.raw_tau_f", self.raw_tau_f),
+                        (f"{prefix}.w_tau_f.weight", self.w_tau_f.weight),
+                        (f"{prefix}.w_tau_f.bias", self.w_tau_f.bias),
                     ]
                 )
             assert self.feat_norm is not None and self.feat_fc1 is not None and self.feat_fc2 is not None
@@ -1788,20 +1731,17 @@ class SmolCrossLayerGeomBlock(nn.Module):
     def forward_chunk(
         self,
         h_pos_q: torch.Tensor,  # [B, d]
-        q_c6: torch.Tensor,  # [B, 6]
+        xyz_q: torch.Tensor,  # [B, 3]
         q_bar_ell_d: torch.Tensor,  # [B, 1]
         nbr_idx: torch.Tensor,  # [B, k] into 0..R-1
-        unit_dir: torch.Tensor,  # [B, k, 3]
-        log_one_plus_d: torch.Tensor,  # [B, k]
-        g1_rel_dist: torch.Tensor,  # [B, k]
-        g2_target_align: torch.Tensor,  # [B, k]
-        g5_boundary_align: torch.Tensor,  # [B, k]
-        k_node_all: Optional[torch.Tensor],  # [R, d] pre-projected W_K(h_dec_k) (detached ref)
-        v_node_all: torch.Tensor,  # [R, d] pre-projected W_{V,dec}(h_dec_v) (grad-enabled ref)
-        e_sym6_det_all: torch.Tensor,  # [R, 6] detached E_tilde upper tri
-        s_max_det_all: torch.Tensor,  # [R] detached max(log_s)
+        log_one_plus_d: torch.Tensor,  # [B, k] D_iso
+        d_qry_maha: torch.Tensor,  # [B, k] D_qry
+        xyz_ref_all: torch.Tensor,  # [R, 3] detached ref coordinates
+        rot_ref_all: torch.Tensor,  # [R, 3, 3] detached ref principal axes (cols)
+        scale2_ref_all: torch.Tensor,  # [R, 3] detached exp(2*log_s)
+        mean_log_s_ref_all: torch.Tensor,  # [R] detached mean(log_s)
         ref_log_s_all: torch.Tensor,  # [R, 3] grad-enabled lower-layer log_s for Scale Reference
-        ref_feat_all: Optional[torch.Tensor] = None,  # [R, C] lower-layer quantized feature (Phase 3)
+        ref_feat_all: Optional[torch.Tensor] = None,  # [R, C] lower-layer quantized feature
     ) -> Tuple[
         torch.Tensor,
         torch.Tensor,
@@ -1809,111 +1749,399 @@ class SmolCrossLayerGeomBlock(nn.Module):
         Optional[torch.Tensor],
         Optional[torch.Tensor],
         Optional[torch.Tensor],
-        torch.Tensor,
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
     ]:
-        """Run one chunk of cross-layer attention -> returns (mlp_out, s_ref, alpha, feat_out, f_ref, alpha_f, c_i)."""
-        e_nbr = e_sym6_det_all[nbr_idx]  # [B, k, 6]
-        s_max_nbr = s_max_det_all[nbr_idx]  # [B, k]
+        """Run one chunk of Bidirectional Mahalanobis Kernel aggregation.
 
-        # g3 = u_ij^T E_tilde_j u_ij in [0, 1]
-        ux, uy, uz = unit_dir[..., 0], unit_dir[..., 1], unit_dir[..., 2]
-        g3_nbr_align = (
-            ux * ux * e_nbr[..., 0]
-            + uy * uy * e_nbr[..., 1]
-            + uz * uz * e_nbr[..., 2]
-            + 2.0
-            * (
-                ux * uy * e_nbr[..., 3]
-                + ux * uz * e_nbr[..., 4]
-                + uy * uz * e_nbr[..., 5]
-            )
-        ).clamp(0.0, 1.0)
+        Returns:
+            (s_out, s_ref, alpha_g, feat_out, f_ref, alpha_f, tau_g, tau_f)
+        """
+        with torch.no_grad():
+            diff_x = xyz_q.unsqueeze(1) - xyz_ref_all[nbr_idx]  # [B, k, 3]
+            rot_nb = rot_ref_all[nbr_idx]  # [B, k, 3, 3]
+            # Explicit elementwise projection (bit-exact & chunk-invariant; avoids cuBLAS bmm drift)
+            proj = (diff_x.unsqueeze(-1) * rot_nb).sum(dim=2)  # [B, k, 3]
+            bar_d2 = torch.exp(2.0 * q_bar_ell_d.clamp(-20.0, 20.0)).unsqueeze(-1)  # [B, 1, 1]
+            denom = (scale2_ref_all[nbr_idx] + float(DEFAULT_MAHA_EPS) * bar_d2).clamp_min(1e-12)
+            maha_ref2 = ((proj * proj) / denom).sum(dim=-1)  # [B, k]
+            d_ref = 0.5 * torch.log1p(maha_ref2.clamp_min(0.0))  # [B, k]
+            d_vol = torch.log1p((mean_log_s_ref_all[nbr_idx] - q_bar_ell_d).abs())  # [B, k]
+            d4 = torch.stack((d_ref, d_qry_maha, log_one_plus_d, d_vol), dim=-1)  # [B, k, 4]
 
-        # g4 = tr(C_i E_tilde_j) in [0, 1]
-        c_q = q_c6.unsqueeze(1)  # [B, 1, 6]
-        g4_shape_sim = (
-            c_q[..., 0] * e_nbr[..., 0]
-            + c_q[..., 1] * e_nbr[..., 1]
-            + c_q[..., 2] * e_nbr[..., 2]
-            + 2.0
-            * (
-                c_q[..., 3] * e_nbr[..., 3]
-                + c_q[..., 4] * e_nbr[..., 4]
-                + c_q[..., 5] * e_nbr[..., 5]
-            )
-        ).clamp(0.0, 1.0)
-
-        # g6 = tanh(max(s_j) - bar_ell_d_i) in (-1, 1)
-        g6_scale_diff = torch.tanh(s_max_nbr - q_bar_ell_d)
-
-        g_ij = torch.stack(
-            (
-                g1_rel_dist,
-                g2_target_align,
-                g3_nbr_align,
-                g4_shape_sim,
-                g5_boundary_align,
-                g6_scale_diff,
-            ),
-            dim=-1,
-        )  # [B, k, 6]
-
-        k_ij: Optional[torch.Tensor] = None
-        if self.attn_mode == "qkv":
-            assert self.w_q is not None and self.mlp_k_g_fc1 is not None and self.mlp_k_g_fc2 is not None
-            assert self.k_norm is not None and self.raw_tau is not None and k_node_all is not None
-            q = self.w_q(h_pos_q)  # [B, d]
-            k_g = self.mlp_k_g_fc2(F.relu(self.mlp_k_g_fc1(g_ij)))  # [B, k, d]
-            k_ij = self.k_norm(k_node_all[nbr_idx] + k_g)  # [B, k, d]
-            tau = F.softplus(self.raw_tau)  # [1] > 0
-            logits = (q.unsqueeze(1) * k_ij).sum(dim=-1) / math.sqrt(float(self.hidden_dim)) - tau * log_one_plus_d
-            alpha = torch.softmax(logits, dim=-1)  # [B, k]
+        tau_g: Optional[torch.Tensor] = None
+        if self.attn_mode == "maha_kernel":
+            assert self.w_tau_g is not None
+            tau_g = F.softplus(self.w_tau_g(h_pos_q))  # [B, 4] > 0
+            logits_g = -(tau_g.unsqueeze(1) * d4).sum(dim=-1)  # [B, k]
+            alpha_g = torch.softmax(logits_g, dim=-1)  # [B, k]
         else:
-            # Fixed bounded distance weighting: alpha_ij ~ 1 / (1 + d_ij / bar_d_i)
-            alpha = torch.softmax(-log_one_plus_d, dim=-1)  # [B, k]
+            alpha_g = torch.softmax(-log_one_plus_d, dim=-1)  # [B, k]
 
-        # Exact linear factorization: sum_j alpha_ij (W_{V,dec} h_j + W_{V,g} g_ij)
-        #                           = sum_j alpha_ij v_node[j] + W_{V,g}(sum_j alpha_ij g_ij)
-        agg_v_dec = (alpha.unsqueeze(-1) * v_node_all[nbr_idx]).sum(dim=1)  # [B, d]
-        agg_g = (alpha.unsqueeze(-1) * g_ij).sum(dim=1)  # [B, 6]
-        agg_v = agg_v_dec + self.w_v_g(agg_g)  # [B, d]
+        # Option S1: First-order Scale Reference (grad-enabled) + detached 2nd-order dispersion & effective metric
+        s_ref = (alpha_g.unsqueeze(-1) * ref_log_s_all[nbr_idx]).sum(dim=1)  # [B, 3]
+        s_ref_rel = s_ref - q_bar_ell_d  # [B, 3]
+        with torch.no_grad():
+            alpha_g_det = alpha_g.detach().unsqueeze(-1)  # [B, k, 1]
+            nbr_s_det = ref_log_s_all.detach()[nbr_idx]  # [B, k, 3]
+            s_ref_det = (alpha_g_det * nbr_s_det).sum(dim=1, keepdim=True)  # [B, 1, 3]
+            var_s = (alpha_g_det * (nbr_s_det - s_ref_det).square()).sum(dim=1)  # [B, 3]
+            s_disp = torch.log1p(torch.sqrt(var_s + 1e-6))  # [B, 3]
+            d_eff = (alpha_g_det * d4[..., 0:2]).sum(dim=1)  # [B, 2] = [E[D_ref], E[D_qry]]
 
-        c_i = self.c_norm(h_pos_q + self.w_o(agg_v))  # [B, d]
-        mlp_out = self.mlp_head(c_i)  # [B, 7 or 14]
-
-        # Option S1: Shared-weight Scale Reference
-        s_ref = (alpha.unsqueeze(-1) * ref_log_s_all[nbr_idx]).sum(dim=1)  # [B, 3]
+        s_in = self.s_norm(torch.cat((h_pos_q, s_ref_rel, s_disp, d_eff), dim=-1))
+        s_out = self.s_fc2(F.relu(self.s_fc1(s_in)))  # [B, 7 or 14]
 
         feat_out: Optional[torch.Tensor] = None
         f_ref: Optional[torch.Tensor] = None
         alpha_f: Optional[torch.Tensor] = None
+        tau_f: Optional[torch.Tensor] = None
         if self.enable_feature_context:
             if ref_feat_all is None:
                 raise ValueError("ref_feat_all must be provided when enable_feature_context=True.")
-            if self.attn_mode == "qkv":
-                assert self.w_q_f is not None and self.raw_tau_f is not None and k_ij is not None
-                q_f = self.w_q_f(h_pos_q)  # [B, d]
-                tau_f = F.softplus(self.raw_tau_f)  # [1] > 0
-                logits_f = (
-                    (q_f.unsqueeze(1) * k_ij).sum(dim=-1) / math.sqrt(float(self.hidden_dim))
-                    - tau_f * log_one_plus_d
-                )
+            if self.attn_mode == "maha_kernel":
+                assert self.w_tau_f is not None
+                tau_f = F.softplus(self.w_tau_f(h_pos_q))  # [B, 4] > 0
+                logits_f = -(tau_f.unsqueeze(1) * d4).sum(dim=-1)  # [B, k]
                 alpha_f = torch.softmax(logits_f, dim=-1)  # [B, k]
             else:
-                alpha_f = alpha
+                alpha_f = alpha_g
 
             ref_f_src = ref_feat_all.detach() if self.detach_ref_feat else ref_feat_all
             f_ref = (alpha_f.unsqueeze(-1) * ref_f_src[nbr_idx]).sum(dim=1)  # [B, C]
 
-            # Strictly detached local appearance dispersion: log1p(sqrt(Var_alpha(f_j) + eps))
-            alpha_f_det = alpha_f.detach().unsqueeze(-1)  # [B, k, 1]
-            nbr_f_det = ref_feat_all.detach()[nbr_idx]  # [B, k, C]
-            f_ref_det = (alpha_f_det * nbr_f_det).sum(dim=1, keepdim=True)  # [B, 1, C]
-            var_f = (alpha_f_det * (nbr_f_det - f_ref_det).square()).sum(dim=1)  # [B, C]
-            v_disp = torch.log1p(torch.sqrt(var_f + 1e-6))  # [B, C]
+            with torch.no_grad():
+                alpha_f_det = alpha_f.detach().unsqueeze(-1)  # [B, k, 1]
+                nbr_f_det = ref_feat_all.detach()[nbr_idx]  # [B, k, C]
+                f_ref_det = (alpha_f_det * nbr_f_det).sum(dim=1, keepdim=True)  # [B, 1, C]
+                var_f = (alpha_f_det * (nbr_f_det - f_ref_det).square()).sum(dim=1)  # [B, C]
+                v_disp = torch.log1p(torch.sqrt(var_f + 1e-6))  # [B, C]
 
             assert self.feat_norm is not None and self.feat_fc1 is not None and self.feat_fc2 is not None
-            feat_in = self.feat_norm(torch.cat((c_i, f_ref, v_disp), dim=-1))
+            feat_in = self.feat_norm(torch.cat((h_pos_q, f_ref, v_disp), dim=-1))
             feat_out = self.feat_fc2(F.relu(self.feat_fc1(feat_in)))
 
-        return mlp_out, s_ref, alpha, feat_out, f_ref, alpha_f, c_i
+        return s_out, s_ref, alpha_g, feat_out, f_ref, alpha_f, tau_g, tau_f
+
+
+# ==============================================================================
+# Zero-Math-Drift Training Acceleration Helpers (BijectivePermute + Compiled Kernels)
+# Eval/Encode/Decode ALWAYS bypasses these and runs the exact eager deterministic path.
+# ==============================================================================
+
+
+class _BijectivePermuteFn(torch.autograd.Function):
+    """Exact bijective row permutation whose backward is an inverse gather (avoids RadixSort scatter-add)."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        idx: torch.Tensor,
+        inv_idx: torch.Tensor,
+    ) -> torch.Tensor:
+        ctx.inv_idx = inv_idx
+        return torch.index_select(x, 0, idx)
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor) -> Tuple[torch.Tensor, None, None]:
+        return torch.index_select(grad_out, 0, ctx.inv_idx), None, None
+
+
+def bijective_permute(x: torch.Tensor, idx: torch.Tensor, inv_idx: torch.Tensor) -> torch.Tensor:
+    """Apply exact bijective row permutation `x[idx]` with O(N) gather backward `dy[inv_idx]`."""
+    return _BijectivePermuteFn.apply(x, idx, inv_idx)
+
+
+def _canon_d2_where_f32(
+    w: torch.Tensor,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    z: torch.Tensor,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """Branchless D2 4-fold canonicalization matching canonicalize_quat_d2_to_v_rp to <1e-7."""
+    with torch.no_grad():
+        aw, ax, ay, az = w.abs(), x.abs(), y.abs(), z.abs()
+        m0 = (aw >= ax) & (aw >= ay) & (aw >= az)
+        m1 = (~m0) & (ax >= ay) & (ax >= az)
+        m2 = (~m0) & (~m1) & (ay >= az)
+    bw = torch.where(m0, w, torch.where(m1, -x, torch.where(m2, -y, -z)))
+    bx = torch.where(m0, x, torch.where(m1, w, torch.where(m2, -z, y)))
+    by = torch.where(m0, y, torch.where(m1, z, torch.where(m2, w, -x)))
+    bz = torch.where(m0, z, torch.where(m1, -y, torch.where(m2, x, w)))
+    with torch.no_grad():
+        sgn = torch.where(bw < 0.0, -1.0, 1.0)
+    bw_pos = (bw * sgn).clamp_min(float(eps))
+    return torch.stack(((bx * sgn) / bw_pos, (by * sgn) / bw_pos, (bz * sgn) / bw_pos), dim=-1)
+
+
+def _d2_local_quant_global_impl(
+    raw_r: torch.Tensor,
+    q_loc: torch.Tensor,
+    r_step: torch.Tensor,
+    u_noise: torch.Tensor,
+    step_recon_scale: Any = 1.0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    vx, vy, vz = raw_r.unbind(dim=-1)
+    inv_n = torch.rsqrt((1.0 + vx * vx + vy * vy + vz * vz).clamp_min(1e-16))
+    qw, qx, qy, qz = inv_n, vx * inv_n, vy * inv_n, vz * inv_n
+    lw, lx, ly, lz = q_loc.unbind(dim=-1)
+    rw = lw * qw + lx * qx + ly * qy + lz * qz
+    rx = lw * qx - lx * qw - ly * qz + lz * qy
+    ry = lw * qy + lx * qz - ly * qw - lz * qx
+    rz = lw * qz - lx * qy + ly * qx - lz * qw
+    raw_dr = _canon_d2_where_f32(rw, rx, ry, rz)
+    noise_r = u_noise * r_step
+    q_dr = raw_dr + noise_r
+    q_dr_render = q_dr + (step_recon_scale - 1.0) * (noise_r - noise_r.detach())
+    dx, dy, dz = q_dr_render.unbind(dim=-1)
+    inv_n2 = torch.rsqrt((1.0 + dx * dx + dy * dy + dz * dz).clamp_min(1e-16))
+    qw2, qx2, qy2, qz2 = inv_n2, dx * inv_n2, dy * inv_n2, dz * inv_n2
+    gw = lw * qw2 - lx * qx2 - ly * qy2 - lz * qz2
+    gx = lw * qx2 + lx * qw2 + ly * qz2 - lz * qy2
+    gy = lw * qy2 - lx * qz2 + ly * qw2 + lz * qx2
+    gz = lw * qz2 + lx * qy2 - ly * qx2 + lz * qw2
+    q_r = _canon_d2_where_f32(gw, gx, gy, gz)
+    return q_dr, q_r
+
+
+def _precompute_ref_ellipsoid_metric_impl(
+    ref_log_s: torch.Tensor,
+    ref_v_rp: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ls = ref_log_s.float()
+    scale2 = torch.exp((2.0 * ls).clamp(-24.0, 10.0)).clamp(1e-10, 1e4)
+    mls = ls.mean(dim=-1)
+    vx, vy, vz = ref_v_rp.float().unbind(dim=-1)
+    inv_n = torch.rsqrt((1.0 + vx * vx + vy * vy + vz * vz).clamp_min(1e-16))
+    r, x, y, z = inv_n, vx * inv_n, vy * inv_n, vz * inv_n
+    xx, yy, zz = x * x, y * y, z * z
+    xy, xz, yz = x * y, x * z, y * z
+    rx, ry, rz = r * x, r * y, r * z
+    c0 = torch.stack((1.0 - 2.0 * (yy + zz), 2.0 * (xy + rz), 2.0 * (xz - ry)), dim=-1)
+    c1 = torch.stack((2.0 * (xy - rz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + rx)), dim=-1)
+    c2 = torch.stack((2.0 * (xz + ry), 2.0 * (yz - rx), 1.0 - 2.0 * (xx + yy)), dim=-1)
+    rot_ref = torch.stack((c0, c1, c2), dim=-1)
+    s0, s1, s2 = ls[:, 0], ls[:, 1], ls[:, 2]
+    max0 = (s0 >= s1) & (s0 >= s2)
+    max1 = (~max0) & (s1 >= s2)
+    e_max = torch.where(max0.unsqueeze(-1), c0, torch.where(max1.unsqueeze(-1), c1, c2))
+    # Matches stable descending argsort[:, 2] tie-breaking (prefer index 2, then 1, then 0)
+    min2 = (s2 <= s1) & (s2 <= s0)
+    min1 = (~min2) & (s1 <= s0)
+    e_min = torch.where(min2.unsqueeze(-1), c2, torch.where(min1.unsqueeze(-1), c1, c0))
+    return rot_ref, scale2, mls, e_min, e_max
+
+
+def _compute_nbr_local_frames_impl(
+    e_min_ref: torch.Tensor,
+    e_max_ref: torch.Tensor,
+    nbr_idx: torch.Tensor,
+    alpha_det: torch.Tensor,
+    fallback_pca_q_loc: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    top_pos = torch.argmax(alpha_det, dim=1, keepdim=True)
+    idx_exp = top_pos.unsqueeze(-1).expand(-1, 1, 3)
+    n_nb = e_min_ref[nbr_idx]
+    t_nb = e_max_ref[nbr_idx]
+    n_anc = torch.gather(n_nb, 1, idx_exp)
+    t_anc = torch.gather(t_nb, 1, idx_exp)
+    sgn_n = torch.where((n_nb * n_anc).sum(dim=-1, keepdim=True) >= 0.0, 1.0, -1.0)
+    sgn_t = torch.where((t_nb * t_anc).sum(dim=-1, keepdim=True) >= 0.0, 1.0, -1.0)
+    aw = alpha_det.unsqueeze(-1)
+    n_sum = (aw * sgn_n * n_nb).sum(dim=1)
+    t_sum = (aw * sgn_t * t_nb).sum(dim=1)
+    coh_n_raw = torch.linalg.norm(n_sum, dim=-1, keepdim=True)
+    deg_n = coh_n_raw < 1e-5
+    fallback_e0 = torch.tensor([1.0, 0.0, 0.0], dtype=torch.float32, device=n_sum.device)
+    n_vec = torch.where(
+        deg_n,
+        fallback_e0,
+        _canonicalize_unit_vec_sign_f32(n_sum / coh_n_raw.clamp_min(1e-8)),
+    )
+    t_proj = t_sum - (t_sum * n_vec).sum(dim=-1, keepdim=True) * n_vec
+    coh_t_raw = torch.linalg.norm(t_proj, dim=-1, keepdim=True)
+    t_orth = _deterministic_orth_vec_f32(n_vec)
+    t0 = torch.where(
+        coh_t_raw < 1e-5,
+        t_orth,
+        _canonicalize_unit_vec_sign_f32(t_proj / coh_t_raw.clamp_min(1e-8)),
+    )
+    t1 = torch.cross(n_vec, t0, dim=-1)
+    t1 = t1 / torch.linalg.norm(t1, dim=-1, keepdim=True).clamp_min(1e-8)
+    q_loc = rotmat_cols_to_quat_deterministic_f32(t0, t1, n_vec)
+    q_loc = torch.where(deg_n, fallback_pca_q_loc, q_loc)
+    return q_loc, coh_n_raw.clamp(0.0, 1.0), coh_t_raw.clamp(0.0, 1.0)
+
+
+def _maha_d4_impl(
+    xyz_q: torch.Tensor,
+    q_bar_ell_d: torch.Tensor,
+    nbr_idx: torch.Tensor,
+    d_iso: torch.Tensor,
+    d_qry: torch.Tensor,
+    xyz_ref: torch.Tensor,
+    rot_ref: torch.Tensor,
+    scale2_ref: torch.Tensor,
+    mls_ref: torch.Tensor,
+) -> torch.Tensor:
+    diff_x = xyz_q.unsqueeze(1) - xyz_ref[nbr_idx]
+    proj = (diff_x.unsqueeze(-1) * rot_ref[nbr_idx]).sum(dim=2)
+    bar_d2 = torch.exp(2.0 * q_bar_ell_d.clamp(-20.0, 20.0)).unsqueeze(-1)
+    denom = (scale2_ref[nbr_idx] + float(DEFAULT_MAHA_EPS) * bar_d2).clamp_min(1e-12)
+    d_ref = 0.5 * torch.log1p(((proj * proj) / denom).sum(dim=-1).clamp_min(0.0))
+    d_vol = torch.log1p((mls_ref[nbr_idx] - q_bar_ell_d).abs())
+    return torch.stack((d_ref, d_qry, d_iso, d_vol), dim=-1)
+
+
+def _maha_agg_impl(
+    tau_g: torch.Tensor,
+    tau_f: torch.Tensor,
+    d4: torch.Tensor,
+    q_bar_ell_d: torch.Tensor,
+    nbr_idx: torch.Tensor,
+    ref_log_s: torch.Tensor,
+    ref_feat_src: torch.Tensor,
+    ref_feat_det: torch.Tensor,
+) -> Tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    al_g = torch.softmax(-(tau_g.unsqueeze(1) * d4).sum(dim=-1), dim=-1)
+    al_f = torch.softmax(-(tau_f.unsqueeze(1) * d4).sum(dim=-1), dim=-1)
+    nbr_s = ref_log_s[nbr_idx]
+    s_ref = (al_g.unsqueeze(-1) * nbr_s).sum(dim=1)
+    s_ref_rel = s_ref - q_bar_ell_d
+    ag_d = al_g.detach().unsqueeze(-1)
+    ns_d = nbr_s.detach()
+    sr_d = (ag_d * ns_d).sum(dim=1, keepdim=True)
+    s_disp = torch.log1p(torch.sqrt((ag_d * (ns_d - sr_d).square()).sum(dim=1) + 1e-6))
+    d_eff = (ag_d * d4[..., 0:2]).sum(dim=1)
+    f_ref = (al_f.unsqueeze(-1) * ref_feat_src[nbr_idx]).sum(dim=1)
+    af_d = al_f.detach().unsqueeze(-1)
+    nf_d = ref_feat_det[nbr_idx]
+    fr_d = (af_d * nf_d).sum(dim=1, keepdim=True)
+    v_disp = torch.log1p(torch.sqrt((af_d * (nf_d - fr_d).square()).sum(dim=1) + 1e-6))
+    return al_g, s_ref, s_ref_rel, s_disp, d_eff, f_ref, v_disp
+
+
+def _scale_aniso_impl(log_s: torch.Tensor) -> torch.Tensor:
+    ls = log_s.float()
+    s0, s1, s2 = ls[:, 0], ls[:, 1], ls[:, 2]
+    smax = torch.maximum(s0, torch.maximum(s1, s2))
+    smin = torch.minimum(s0, torch.minimum(s1, s2))
+    smid = s0 + s1 + s2 - smax - smin
+    return torch.stack(
+        (torch.tanh((smax - smid).clamp_min(0.0)), torch.tanh((smid - smin).clamp_min(0.0))),
+        dim=-1,
+    )
+
+
+def _param_and_quant_s_impl(
+    out: torch.Tensor,
+    anchor: torch.Tensor,
+    raw_s: torch.Tensor,
+    u_s: torch.Tensor,
+    smin: float,
+    qbs: float,
+    qmin: float,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    s_m = anchor + out[:, 0:3]
+    s_s = F.softplus(out[:, 3:6]) + smin
+    rqs = out[:, 6:7]
+    s_st = qmin + (qbs - qmin) * (1.0 + torch.tanh(rqs))
+    q_s = raw_s + u_s * s_st
+    return s_m, s_s, rqs, s_st, q_s
+
+
+def _param_rot_out_impl(
+    rot_out: torch.Tensor,
+    smin: float,
+    qbr: float,
+    qmin: float,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    r_m = rot_out[:, 0:3]
+    r_s = F.softplus(rot_out[:, 3:6]) + smin
+    rqr = rot_out[:, 6:9]
+    r_st = qmin + (qbr - qmin) * (1.0 + torch.tanh(rqr))
+    return r_m, r_s, rqr, r_st
+
+
+def _param_and_quant_f_impl(
+    fo: torch.Tensor,
+    f_ref: torch.Tensor,
+    base_std: torch.Tensor,
+    base_q: torch.Tensor,
+    raw_f: torch.Tensor,
+    u_f: torch.Tensor,
+    smin: float,
+    qbf: float,
+    qmin: float,
+    c: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    f_m = f_ref + fo[:, :c]
+    f_s = F.softplus(base_std + fo[:, c : 2 * c]) + smin
+    rqf = base_q + fo[:, 2 * c : 2 * c + 1]
+    f_st = qmin + (qbf - qmin) * (1.0 + torch.tanh(rqf))
+    q_f = raw_f + u_f * f_st
+    return f_m, f_s, rqf, f_st, q_f
+
+
+_COMPILED_GMKC_KERNELS: Optional[Dict[str, Any]] = None
+_COMPILED_D2_LQG_CACHED: Optional[Any] = None
+_GMKC_COMPILE_MIN_PTS: int = 8192
+
+
+def should_use_compiled_gmkc(num_pts: int, is_cuda: bool) -> bool:
+    """Enable compiled Triton training kernels on CUDA for real scenes (N >= 8192) unless disabled."""
+    if not is_cuda:
+        return False
+    if os.environ.get("SMOL_DISABLE_TORCH_COMPILE", "0") == "1":
+        return False
+    if os.environ.get("SMOL_FORCE_TORCH_COMPILE", "0") == "1":
+        return True
+    return int(num_pts) >= _GMKC_COMPILE_MIN_PTS
+
+
+def get_compiled_d2_lqg_cached() -> Optional[Any]:
+    """Lazily compile a dedicated dynamic Triton kernel for Option R1 cached-step D2 rotation noise."""
+    global _COMPILED_D2_LQG_CACHED
+    if _COMPILED_D2_LQG_CACHED is not None:
+        return _COMPILED_D2_LQG_CACHED
+    if not hasattr(torch, "compile"):
+        return None
+    try:
+        _COMPILED_D2_LQG_CACHED = torch.compile(_d2_local_quant_global_impl, dynamic=True)
+        return _COMPILED_D2_LQG_CACHED
+    except Exception:
+        return None
+
+
+def get_compiled_gmkc_kernels() -> Optional[Dict[str, Any]]:
+    """Lazily compile dynamic-shape Triton kernels for the GMKC training path (falls back cleanly to None)."""
+    global _COMPILED_GMKC_KERNELS
+    if _COMPILED_GMKC_KERNELS is not None:
+        return _COMPILED_GMKC_KERNELS
+    if not hasattr(torch, "compile"):
+        return None
+    try:
+        _COMPILED_GMKC_KERNELS = {
+            "d2_lqg": torch.compile(_d2_local_quant_global_impl, dynamic=True),
+            "precomp_ref": torch.compile(_precompute_ref_ellipsoid_metric_impl, dynamic=True),
+            "nbr_frame": torch.compile(_compute_nbr_local_frames_impl, dynamic=True),
+            "maha_d4": torch.compile(_maha_d4_impl, dynamic=True),
+            "maha_agg": torch.compile(_maha_agg_impl, dynamic=True),
+            "aniso": torch.compile(_scale_aniso_impl, dynamic=True),
+            "param_s": torch.compile(_param_and_quant_s_impl, dynamic=True),
+            "param_r": torch.compile(_param_rot_out_impl, dynamic=True),
+            "param_f": torch.compile(_param_and_quant_f_impl, dynamic=True),
+        }
+        return _COMPILED_GMKC_KERNELS
+    except Exception:
+        return None

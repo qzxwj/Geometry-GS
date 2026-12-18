@@ -76,20 +76,14 @@ SMOLGE_MAGIC = b"SMOLGE01"
 SMOLGE_VERSION = 1
 SMOLGE02_MAGIC = b"SMOLGE02"
 SMOLGE02_VERSION = 1
-SMOLGE03_MAGIC = b"SMOLGE03"
-SMOLGE03_VERSION = 1
-SMOLGE04_MAGIC = b"SMOLGE04"
-SMOLGE04_VERSION = 1
-SMOLGE05_MAGIC = b"SMOLGE05"
-SMOLGE05_VERSION = 1
+SMOLGE06_MAGIC = b"SMOLGE06"
+SMOLGE06_VERSION = 1
 SMOLHL01_MAGIC = b"SMOLHL01"
 _GLOBAL_HEADER_STRUCT = struct.Struct("<8sHHQIIII")
 _BLOCK_HEADER_STRUCT = struct.Struct("<QQiiIQ")
 _SMOLGE_HEADER_STRUCT = struct.Struct("<8sHBBBBBHfffffff")
 _SMOLGE02_HEADER_STRUCT = struct.Struct("<8sHBBBBBBHHIfffffff")
-_SMOLGE03_HEADER_STRUCT = struct.Struct("<8sHBBBBBBHBBHIfffffff")
-_SMOLGE04_HEADER_STRUCT = struct.Struct("<8sHBBBBBBHBBBHIfffffff")
-_SMOLGE05_HEADER_STRUCT = _SMOLGE04_HEADER_STRUCT
+_SMOLGE06_HEADER_STRUCT = struct.Struct("<8sHBBBBBBHBBBHIfffffff")
 _SMOLHL01_HEADER_STRUCT = struct.Struct("<8sIII")
 
 MAX_SYMBOL_SPAN = 32_767  # K = span + 1 <= 32768, Lp = span + 2 <= 32769
@@ -1033,7 +1027,7 @@ def serialize_mlp_h_weights(
     if isinstance(mlp_h, SmolHierQKVGeomEntropyParams):
         cfg = mlp_h.config
         step_mode_code = 1 if cfg.scale_step_mode == "dual" else 0
-        attn_mode_code = 0 if str(mlp_h.cross_attn_mode) == "qkv" else 1
+        attn_mode_code = 0 if str(mlp_h.cross_attn_mode) == "maha_kernel" else 1
         chunks_h: List[bytes] = []
         total_params = 0
         for _, tensor in mlp_h.ordered_serialized_tensors():
@@ -1047,83 +1041,34 @@ def serialize_mlp_h_weights(
             )
             chunks_h.append(arr.tobytes())
             total_params += int(arr.size)
-        if bool(mlp_h.enable_local_rot_frame):
-            feat_flags = (
-                (1 if bool(mlp_h.enable_feature_context) else 0)
-                | (2 if bool(mlp_h.detach_ref_feat) else 0)
-                | 4
-            )
-            header = _SMOLGE05_HEADER_STRUCT.pack(
-                SMOLGE05_MAGIC,
-                int(SMOLGE05_VERSION),
-                int(dtype_code),
-                int(cfg.feat_dim),
-                int(cfg.rotation_dim),
-                int(cfg.gmm_components),
-                int(step_mode_code),
-                int(mlp_h.knn_k),
-                int(mlp_h.pos_hidden_dim),
-                int(mlp_h.cross_k),
-                int(attn_mode_code),
-                int(feat_flags),
-                int(mlp_h.morton_window),
-                int(total_params),
-                float(cfg.sigma_min),
-                float(cfg.q_min),
-                float(cfg.q_base_feature),
-                float(cfg.q_base_scaling),
-                float(cfg.q_base_rotation),
-                float(cfg.effective_q_base_s1),
-                float(cfg.effective_q_base_delta),
-            )
-        elif bool(mlp_h.enable_feature_context):
-            feat_flags = 1 | (2 if bool(mlp_h.detach_ref_feat) else 0)
-            header = _SMOLGE04_HEADER_STRUCT.pack(
-                SMOLGE04_MAGIC,
-                int(SMOLGE04_VERSION),
-                int(dtype_code),
-                int(cfg.feat_dim),
-                int(cfg.rotation_dim),
-                int(cfg.gmm_components),
-                int(step_mode_code),
-                int(mlp_h.knn_k),
-                int(mlp_h.pos_hidden_dim),
-                int(mlp_h.cross_k),
-                int(attn_mode_code),
-                int(feat_flags),
-                int(mlp_h.morton_window),
-                int(total_params),
-                float(cfg.sigma_min),
-                float(cfg.q_min),
-                float(cfg.q_base_feature),
-                float(cfg.q_base_scaling),
-                float(cfg.q_base_rotation),
-                float(cfg.effective_q_base_s1),
-                float(cfg.effective_q_base_delta),
-            )
-        else:
-            header = _SMOLGE03_HEADER_STRUCT.pack(
-                SMOLGE03_MAGIC,
-                int(SMOLGE03_VERSION),
-                int(dtype_code),
-                int(cfg.feat_dim),
-                int(cfg.rotation_dim),
-                int(cfg.gmm_components),
-                int(step_mode_code),
-                int(mlp_h.knn_k),
-                int(mlp_h.pos_hidden_dim),
-                int(mlp_h.cross_k),
-                int(attn_mode_code),
-                int(mlp_h.morton_window),
-                int(total_params),
-                float(cfg.sigma_min),
-                float(cfg.q_min),
-                float(cfg.q_base_feature),
-                float(cfg.q_base_scaling),
-                float(cfg.q_base_rotation),
-                float(cfg.effective_q_base_s1),
-                float(cfg.effective_q_base_delta),
-            )
+        feat_flags = (
+            (1 if bool(mlp_h.enable_feature_context) else 0)
+            | (2 if bool(mlp_h.detach_ref_feat) else 0)
+            | (4 if bool(mlp_h.enable_local_rot_frame) else 0)
+        )
+        header = _SMOLGE06_HEADER_STRUCT.pack(
+            SMOLGE06_MAGIC,
+            int(SMOLGE06_VERSION),
+            int(dtype_code),
+            int(cfg.feat_dim),
+            int(cfg.rotation_dim),
+            int(cfg.gmm_components),
+            int(step_mode_code),
+            int(mlp_h.knn_k),
+            int(mlp_h.pos_hidden_dim),
+            int(mlp_h.cross_k),
+            int(attn_mode_code),
+            int(feat_flags),
+            int(mlp_h.morton_window),
+            int(total_params),
+            float(cfg.sigma_min),
+            float(cfg.q_min),
+            float(cfg.q_base_feature),
+            float(cfg.q_base_scaling),
+            float(cfg.q_base_rotation),
+            float(cfg.effective_q_base_s1),
+            float(cfg.effective_q_base_delta),
+        )
         return header + b"".join(chunks_h)
 
     raise TypeError(
@@ -1145,13 +1090,9 @@ def deserialize_mlp_h_weights(
     raw_bytes = bytes(payload)
     target_dev = torch.device(device)
 
-    if raw_bytes.startswith(SMOLGE05_MAGIC) or raw_bytes.startswith(SMOLGE04_MAGIC):
-        is_v5 = raw_bytes.startswith(SMOLGE05_MAGIC)
-        tag = "SMOLGE05" if is_v5 else "SMOLGE04"
-        expected_magic = SMOLGE05_MAGIC if is_v5 else SMOLGE04_MAGIC
-        expected_ver = SMOLGE05_VERSION if is_v5 else SMOLGE04_VERSION
-        if len(raw_bytes) < _SMOLGE04_HEADER_STRUCT.size:
-            raise ValueError(f"Truncated {tag} entropy parameter payload.")
+    if raw_bytes.startswith(SMOLGE06_MAGIC):
+        if len(raw_bytes) < _SMOLGE06_HEADER_STRUCT.size:
+            raise ValueError("Truncated SMOLGE06 entropy parameter payload.")
         (
             magic,
             version,
@@ -1174,9 +1115,9 @@ def deserialize_mlp_h_weights(
             q_base_rotation,
             q_base_s1,
             q_base_delta,
-        ) = _SMOLGE04_HEADER_STRUCT.unpack_from(raw_bytes, 0)
-        if magic != expected_magic or int(version) != expected_ver:
-            raise ValueError(f"Unsupported {tag} version {version!r}.")
+        ) = _SMOLGE06_HEADER_STRUCT.unpack_from(raw_bytes, 0)
+        if magic != SMOLGE06_MAGIC or int(version) != SMOLGE06_VERSION:
+            raise ValueError(f"Unsupported SMOLGE06 version {version!r}.")
         if int(dtype_code) == 1:
             mlp_dtype = "float16"
             np_dtype = np.dtype("<f2")
@@ -1184,16 +1125,16 @@ def deserialize_mlp_h_weights(
             mlp_dtype = "float32"
             np_dtype = np.dtype("<f4")
         else:
-            raise ValueError(f"Unsupported {tag} dtype_code {dtype_code!r}.")
+            raise ValueError(f"Unsupported SMOLGE06 dtype_code {dtype_code!r}.")
         if int(attn_mode_code) == 0:
-            cross_attn_mode = "qkv"
+            cross_attn_mode = "maha_kernel"
         elif int(attn_mode_code) == 1:
             cross_attn_mode = "fixed_dist"
         else:
-            raise ValueError(f"Unsupported {tag} attn_mode_code {attn_mode_code!r}.")
+            raise ValueError(f"Unsupported SMOLGE06 attn_mode_code {attn_mode_code!r}.")
         enable_feat_ctx = bool(int(feat_flags) & 1)
         detach_ref_feat = bool(int(feat_flags) & 2)
-        enable_local_rot = bool(int(feat_flags) & 4) if is_v5 else False
+        enable_local_rot = bool(int(feat_flags) & 4)
         scale_step_mode = "dual" if int(step_mode_code) == 1 else "shared"
         cfg = SmolProbabilityMLPConfig(
             feat_dim=int(feat_dim),
@@ -1223,13 +1164,13 @@ def deserialize_mlp_h_weights(
         expected_params = sum(int(t.numel()) for _, t in tensors)
         if int(total_params) != expected_params:
             raise ValueError(
-                f"{tag} param count mismatch: header={total_params}, expected={expected_params}."
+                f"SMOLGE06 param count mismatch: header={total_params}, expected={expected_params}."
             )
-        body = raw_bytes[_SMOLGE04_HEADER_STRUCT.size :]
+        body = raw_bytes[_SMOLGE06_HEADER_STRUCT.size :]
         expected_body_bytes = int(total_params) * int(np_dtype.itemsize)
         if len(body) != expected_body_bytes:
             raise ValueError(
-                f"{tag} body length mismatch: got {len(body)}, expected {expected_body_bytes}."
+                f"SMOLGE06 body length mismatch: got {len(body)}, expected {expected_body_bytes}."
             )
         flat_f32 = np.frombuffer(body, dtype=np_dtype).astype(np.float32, copy=True)
         offset = 0
@@ -1254,103 +1195,11 @@ def deserialize_mlp_h_weights(
             "config": cfg.to_dict(),
         }
 
-    if raw_bytes.startswith(SMOLGE03_MAGIC):
-        if len(raw_bytes) < _SMOLGE03_HEADER_STRUCT.size:
-            raise ValueError("Truncated SMOLGE03 entropy parameter payload.")
-        (
-            magic,
-            version,
-            dtype_code,
-            feat_dim,
-            rotation_dim,
-            gmm_components,
-            step_mode_code,
-            knn_k,
-            pos_hidden_dim,
-            cross_k,
-            attn_mode_code,
-            morton_window,
-            total_params,
-            sigma_min,
-            q_min,
-            q_base_feature,
-            q_base_scaling,
-            q_base_rotation,
-            q_base_s1,
-            q_base_delta,
-        ) = _SMOLGE03_HEADER_STRUCT.unpack_from(raw_bytes, 0)
-        if magic != SMOLGE03_MAGIC or int(version) != SMOLGE03_VERSION:
-            raise ValueError(f"Unsupported SMOLGE03 version {version!r}.")
-        if int(dtype_code) == 1:
-            mlp_dtype = "float16"
-            np_dtype = np.dtype("<f2")
-        elif int(dtype_code) == 0:
-            mlp_dtype = "float32"
-            np_dtype = np.dtype("<f4")
-        else:
-            raise ValueError(f"Unsupported SMOLGE03 dtype_code {dtype_code!r}.")
-        if int(attn_mode_code) == 0:
-            cross_attn_mode = "qkv"
-        elif int(attn_mode_code) == 1:
-            cross_attn_mode = "fixed_dist"
-        else:
-            raise ValueError(f"Unsupported SMOLGE03 attn_mode_code {attn_mode_code!r}.")
-        scale_step_mode = "dual" if int(step_mode_code) == 1 else "shared"
-        cfg = SmolProbabilityMLPConfig(
-            feat_dim=int(feat_dim),
-            sigma_min=float(sigma_min),
-            q_min=float(q_min),
-            q_base_feature=float(q_base_feature),
-            q_base_scaling=float(q_base_scaling),
-            scale_step_mode=scale_step_mode,
-            q_base_s1=(float(q_base_s1) if scale_step_mode == "dual" else None),
-            q_base_delta=(float(q_base_delta) if scale_step_mode == "dual" else None),
-            rotation_dim=int(rotation_dim),
-            q_base_rotation=float(q_base_rotation),
-            gmm_components=int(gmm_components),
+    if raw_bytes.startswith((b"SMOLGE03", b"SMOLGE04", b"SMOLGE05")):
+        raise ValueError(
+            "Legacy SMOLGE03/04/05 QKV payloads are no longer supported after GMKC (SMOLGE06) migration; "
+            "use commit f04cab6 to read legacy QKV packages."
         )
-        mod = SmolHierQKVGeomEntropyParams(
-            config=cfg,
-            pos_hidden_dim=int(pos_hidden_dim),
-            knn_k=int(knn_k),
-            cross_k=int(cross_k),
-            morton_window=int(morton_window),
-            cross_attn_mode=cross_attn_mode,
-        ).to(device=target_dev, dtype=torch.float32)
-        tensors = mod.ordered_serialized_tensors()
-        expected_params = sum(int(t.numel()) for _, t in tensors)
-        if int(total_params) != expected_params:
-            raise ValueError(
-                f"SMOLGE03 param count mismatch: header={total_params}, expected={expected_params}."
-            )
-        body = raw_bytes[_SMOLGE03_HEADER_STRUCT.size :]
-        expected_body_bytes = int(total_params) * int(np_dtype.itemsize)
-        if len(body) != expected_body_bytes:
-            raise ValueError(
-                f"SMOLGE03 body length mismatch: got {len(body)}, expected {expected_body_bytes}."
-            )
-        flat_f32 = np.frombuffer(body, dtype=np_dtype).astype(np.float32, copy=True)
-        offset = 0
-        with torch.no_grad():
-            for _, tensor in tensors:
-                cnt = int(tensor.numel())
-                sl = flat_f32[offset : offset + cnt].reshape(tuple(tensor.shape))
-                tensor.copy_(torch.from_numpy(sl).to(device=target_dev, dtype=torch.float32))
-                offset += cnt
-        mod.eval()
-        return mod, {
-            "mlp_dtype": mlp_dtype,
-            "context_mode": "hier_qkv_geom",
-            "pos_hidden_dim": int(pos_hidden_dim),
-            "knn_k": int(knn_k),
-            "cross_k": int(cross_k),
-            "cross_attn_mode": cross_attn_mode,
-            "hier_feature_context": False,
-            "hier_detach_ref_feat": False,
-            "hier_local_rot_frame": False,
-            "morton_window": int(morton_window),
-            "config": cfg.to_dict(),
-        }
 
     if raw_bytes.startswith(SMOLGE02_MAGIC):
         if len(raw_bytes) < _SMOLGE02_HEADER_STRUCT.size:
@@ -1520,7 +1369,7 @@ def _build_entropy_context_from_serialized(
             knn_k=int(mlp_meta.get("knn_k", 8)),
             morton_window=int(mlp_meta.get("morton_window", 32)),
             cross_k=int(mlp_meta.get("cross_k", 8)),
-            cross_attn_mode=str(mlp_meta.get("cross_attn_mode", "qkv")),
+            cross_attn_mode=str(mlp_meta.get("cross_attn_mode", "maha_kernel")),
             hier_feature_context=bool(mlp_meta.get("hier_feature_context", False)),
             hier_detach_ref_feat=bool(mlp_meta.get("hier_detach_ref_feat", False)),
             hier_local_rot_frame=bool(mlp_meta.get("hier_local_rot_frame", False)),

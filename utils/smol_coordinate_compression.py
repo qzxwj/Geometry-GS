@@ -87,6 +87,13 @@ class SmolCoordinateCompressionConfig(SmolFeatureCompressionConfig):
             detach_coords=base.detach_coords,
             feature_nll_start_step=base.feature_nll_start_step,
             rotation_canon_domain=base.rotation_canon_domain,
+            entropy_update_interval=base.entropy_update_interval,
+            entropy_stride_scale_lambda=base.entropy_stride_scale_lambda,
+            entropy_step_recon_scale=base.entropy_step_recon_scale,
+            entropy_scu_cached_rot_mode=base.entropy_scu_cached_rot_mode,
+            entropy_dense_warmup_steps=base.entropy_dense_warmup_steps,
+            entropy_stage5_start_step=base.entropy_stage5_start_step,
+            entropy_target_steps=base.entropy_target_steps,
             octree_depth=int(data.get("octree_depth", 16)),
             dedup_policy=str(data.get("dedup_policy", "first")),
             freeze_xyz=bool(data.get("freeze_xyz", True)),
@@ -164,6 +171,12 @@ class SmolCoordinateCompressionHooks(SmolFeatureCompressionHooks):
                 "metadata": meta,
             }
 
+        if newly_committed:
+            self.clear_strided_cache()
+            self._stage5_enter_step = int(global_step)
+        elif self._stage5_enter_step is None and self.config.entropy_stage5_start_step is not None:
+            self._stage5_enter_step = int(self.config.entropy_stage5_start_step)
+
         if model.entropy_context is not None and model.entropy_context.uses_geom_cache:
             ec = model.entropy_context
             cache = ec.geom_cache
@@ -175,6 +188,7 @@ class SmolCoordinateCompressionHooks(SmolFeatureCompressionHooks):
                 or cache.pos_feats.device != model.get_xyz.device
             )
             if need_frozen_cache:
+                self.clear_strided_cache()
                 cache = ec.refresh_geometry_cache(
                     xyz=model.get_xyz.detach(),
                     aabb=model.aabb,
@@ -248,10 +262,18 @@ class SmolCoordinateCompressionHooks(SmolFeatureCompressionHooks):
                 detach_coords=base_cfg.detach_coords,
                 feature_nll_start_step=base_cfg.feature_nll_start_step,
                 rotation_canon_domain=base_cfg.rotation_canon_domain,
+                entropy_update_interval=base_cfg.entropy_update_interval,
+                entropy_stride_scale_lambda=base_cfg.entropy_stride_scale_lambda,
+                entropy_step_recon_scale=base_cfg.entropy_step_recon_scale,
+                entropy_scu_cached_rot_mode=base_cfg.entropy_scu_cached_rot_mode,
+                entropy_dense_warmup_steps=base_cfg.entropy_dense_warmup_steps,
+                entropy_stage5_start_step=base_cfg.entropy_stage5_start_step,
+                entropy_target_steps=base_cfg.entropy_target_steps,
                 octree_depth=int(self.config.octree_depth),
                 dedup_policy=str(self.config.dedup_policy),
                 freeze_xyz=bool(self.config.freeze_xyz),
             )
+            self.clear_strided_cache(reset_stage5_enter=True)
             return
         if fmt != "smol_coordinate_compression_hooks":
             raise ValueError(f"Unsupported coordinate compression hook format_name={fmt!r}.")
@@ -260,6 +282,7 @@ class SmolCoordinateCompressionHooks(SmolFeatureCompressionHooks):
                 f"Unsupported coordinate compression hook version={state.get('format_version')!r}."
             )
         self.config = SmolCoordinateCompressionConfig.from_dict(state["config"])
+        self.clear_strided_cache(reset_stage5_enter=True)
 
 
 def _build_eval_proxy_model(

@@ -696,11 +696,19 @@ def run_smol_stage_training(
     entropy_context_mode = str(getattr(cli_args, "smol_entropy_context_mode", "global_gmm"))
     pos_hidden_dim = int(getattr(cli_args, "smol_pos_hidden_dim", 16))
     cross_k = int(getattr(cli_args, "smol_cross_k", 8))
-    cross_attn_mode = str(getattr(cli_args, "smol_cross_attn_mode", "qkv"))
+    cross_attn_mode = str(getattr(cli_args, "smol_cross_attn_mode", "maha_kernel"))
     hier_feature_context = bool(getattr(cli_args, "smol_hier_feature_context", False))
     hier_detach_ref_feat = bool(getattr(cli_args, "smol_hier_detach_ref_feat", False))
     hier_local_rot_frame = bool(getattr(cli_args, "smol_hier_local_rot_frame", False))
     topology_refresh_interval = int(getattr(cli_args, "smol_topology_refresh_interval", 500))
+    disable_scu = bool(getattr(cli_args, "smol_disable_scu", False))
+    entropy_update_interval = (
+        1 if disable_scu else int(getattr(cli_args, "smol_entropy_update_interval", 1))
+    )
+    entropy_dense_warmup_steps = int(getattr(cli_args, "smol_entropy_dense_warmup_steps", 200))
+    entropy_stride_scale_lambda = bool(getattr(cli_args, "smol_entropy_stride_scale_lambda", True))
+    entropy_step_recon_scale = bool(getattr(cli_args, "smol_entropy_step_recon_scale", True))
+    entropy_scu_cached_rot_mode = str(getattr(cli_args, "smol_scu_cached_rot_mode", "local_d2"))
     rotation_canon_domain = str(getattr(cli_args, "smol_rotation_canon_domain", "o24"))
     use_explicit_rotation = bool(getattr(dataset, "smol_use_explicit_rotation", False))
     scale_step_mode = str(getattr(cli_args, "smol_scale_step_mode", "shared"))
@@ -852,6 +860,17 @@ def run_smol_stage_training(
                 ),
                 feature_nll_start_step=feature_nll_start_step,
                 rotation_canon_domain=rotation_canon_domain,
+                entropy_update_interval=entropy_update_interval,
+                entropy_stride_scale_lambda=entropy_stride_scale_lambda,
+                entropy_step_recon_scale=entropy_step_recon_scale,
+                entropy_scu_cached_rot_mode=entropy_scu_cached_rot_mode,
+                entropy_dense_warmup_steps=entropy_dense_warmup_steps,
+                entropy_stage5_start_step=(
+                    int(config.schedule.feature_compression_end)
+                    if entropy_update_interval > 1
+                    else None
+                ),
+                entropy_target_steps=(int(target_steps) if entropy_update_interval > 1 else None),
                 octree_depth=int(dataset.smol_octree_depth),
                 dedup_policy=dedup_policy,
                 freeze_xyz=True,

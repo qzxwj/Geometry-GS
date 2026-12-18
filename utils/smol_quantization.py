@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 import torch
 
 from utils.smol_entropy_model import EntropyParameters
+from utils.smol_geom_context import should_use_compiled_gmkc
 
 if TYPE_CHECKING:
     from scene.smol_gaussian_model import SmolGaussianModel
@@ -638,6 +639,41 @@ def compute_gaussian_likelihood(
     return likelihood, likelihood_raw
 
 
+def _nll_1gmm_train_impl(
+    val: torch.Tensor,
+    mean: torch.Tensor,
+    std: torch.Tensor,
+    step: torch.Tensor,
+    p_min: float = 1e-6,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fused 1-GMM NLL + ProbabilityLowerBound for positive-weight training rate loss."""
+    neg_abs = -torch.abs(val - mean)
+    half_width = 0.5 * step
+    upper = (neg_abs + half_width) / std
+    lower = (neg_abs - half_width) / std
+    raw_p = 0.5 * torch.erfc(-upper * _INV_SQRT2) - 0.5 * torch.erfc(-lower * _INV_SQRT2)
+    # For NLL = -log2(p) with positive weight, grad_out = -w/(p*ln2) < 0 always,
+    # matching ProbabilityLowerBound backward (pass_through = (raw_p >= p_min) | (grad_out < 0)) identically.
+    p = raw_p + (raw_p.clamp_min(p_min) - raw_p).detach()
+    return p, -torch.log2(p)
+
+
+_COMPILED_NLL_1GMM: Any = None
+
+
+def _get_compiled_nll_1gmm() -> Any:
+    global _COMPILED_NLL_1GMM
+    if _COMPILED_NLL_1GMM is not None:
+        return _COMPILED_NLL_1GMM
+    if not hasattr(torch, "compile"):
+        return None
+    try:
+        _COMPILED_NLL_1GMM = torch.compile(_nll_1gmm_train_impl, dynamic=True)
+        return _COMPILED_NLL_1GMM
+    except Exception:
+        return None
+
+
 def compute_gaussian_nll_rate_loss(
     feature_values: torch.Tensor,
     scaling_values: torch.Tensor,
@@ -739,52 +775,84 @@ def compute_gaussian_nll_rate_loss(
         }
         return out_empty
 
-    likelihood_f, raw_likelihood_f = compute_gaussian_likelihood(
-        values=feature_values,
-        mean=entropy_params.feature_mean,
-        std=entropy_params.feature_std,
-        step=feature_step,
-        p_min=p_min,
-        interval_half_width_scale=0.5,
-        mean2=entropy_params.feature_mean2,
-        std2=entropy_params.feature_std2,
-        weight1=entropy_params.feature_weight1,
+    use_compiled_nll = (
+        entropy_params.mode == "train"
+        and int(entropy_params.gmm_components) == 1
+        and not compute_stats
+        and not include_eq7_diagnostic
+        and should_use_compiled_gmkc(num_gaussians, feature_values.is_cuda)
     )
-    likelihood_s, raw_likelihood_s = compute_gaussian_likelihood(
-        values=scaling_values,
-        mean=entropy_params.scaling_mean,
-        std=entropy_params.scaling_std,
-        step=scaling_step,
-        p_min=p_min,
-        interval_half_width_scale=0.5,
-        mean2=entropy_params.scaling_mean2,
-        std2=entropy_params.scaling_std2,
-        weight1=entropy_params.scaling_weight1,
-    )
+    compiled_nll_fn = _get_compiled_nll_1gmm() if use_compiled_nll else None
 
-    bits_f = -torch.log2(likelihood_f)
-    bits_s = -torch.log2(likelihood_s)
-
-    likelihood_r: Optional[torch.Tensor] = None
-    raw_likelihood_r: Optional[torch.Tensor] = None
-    bits_r: Optional[torch.Tensor] = None
-    if has_rotation:
-        assert rotation_values is not None
-        assert entropy_params.rotation_mean is not None
-        assert entropy_params.rotation_std is not None
-        assert rotation_step is not None
-        likelihood_r, raw_likelihood_r = compute_gaussian_likelihood(
-            values=rotation_values,
-            mean=entropy_params.rotation_mean,
-            std=entropy_params.rotation_std,
-            step=rotation_step,
+    if compiled_nll_fn is not None:
+        p_min_f = float(p_min)
+        likelihood_f, bits_f = compiled_nll_fn(
+            feature_values, entropy_params.feature_mean, entropy_params.feature_std, feature_step, p_min_f
+        )
+        likelihood_s, bits_s = compiled_nll_fn(
+            scaling_values, entropy_params.scaling_mean, entropy_params.scaling_std, scaling_step, p_min_f
+        )
+        raw_likelihood_f = likelihood_f
+        raw_likelihood_s = likelihood_s
+        likelihood_r: Optional[torch.Tensor] = None
+        raw_likelihood_r: Optional[torch.Tensor] = None
+        bits_r: Optional[torch.Tensor] = None
+        if has_rotation:
+            assert rotation_values is not None
+            assert entropy_params.rotation_mean is not None
+            assert entropy_params.rotation_std is not None
+            assert rotation_step is not None
+            likelihood_r, bits_r = compiled_nll_fn(
+                rotation_values, entropy_params.rotation_mean, entropy_params.rotation_std, rotation_step, p_min_f
+            )
+            raw_likelihood_r = likelihood_r
+    else:
+        likelihood_f, raw_likelihood_f = compute_gaussian_likelihood(
+            values=feature_values,
+            mean=entropy_params.feature_mean,
+            std=entropy_params.feature_std,
+            step=feature_step,
             p_min=p_min,
             interval_half_width_scale=0.5,
-            mean2=entropy_params.rotation_mean2,
-            std2=entropy_params.rotation_std2,
-            weight1=entropy_params.rotation_weight1,
+            mean2=entropy_params.feature_mean2,
+            std2=entropy_params.feature_std2,
+            weight1=entropy_params.feature_weight1,
         )
-        bits_r = -torch.log2(likelihood_r)
+        likelihood_s, raw_likelihood_s = compute_gaussian_likelihood(
+            values=scaling_values,
+            mean=entropy_params.scaling_mean,
+            std=entropy_params.scaling_std,
+            step=scaling_step,
+            p_min=p_min,
+            interval_half_width_scale=0.5,
+            mean2=entropy_params.scaling_mean2,
+            std2=entropy_params.scaling_std2,
+            weight1=entropy_params.scaling_weight1,
+        )
+
+        bits_f = -torch.log2(likelihood_f)
+        bits_s = -torch.log2(likelihood_s)
+
+        likelihood_r = None
+        raw_likelihood_r = None
+        bits_r = None
+        if has_rotation:
+            assert rotation_values is not None
+            assert entropy_params.rotation_mean is not None
+            assert entropy_params.rotation_std is not None
+            assert rotation_step is not None
+            likelihood_r, raw_likelihood_r = compute_gaussian_likelihood(
+                values=rotation_values,
+                mean=entropy_params.rotation_mean,
+                std=entropy_params.rotation_std,
+                step=rotation_step,
+                p_min=p_min,
+                interval_half_width_scale=0.5,
+                mean2=entropy_params.rotation_mean2,
+                std2=entropy_params.rotation_std2,
+                weight1=entropy_params.rotation_weight1,
+            )
+            bits_r = -torch.log2(likelihood_r)
 
     splat_denom = float(num_gaussians)
     denom = float(num_gaussians * eff_ref_channels) if rate_loss_norm_mode == "per_element" else splat_denom
@@ -956,6 +1024,7 @@ def prepare_compression_batch(
     override_xyz: Optional[torch.Tensor] = None,
     rate_loss_norm_mode: str = "per_splat",
     rate_loss_ref_channels: Optional[int] = None,
+    step_recon_scale: float = 1.0,
 ) -> CompressionForwardBatch:
     """Run Binary Hash Grid -> MLP_h -> Quantization -> Gaussian NLL without mutating parameters.
 
@@ -1008,6 +1077,7 @@ def prepare_compression_batch(
             max_abs_symbol=max_abs_symbol,
             check_symbol_bounds=check_symbol_bounds,
             return_stats=return_stats,
+            step_recon_scale=(float(step_recon_scale) if norm_mode == "train" else 1.0),
         )
         assert quantized_feature is not None
     else:
