@@ -9,8 +9,7 @@
 # For inquiries contact  george.drettakis@inria.fr
 #
 
-from argparse import ArgumentParser, Namespace
-import sys
+from argparse import ArgumentParser
 import os
 
 class GroupParams:
@@ -69,7 +68,6 @@ class ModelParams(ParamGroup):
         self.octree_depth = 16
         self.octree_embedding_dim = 8
         self.octree_hidden_dim = 64
-        self.pos_enc_dim = 8
         self.pos_encoding_mode = "zero_placeholder"
         self.positional_encoding = "none"
         self.aabb_update_mode = "dynamic"
@@ -136,24 +134,3 @@ class OptimizationParams(ParamGroup):
         self.mlp_lr_max_steps = 30_000
 
         super().__init__(parser, "Optimization Parameters")
-
-def get_combined_args(parser : ArgumentParser):
-    cmdlne_string = sys.argv[1:]
-    cfgfile_string = "Namespace()"
-    args_cmdline = parser.parse_args(cmdlne_string)
-
-    try:
-        cfgfilepath = os.path.join(args_cmdline.model_path, "cfg_args")
-        print("Looking for config file in", cfgfilepath)
-        with open(cfgfilepath) as cfg_file:
-            print("Config file found: {}".format(cfgfilepath))
-            cfgfile_string = cfg_file.read()
-    except TypeError:
-        print("Config file not found at")
-    args_cfgfile = eval(cfgfile_string)
-
-    merged_dict = vars(args_cfgfile).copy()
-    for k,v in vars(args_cmdline).items():
-        if v != None:
-            merged_dict[k] = v
-    return Namespace(**merged_dict)

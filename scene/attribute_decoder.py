@@ -6,7 +6,7 @@
 #   - mlp_opacity, mlp_color, mlp_rotation, mlp_scaling, mlp_oct
 # plus viewing information, augmented feature construction, and attribute decoding.
 #
-# Note on engineering assumptions (documented in docs/step3_2_decoder_design.md):
+# Note on engineering assumptions (documented in docs/archive/baseline_repro_steps/step3_2_decoder_design.md):
 #   1. "Layers = 3" is implemented as 3 nn.Linear layers (2 hidden layers).
 #   2. Augmented feature concatenation order is fixed:
 #      [abstract_feature, view_direction, view_distance, octree_embedding].

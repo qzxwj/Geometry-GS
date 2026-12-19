@@ -336,7 +336,7 @@ def evaluate_ckpt_nozip(
     mlp_h_bytes = serialize_mlp_h_weights(model.entropy_context.mlp_h, mlp_dtype=mlp_dtype)
     decoder_mlps_bytes = serialize_decoder_mlps(model.attribute_decoder, mlp_dtype=mlp_dtype)
     _sync_cuda(device)
-    hm_ms = (time.perf_counter() - t0) * 1000.0
+    mlp_ser_ms = (time.perf_counter() - t0) * 1000.0
 
     # 3. Reload exact serialized GGSENTPM context + Decoder MLPs & predict causal CDF params
     _sync_cuda(device)
@@ -645,7 +645,7 @@ def evaluate_ckpt_nozip(
         "mlp_diagnostics": mlp_diag,
         "timings_ms": {
             "geometry_encode_decode_ms": geo_ms,
-            "hash_mlp_serialize_ms": hm_ms,
+            "mlp_serialize_ms": mlp_ser_ms,
             "context_quantize_ms": ctx_ms,
             "arithmetic_encode_ms": ac_ms,
             "total_eval_ms": total_ms,

@@ -372,7 +372,6 @@ def build_stage123_model(
         scale_xyz_lr_by_extent=bool(opt.scale_xyz_lr_by_extent),
         octree_depth=int(dataset.octree_depth),
         octree_embedding_dim=int(dataset.octree_embedding_dim),
-        pos_enc_dim=int(dataset.pos_enc_dim),
         mlp_hidden_dim=int(dataset.mlp_hidden_dim),
         octree_hidden_dim=int(dataset.octree_hidden_dim),
         mlp_num_layers=int(dataset.mlp_num_layers),

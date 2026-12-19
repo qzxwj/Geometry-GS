@@ -7,7 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
-from argparse import Namespace
+from argparse import ArgumentParser, Namespace
 
 import numpy as np
 import torch
@@ -16,6 +16,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+from arguments import ModelParams, OptimizationParams
 from scene.gaussian_model import GaussianModel
 from utils.graphics_utils import BasicPointCloud
 from utils.adc import (
@@ -28,6 +29,7 @@ from utils.stage_entry import (
     _check_resume_manifest,
     _truncate_stage_log_for_resume,
     assert_stage123_target,
+    build_stage123_model,
     resolve_stage123_positional_encoding,
     simulate_stage123_scheduler,
 )
@@ -227,6 +229,21 @@ class StageEntryGuardTest(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             _check_resume_manifest(base_manifest, dataset, seed=0, positional_encoding="octree", config=bad_cfg)
+
+    def test_build_stage123_model_honors_octree_embedding_dim(self) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required for build_stage123_model")
+        parser = ArgumentParser()
+        lp = ModelParams(parser)
+        op = OptimizationParams(parser)
+        parsed = parser.parse_args(["--octree_embedding_dim", "16"])
+        dataset = lp.extract(parsed)
+        opt = op.extract(parsed)
+        model, pe = build_stage123_model(dataset=dataset, opt=opt, seed=0, opacity_chunk_size=1024)
+        self.assertEqual(pe, "octree")
+        self.assertEqual(model.octree_embedding_dim, 16)
+        self.assertEqual(model.attribute_decoder.octree_embedding_dim, 16)
+        self.assertEqual(model.augmented_feature_dim, model.feat_dim + 4 + 16)
 
 
 if __name__ == "__main__":
