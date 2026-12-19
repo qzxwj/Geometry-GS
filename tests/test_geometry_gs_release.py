@@ -66,15 +66,29 @@ class TestGeometryGSRelease(unittest.TestCase):
             self.assertAlmostEqual(float(cmd[cmd.index("--depth_var_lambda") + 1]), 0.002)
             self.assertEqual(int(cmd[cmd.index("--depth_var_start_step") + 1]), 15000)
             self.assertEqual(int(cmd[cmd.index("--depth_var_end_step") + 1]), 30000)
+            self.assertEqual(int(cmd[cmd.index("--depth_var_interval") + 1]), 4)
 
-            # Innovation 4: 3-level causal hierarchical GMKC entropy context model
+            # Innovation 4: 3-level causal hierarchical GMKC entropy context model + SCU K=4
             self.assertEqual(
                 cmd[cmd.index("--entropy_context_mode") + 1], "hier_geom"
             )
+            self.assertEqual(int(cmd[cmd.index("--pos_hidden_dim") + 1]), 16)
+            self.assertEqual(int(cmd[cmd.index("--cross_k") + 1]), 8)
+            self.assertEqual(cmd[cmd.index("--cross_attn_mode") + 1], "maha_kernel")
+            self.assertIn("--hier_feature_context", cmd)
+            self.assertIn("--hier_local_rot_frame", cmd)
+            self.assertEqual(int(cmd[cmd.index("--topology_refresh_interval") + 1]), 500)
+            self.assertEqual(int(cmd[cmd.index("--entropy_update_interval") + 1]), 4)
+            self.assertEqual(int(cmd[cmd.index("--entropy_dense_warmup_steps") + 1]), 200)
+            self.assertEqual(cmd[cmd.index("--scu_cached_rot_mode") + 1], "local_d2")
 
-            # Innovation 5: unified exact CUDA D_L1 compaction pruning + rate budget reallocation
+            # Innovation 5: unified exact CUDA D_L1 pruning (Stage 2 + Stage 3) + rate budget reallocation
+            self.assertEqual(int(cmd[cmd.index("--stage2_d1_start_step") + 1]), 2000)
+            self.assertEqual(int(cmd[cmd.index("--stage2_d1_interval") + 1]), 1500)
+            self.assertEqual(int(cmd[cmd.index("--stage2_d1_stop_step") + 1]), 12500)
+            self.assertAlmostEqual(float(cmd[cmd.index("--stage2_d1_threshold") + 1]), 2e-8, places=15)
             self.assertEqual(cmd[cmd.index("--stage3_prune_mode") + 1], "d_l1_abs")
-            self.assertAlmostEqual(float(cmd[cmd.index("--stage3_d1_threshold") + 1]), 9e-8, places=15)
+            self.assertAlmostEqual(float(cmd[cmd.index("--stage3_d1_threshold") + 1]), 6.5e-8, places=15)
             self.assertAlmostEqual(float(cmd[cmd.index("--lambda_q") + 1]), 5e-4, places=12)
             self.assertNotIn("--compaction_min_opacity", cmd)
 
@@ -143,6 +157,16 @@ class TestGeometryGSRelease(unittest.TestCase):
             self.assertEqual(parsed.stage3_prune_mode, "d_l1_abs")
             self.assertAlmostEqual(parsed.opacity_reg_cap_tau, 0.20)
             self.assertAlmostEqual(parsed.depth_var_lambda, 0.002)
+            self.assertEqual(parsed.entropy_context_mode, "hier_geom")
+            self.assertEqual(parsed.pos_hidden_dim, 16)
+            self.assertEqual(parsed.cross_k, 8)
+            self.assertEqual(parsed.cross_attn_mode, "maha_kernel")
+            self.assertTrue(parsed.hier_feature_context)
+            self.assertTrue(parsed.hier_local_rot_frame)
+            self.assertEqual(parsed.topology_refresh_interval, 500)
+            self.assertEqual(parsed.entropy_update_interval, 4)
+            self.assertEqual(parsed.entropy_dense_warmup_steps, 200)
+            self.assertEqual(parsed.scu_cached_rot_mode, "local_d2")
 
     def test_eval_geometry_gs_cli_help(self) -> None:
         proc = subprocess.run(

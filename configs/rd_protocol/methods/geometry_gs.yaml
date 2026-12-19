@@ -71,13 +71,28 @@ fixed_params:
   depth_var_eps_rel: 0.05
   depth_var_alpha_min: 0.90
   depth_var_edge_sigma: 0.10
+  depth_var_interval: 4
 
-  # Innovation 4: 3-level causal hierarchical GMKC entropy context model (hier_geom)
+  # Innovation 4: 3-level causal hierarchical GMKC entropy context model (hier_geom + SCU K=4)
   entropy_context_mode: "hier_geom"
+  pos_hidden_dim: 16
+  cross_k: 8
+  cross_attn_mode: "maha_kernel"
+  hier_feature_context: true
+  hier_local_rot_frame: true
+  topology_refresh_interval: 500
+  entropy_update_interval: 4
+  entropy_dense_warmup_steps: 200
+  scu_cached_rot_mode: "local_d2"
 
-  # Innovation 5: Scene-unified exact CUDA D_L1 compaction pruning (Stage 3, zero per-scene tuning)
+  # Innovation 5: Scene-unified exact CUDA D_L1 pruning (Stage 2 gentle + Stage 3 compaction, zero per-scene tuning)
+  stage2_d1_start_step: 2000
+  stage2_d1_interval: 1500
+  stage2_d1_stop_step: 12500
+  stage2_d1_threshold: 2.0e-8
+  stage2_d1_max_round_frac: 0.35
   stage3_prune_mode: "d_l1_abs"
-  stage3_d1_threshold: 9.0e-8
+  stage3_d1_threshold: 6.5e-8
   stage3_d1_max_round_frac: 0.35
   stage3_d1_stop_step: 19500
   stage3_d1_dead_eps: 1.0e-10
@@ -97,15 +112,15 @@ rate_points:
     track: "geometry_gs_unified_d1_budget"
     lambda_opacity: 3.0e-7
     lambda_q: 5.0e-4
-    description: "Geometry-GS default compact point: unified Stage 3 D_L1 (9e-8) + hierarchical GMKC entropy context + rate budget reallocation (lq=5e-4)"
+    description: "Geometry-GS default compact point: unified Stage 3 D_L1 (6.5e-8) + hierarchical GMKC entropy context (SCU K=4) + rate budget reallocation (lq=5e-4)"
   geometry_compact:
     track: "geometry_gs_unified_d1_budget"
     lambda_opacity: 3.0e-7
     lambda_q: 2.0e-3
-    description: "Geometry-GS ultra-compact point: unified Stage 3 D_L1 (9e-8) + hierarchical GMKC entropy context + strong quantization (lq=2e-3)"
+    description: "Geometry-GS ultra-compact point: unified Stage 3 D_L1 (6.5e-8) + hierarchical GMKC entropy context (SCU K=4) + strong quantization (lq=2e-3)"
   geometry_hq:
     track: "geometry_gs_unified_d1_budget"
     lambda_opacity: 3.0e-7
     lambda_q: 5.0e-4
-    stage3_d1_threshold: 6.0e-8
-    description: "Geometry-GS high-PSNR point: gentler unified Stage 3 D_L1 (6e-8) + hierarchical GMKC entropy context (lq=5e-4)"
+    stage3_d1_threshold: 4.5e-8
+    description: "Geometry-GS high-PSNR point: gentler unified Stage 3 D_L1 (4.5e-8) + hierarchical GMKC entropy context (SCU K=4, lq=5e-4)"

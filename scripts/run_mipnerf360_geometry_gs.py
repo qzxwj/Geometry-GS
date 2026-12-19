@@ -6,7 +6,7 @@ to train and evaluate Geometry-GS with its 5 core innovations:
   2. Explicit static rotation decoupling + O24 Classical Rodrigues coding (v_rp, q_base_rotation=0.08)
   3. Single-layer surface compactness along rays (exp_cap tau=0.20 + depth_var lambda=0.002)
   4. 3-level causal hierarchical GMKC entropy context model across features, scales, and rotations
-  5. Scene-unified exact CUDA leave-one-out D_L1 compaction pruning (9e-8) + rate reallocation
+  5. Scene-unified exact CUDA leave-one-out D_L1 pruning (Stage 2 2e-8, Stage 3 6.5e-8) + rate reallocation
 """
 
 from __future__ import annotations

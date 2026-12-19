@@ -281,6 +281,56 @@ class TestRDExperimentManager(unittest.TestCase):
         self.assertEqual(rcfg_db["scene_config"]["images"], "images")
         self.assertEqual(rcfg_db["scene_config"]["resolution"], 1)
 
+    def test_gmkc_scu_and_optional_ablation_flag_forwarding(self) -> None:
+        rcfg = resolve_experiment_config(
+            self.bundle, "geometry_gs", "mipnerf360", "room", "geometry_base"
+        )
+        # Override rate_params to exercise every optional GMKC/SCU/Stage2 flag path.
+        rp = rcfg["method_config"]["rate_params"]
+        rp.update(
+            {
+                "pos_hidden_dim": 32,
+                "cross_k": 4,
+                "cross_attn_mode": "fixed_dist",
+                "hier_feature_context": False,
+                "hier_detach_ref_feat": True,
+                "hier_local_rot_frame": False,
+                "topology_refresh_interval": 250,
+                "disable_scu": True,
+                "entropy_update_interval": 1,
+                "entropy_dense_warmup_steps": 100,
+                "entropy_stride_scale_lambda": False,
+                "entropy_step_recon_scale": False,
+                "scu_cached_rot_mode": "global_iso",
+                "depth_var_interval": 2,
+                "stage2_d1_start_step": 2000,
+                "stage2_d1_interval": 1500,
+                "stage2_d1_stop_step": 12500,
+                "stage2_d1_threshold": 2e-8,
+                "stage2_d1_max_round_frac": 0.35,
+            }
+        )
+        cmd = build_train_command(rcfg, exp_dir="/tmp/exp_gmkc_ablation")
+        self.assertEqual(int(cmd[cmd.index("--pos_hidden_dim") + 1]), 32)
+        self.assertEqual(int(cmd[cmd.index("--cross_k") + 1]), 4)
+        self.assertEqual(cmd[cmd.index("--cross_attn_mode") + 1], "fixed_dist")
+        self.assertNotIn("--hier_feature_context", cmd)
+        self.assertIn("--hier_detach_ref_feat", cmd)
+        self.assertNotIn("--hier_local_rot_frame", cmd)
+        self.assertEqual(int(cmd[cmd.index("--topology_refresh_interval") + 1]), 250)
+        self.assertIn("--disable_scu", cmd)
+        self.assertEqual(int(cmd[cmd.index("--entropy_update_interval") + 1]), 1)
+        self.assertEqual(int(cmd[cmd.index("--entropy_dense_warmup_steps") + 1]), 100)
+        self.assertIn("--no_entropy_stride_scale_lambda", cmd)
+        self.assertIn("--no_entropy_step_recon_scale", cmd)
+        self.assertEqual(cmd[cmd.index("--scu_cached_rot_mode") + 1], "global_iso")
+        self.assertEqual(int(cmd[cmd.index("--depth_var_interval") + 1]), 2)
+        self.assertEqual(int(cmd[cmd.index("--stage2_d1_start_step") + 1]), 2000)
+        self.assertEqual(int(cmd[cmd.index("--stage2_d1_interval") + 1]), 1500)
+        self.assertEqual(int(cmd[cmd.index("--stage2_d1_stop_step") + 1]), 12500)
+        self.assertAlmostEqual(float(cmd[cmd.index("--stage2_d1_threshold") + 1]), 2e-8, places=15)
+        self.assertAlmostEqual(float(cmd[cmd.index("--stage2_d1_max_round_frac") + 1]), 0.35)
+
 
 if __name__ == "__main__":
     unittest.main()

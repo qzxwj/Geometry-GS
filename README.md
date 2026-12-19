@@ -7,7 +7,7 @@
 > 2. **Explicit Static Rotation Decoupling + $O_{24}$ Rodrigues Coding** — removes the view-dependent `MLP_r` (`--use_explicit_rotation`), canonicalizes 3D orientations under octahedral $O_{24}$ symmetry (`--rotation_canon_domain o24`), and entropy-codes 3D Classical Rodrigues Parameters (`v_rp`, `q_base_rotation=0.08`, `rate_loss_ref_channels=11`).
 > 3. **Single-Layer Surface Compactness along Rays** — capped exponential opacity regularization (`--opacity_reg_penalty exp_cap --opacity_reg_cap_tau 0.20`) paired with differentiable edge-aware log-depth ray variance regularization (`--depth_var_lambda 0.002`, steps `15k–30k`).
 > 4. **Hierarchical Geometric Entropy Context (GMKC)** — a 3-level causal hierarchical context model (`--entropy_context_mode hier_geom`) whose cross-layer blocks weight decoded neighbors with a Gaussian Mahalanobis kernel (`--cross_attn_mode maha_kernel`), optionally extended to appearance features (`--hier_feature_context`) and to rotations coded in a deterministic local reference frame (`--hier_local_rot_frame`). Strided Context Update (`--entropy_update_interval`) amortizes context cost during training.
-> 5. **Exact CUDA $D_{L1}$ Compaction Pruning + Rate Budget Reallocation** — a standalone read-only CUDA leave-one-out photometric $L_1$ distortion kernel (`csrc/importance_scorer.cu`) with a **scene-unified threshold** (`--stage3_prune_mode d_l1_abs --stage3_d1_threshold 9e-8`) during Stage 3 compaction, eliminating per-scene opacity threshold tuning and reallocating saved bits to finer attribute quantization (`lambda_q`).
+> 5. **Exact CUDA $D_{L1}$ Compaction Pruning + Rate Budget Reallocation** — a standalone read-only CUDA leave-one-out photometric $L_1$ distortion kernel (`csrc/importance_scorer.cu`) with a **scene-unified threshold** (`--stage3_prune_mode d_l1_abs --stage3_d1_threshold 6.5e-8`, paired with gentle Stage 2 periodic pruning at `2e-8`) eliminating per-scene opacity threshold tuning and reallocating saved bits to finer attribute quantization (`lambda_q`).
 
 ---
 
@@ -35,7 +35,7 @@ Geometry-GS trains in 35,000 steps across 5 stages (`Warmup 0–500` → `Densif
 | **2** | Explicit Static Rotation + $O_{24}$ Rodrigues Coding | `scene/gaussian_model.py`, `utils/quantization.py`, `utils/canonicalization.py` | `--use_explicit_rotation`, `rotation_canon_domain=o24`, `q_base_rotation=0.08`, `rate_loss_ref_channels=11` |
 | **3** | Single-Layer Surface Compactness | `utils/adc.py`, `utils/depth_compactness.py` | `opacity_reg_penalty=exp_cap`, `opacity_reg_cap_tau=0.20`, `depth_var_lambda=0.002` (`15k–30k`) |
 | **4** | Hierarchical Geometric Entropy Context (GMKC) | `utils/geom_context.py`, `utils/entropy_model.py`, `utils/attribute_codec.py` | `entropy_context_mode=hier_geom`, `--cross_k`, `--cross_attn_mode`, `--hier_feature_context`, `--hier_local_rot_frame`, `--entropy_update_interval` |
-| **5** | Exact CUDA $D_{L1}$ Pruning + Rate Budget Reallocation | `csrc/importance_scorer.cu`, `utils/importance_cuda.py`, `utils/stage3_pruning.py` | `stage3_prune_mode=d_l1_abs`, `stage3_d1_threshold=9e-8`, `lambda_q=5e-4` (`geometry_base`) / `2e-3` (`geometry_compact`) |
+| **5** | Exact CUDA $D_{L1}$ Pruning + Rate Budget Reallocation | `csrc/importance_scorer.cu`, `utils/importance_cuda.py`, `utils/stage3_pruning.py` | `stage2_d1_threshold=2e-8`, `stage3_prune_mode=d_l1_abs`, `stage3_d1_threshold=6.5e-8`, `lambda_q=5e-4` (`geometry_base`) / `2e-3` (`geometry_compact`) |
 
 Because static scales and rotations do not pass through per-view MLPs at inference time, rendering only decodes opacity and color per view.
 
@@ -57,7 +57,7 @@ Each header also carries an integer format version field.
 
 Verified environment:
 - **OS**: Ubuntu Linux (`x86_64`)
-- **GPU / CUDA**: NVIDIA RTX 4090 D (24 GB), CUDA 11.8
+- **GPU / CUDA**: NVIDIA RTX 4090 D (48 GB; >= 24 GB VRAM recommended), CUDA 11.8
 - **Python / PyTorch**: Python `3.10.8`, `PyTorch 2.1.2+cu118`, `torchvision 0.16.2+cu118`
 
 ### 2.1 Create Environment
@@ -131,11 +131,11 @@ data/
 ## 4. Running Geometry-GS
 
 Rate points are defined in [`configs/rd_protocol/methods/geometry_gs.yaml`](configs/rd_protocol/methods/geometry_gs.yaml):
-- `geometry_base` *(default)*: all 5 innovations, unified `d_l1_abs=9e-8`, `lambda_q=5e-4`.
+- `geometry_base` *(default)*: all 5 innovations, unified `d_l1_abs=6.5e-8`, `lambda_q=5e-4`.
 - `geometry_compact`: stronger quantization (`lambda_q=2e-3`) for ultra-compact bitstreams.
-- `geometry_hq`: gentler unified pruning (`d_l1_abs=6e-8`, `lambda_q=5e-4`) for higher PSNR.
+- `geometry_hq`: gentler unified pruning (`d_l1_abs=4.5e-8`, `lambda_q=5e-4`) for higher PSNR.
 
-> The RD manager currently forwards `entropy_context_mode` but not the remaining GMKC flags (`--cross_k`, `--cross_attn_mode`, `--pos_hidden_dim`, `--hier_feature_context`, `--hier_local_rot_frame`, `--entropy_update_interval`, `--entropy_dense_warmup_steps`); pass them to `train.py` directly when reproducing GMKC experiments.
+All five innovations (including full GMKC hierarchical context with `--hier_feature_context`, `--hier_local_rot_frame`, and Strided Context Update `--entropy_update_interval 4`) are configured in `geometry_gs.yaml` and forwarded automatically by `utils.rd_experiment_manager`.
 
 ### 4.1 Preview Resolved Command (Dry-Run)
 

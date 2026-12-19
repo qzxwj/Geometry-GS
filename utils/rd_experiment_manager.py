@@ -415,6 +415,7 @@ def build_train_command(
             ("depth_var_eps_rel", float),
             ("depth_var_alpha_min", float),
             ("depth_var_edge_sigma", float),
+            ("depth_var_interval", int),
         ):
             dv_val = _opt(dv_key)
             if dv_val is not None:
@@ -422,6 +423,40 @@ def build_train_command(
     entropy_ctx_mode = _opt("entropy_context_mode")
     if entropy_ctx_mode is not None:
         cmd.extend(["--entropy_context_mode", str(entropy_ctx_mode)])
+    for gmkc_key, gmkc_cast in (
+        ("pos_hidden_dim", int),
+        ("cross_k", int),
+        ("cross_attn_mode", str),
+        ("topology_refresh_interval", int),
+        ("entropy_update_interval", int),
+        ("entropy_dense_warmup_steps", int),
+        ("scu_cached_rot_mode", str),
+    ):
+        gmkc_val = _opt(gmkc_key)
+        if gmkc_val is not None:
+            cmd.extend([f"--{gmkc_key}", str(gmkc_cast(gmkc_val))])
+    for gmkc_flag in (
+        "hier_feature_context",
+        "hier_detach_ref_feat",
+        "hier_local_rot_frame",
+        "disable_scu",
+    ):
+        if _opt(gmkc_flag):
+            cmd.append(f"--{gmkc_flag}")
+    if _opt("entropy_stride_scale_lambda") is False:
+        cmd.append("--no_entropy_stride_scale_lambda")
+    if _opt("entropy_step_recon_scale") is False:
+        cmd.append("--no_entropy_step_recon_scale")
+    for s2_key, s2_cast in (
+        ("stage2_d1_start_step", int),
+        ("stage2_d1_interval", int),
+        ("stage2_d1_stop_step", int),
+        ("stage2_d1_threshold", float),
+        ("stage2_d1_max_round_frac", float),
+    ):
+        s2_val = _opt(s2_key)
+        if s2_val is not None:
+            cmd.extend([f"--{s2_key}", str(s2_cast(s2_val))])
     stage3_prune_mode = _opt("stage3_prune_mode")
     if stage3_prune_mode is not None and str(stage3_prune_mode) != "opacity":
         cmd.extend(["--stage3_prune_mode", str(stage3_prune_mode)])
